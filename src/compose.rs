@@ -95,6 +95,11 @@ pub fn after_rules_change(
     Ok(n)
 }
 
+/// Widest gap between two UTC offsets (-12:00 to +14:00). Inputs are read this far
+/// beyond the day window, since a slice's day uses its own offset, not the current one;
+/// `rebuild` keeps only the requested days.
+const OFFSET_SPREAD: jiff::SignedDuration = jiff::SignedDuration::from_hours(26);
+
 /// Tracking-day window `[start, end)` covering `days`, in the current offset.
 fn day_window(ctx: &Ctx, days: &[Day]) -> Result<Option<(jiff::Timestamp, jiff::Timestamp)>> {
     let (Some(first), Some(last)) = (
@@ -189,7 +194,7 @@ pub fn refresh(ctx: &mut Ctx, days: &[Day]) -> std::result::Result<(), review::E
     let Some((from, to)) = day_window(ctx, days)? else {
         return Ok(());
     };
-    let input = attribution_inputs(ctx, from, to)?;
+    let input = attribution_inputs(ctx, from - OFFSET_SPREAD, to + OFFSET_SPREAD)?;
     let w = attribution::Weights {
         foreground: ctx.config.foreground_weight,
         background: ctx.config.background_weight,
@@ -314,5 +319,36 @@ mod tests {
             .map(|x| x.share_seconds)
             .sum();
         assert_eq!(on_b, 15 * 60);
+    }
+
+    #[test]
+    fn turn_in_another_offset_near_the_cutoff_is_kept() {
+        let plus_one = jiff::tz::Offset::from_seconds(3600).unwrap();
+        let mut ctx = Ctx {
+            db: open_in_memory().unwrap(),
+            clock: Box::new(FixedClock(Instant {
+                utc: at(T).utc,
+                offset: plus_one,
+            })),
+            config: Config::default(),
+        };
+        // 04:10-04:50 at +02:00: after the cutoff, so tracking day 2026-03-10.
+        let start = T - 470 * MIN;
+        ctx.db
+            .conn()
+            .execute(
+                "INSERT INTO claude_turns(session_id, cwd, start, end, utc_offset, source) \
+                 VALUES ('s', '', ?1, ?2, 7200, 'hook')",
+                (start, start + 40 * MIN),
+            )
+            .unwrap();
+        let day = Day(jiff::civil::date(2026, 3, 10));
+        refresh(&mut ctx, &[day]).unwrap();
+        let total: i64 = attribution::service::blocks(ctx.db.conn(), day, day)
+            .unwrap()
+            .iter()
+            .map(|b| b.share_seconds)
+            .sum();
+        assert_eq!(total, 40 * 60);
     }
 }
