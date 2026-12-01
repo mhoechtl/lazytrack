@@ -1,0 +1,92 @@
+//! The only code touching `topics` and manual timer rows in `events`.
+
+use rusqlite::{Connection, OptionalExtension, Row};
+
+use super::model::{TimerEvent, TimerKind, Topic, TopicId};
+use crate::core::error::Result;
+use crate::core::time::Instant;
+
+/// `events.source` for manual timer rows.
+pub const SOURCE: &str = "manual";
+
+fn topic_row(r: &Row<'_>) -> rusqlite::Result<Topic> {
+    Ok(Topic {
+        id: TopicId(r.get(0)?),
+        name: r.get(1)?,
+    })
+}
+
+/// Active local topics, oldest first.
+pub fn topics(conn: &Connection) -> Result<Vec<Topic>> {
+    let mut st = conn.prepare(
+        "SELECT id, project FROM topics WHERE tracker IS NULL AND active = 1 ORDER BY id",
+    )?;
+    let rows = st.query_map([], topic_row)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+pub fn topic(conn: &Connection, id: TopicId) -> Result<Option<Topic>> {
+    Ok(conn
+        .query_row(
+            "SELECT id, project FROM topics WHERE id = ?1",
+            [id.0],
+            topic_row,
+        )
+        .optional()?)
+}
+
+pub fn insert_topic(conn: &Connection, name: &str) -> Result<TopicId> {
+    conn.execute("INSERT INTO topics(project) VALUES (?1)", [name])?;
+    Ok(TopicId(conn.last_insert_rowid()))
+}
+
+pub fn insert_event(conn: &Connection, at: Instant, kind: TimerKind) -> Result<()> {
+    let (k, data) = match kind {
+        TimerKind::Start(t) => ("start", format!("{{\"topic\":{}}}", t.0)),
+        TimerKind::Stop => ("stop", "{}".to_owned()),
+    };
+    conn.execute(
+        "INSERT OR IGNORE INTO events(ts, utc_offset, source, kind, data_json) \
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        (
+            at.utc.as_millisecond(),
+            at.offset.seconds(),
+            SOURCE,
+            k,
+            data,
+        ),
+    )?;
+    Ok(())
+}
+
+/// Manual timer events, oldest first. Rows with an unknown kind are skipped.
+pub fn events(conn: &Connection) -> Result<Vec<TimerEvent>> {
+    let mut st = conn.prepare(
+        "SELECT id, ts, utc_offset, kind, json_extract(data_json, '$.topic') \
+         FROM events WHERE source = ?1 ORDER BY ts, id",
+    )?;
+    let rows = st.query_map([SOURCE], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, i32>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, Option<i64>>(4)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (seq, ts, off, kind, topic) = row?;
+        let kind = match (kind.as_str(), topic) {
+            ("start", Some(t)) => TimerKind::Start(TopicId(t)),
+            ("stop", _) => TimerKind::Stop,
+            _ => continue,
+        };
+        let at = Instant {
+            utc: jiff::Timestamp::from_millisecond(ts)?,
+            offset: jiff::tz::Offset::from_seconds(off)?,
+        };
+        out.push(TimerEvent { seq, at, kind });
+    }
+    Ok(out)
+}

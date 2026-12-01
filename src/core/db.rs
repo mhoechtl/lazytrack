@@ -37,11 +37,18 @@ pub struct Migration {
 }
 
 /// Every migration, oldest first. Files live in `migrations/`.
-pub const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "events",
-    sql: include_str!("../../migrations/001_events.sql"),
-}];
+pub const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "events",
+        sql: include_str!("../../migrations/001_events.sql"),
+    },
+    Migration {
+        version: 2,
+        name: "topics",
+        sql: include_str!("../../migrations/002_topics.sql"),
+    },
+];
 
 /// Default database location under `XDG_DATA_HOME`, falling back to `$HOME/.local/share`.
 pub fn default_path() -> Result<PathBuf> {
@@ -158,9 +165,13 @@ mod tests {
     #[test]
     fn migrate_applies_once() {
         let mut c = Connection::open_in_memory().unwrap();
-        assert_eq!(migrate(&mut c, MIGRATIONS).unwrap(), 1);
+        let n = MIGRATIONS.len();
+        assert_eq!(migrate(&mut c, MIGRATIONS).unwrap(), n);
         assert_eq!(migrate(&mut c, MIGRATIONS).unwrap(), 0);
-        assert_eq!(count(&c, "SELECT count(*) FROM schema_migrations"), 1);
+        assert_eq!(
+            count(&c, "SELECT count(*) FROM schema_migrations"),
+            i64::try_from(n).unwrap()
+        );
     }
 
     #[test]
@@ -228,7 +239,7 @@ mod tests {
         let db = open(&path).unwrap();
         assert_eq!(
             count(db.conn(), "SELECT count(*) FROM schema_migrations"),
-            1
+            i64::try_from(MIGRATIONS.len()).unwrap()
         );
         drop(db);
         fs::remove_dir_all(&base).unwrap();
@@ -247,5 +258,18 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(count(db.conn(), "SELECT count(*) FROM events"), 1);
+    }
+
+    #[test]
+    fn local_topic_names_unique_case_insensitive() {
+        let db = open_in_memory().unwrap();
+        db.conn()
+            .execute("INSERT INTO topics(project) VALUES ('Acme')", [])
+            .unwrap();
+        assert!(
+            db.conn()
+                .execute("INSERT INTO topics(project) VALUES ('acme')", [])
+                .is_err()
+        );
     }
 }

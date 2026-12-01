@@ -42,3 +42,49 @@ fn bad_config_reports_key() {
     assert!(err.contains("unknown config key: nope"), "stderr: {err}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+fn db_arg(dir: &std::path::Path) -> String {
+    dir.join("t.db").to_string_lossy().into_owned()
+}
+
+#[test]
+fn start_switch_stop_back_to_back() {
+    use lazytrack::core::time::{Clock, SystemClock};
+    let dir = fresh_dir("switch");
+    let db = db_arg(&dir);
+    for args in [&["start", "acme"][..], &["start", "internal"], &["stop"]] {
+        let mut a = vec!["--db", db.as_str()];
+        a.extend_from_slice(args);
+        assert!(run(&dir, &a).status.success());
+    }
+    let conn = lazytrack::core::db::open(std::path::Path::new(&db)).unwrap();
+    let ivs =
+        lazytrack::features::tracking::service::history(conn.conn(), SystemClock.now()).unwrap();
+    assert_eq!(ivs.len(), 2);
+    assert_eq!(ivs[0].end, Some(ivs[1].start));
+    assert!(ivs[1].end.is_some());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn start_without_history_fails() {
+    let dir = fresh_dir("nohist");
+    let db = db_arg(&dir);
+    let out = run(&dir, &["--db", &db, "start"]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("lt start <topic>"), "stderr: {err}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn status_shows_running_and_stop_idle_is_ok() {
+    let dir = fresh_dir("status");
+    let db = db_arg(&dir);
+    assert!(run(&dir, &["--db", &db, "stop"]).status.success());
+    assert!(run(&dir, &["--db", &db, "start", "acme"]).status.success());
+    let out = run(&dir, &["--db", &db, "status"]);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).starts_with("acme"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}

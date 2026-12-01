@@ -15,4 +15,14 @@ pub struct Cli {
 }
 
 #[derive(Debug, Subcommand)]
-pub enum Command {}
+pub enum Command {
+    /// Start or switch the timer. No topic resumes the last one.
+    Start {
+        /// Topic name; several words are joined with spaces.
+        topic: Vec<String>,
+    },
+    /// Stop the running timer.
+    Stop,
+    /// Show the running topic and elapsed time.
+    Status,
+}
