@@ -4,11 +4,11 @@
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
 
-use super::logic::{format_elapsed, rank_topics};
+use super::logic::{format_elapsed, parse_hm, rank_topics};
 use super::model::Topic;
 use super::service::{Status, Today, TodayRow};
 use crate::core::time::Instant;
@@ -35,7 +35,7 @@ pub enum Mode {
         selected: usize,
     },
     Note {
-        input: String,
+        input: TextInput,
     },
     /// Pick a new topic for the selected row; Enter on empty = break.
     Reassign {
@@ -44,17 +44,90 @@ pub enum Mode {
     },
     /// `HH:MM-HH:MM` for the selected row.
     EditTime {
-        input: String,
+        input: TextInput,
     },
     /// `HH:MM` to split the selected row at.
     Cut {
-        input: String,
+        input: TextInput,
     },
     /// End the running timer: Enter on empty uses `hint`.
     EndAt {
-        input: String,
+        input: TextInput,
         hint: Option<Instant>,
     },
+}
+
+/// One-line text input with a cursor and an optional validation warning.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct TextInput {
+    pub text: String,
+    /// Cursor position in chars, `0..=text.chars().count()`.
+    pub cursor: usize,
+    /// Shown below the input after a rejected Enter; cleared on the next edit.
+    pub error: Option<String>,
+}
+
+impl TextInput {
+    #[must_use]
+    pub fn new(text: String) -> Self {
+        let cursor = text.chars().count();
+        Self {
+            text,
+            cursor,
+            error: None,
+        }
+    }
+
+    fn byte_at(&self, cursor: usize) -> usize {
+        self.text
+            .char_indices()
+            .nth(cursor)
+            .map_or(self.text.len(), |(i, _)| i)
+    }
+
+    /// Apply an editing or cursor key. Returns false for keys it ignores.
+    fn key(&mut self, key: KeyEvent) -> bool {
+        let len = self.text.chars().count();
+        match key.code {
+            KeyCode::Char(c) => {
+                let at = self.byte_at(self.cursor);
+                self.text.insert(at, c);
+                self.cursor += 1;
+            }
+            KeyCode::Backspace if self.cursor > 0 => {
+                self.cursor -= 1;
+                let at = self.byte_at(self.cursor);
+                self.text.remove(at);
+            }
+            KeyCode::Delete if self.cursor < len => {
+                let at = self.byte_at(self.cursor);
+                self.text.remove(at);
+            }
+            KeyCode::Left => self.cursor = self.cursor.saturating_sub(1),
+            KeyCode::Right => self.cursor = (self.cursor + 1).min(len),
+            KeyCode::Home => self.cursor = 0,
+            KeyCode::End => self.cursor = len,
+            KeyCode::Backspace | KeyCode::Delete => {}
+            _ => return false,
+        }
+        self.error = None;
+        true
+    }
+}
+
+/// `HH:MM`.
+fn valid_clock(text: &str) -> bool {
+    parse_hm(text).is_ok()
+}
+
+/// `HH:MM-HH:MM`.
+fn valid_range(text: &str) -> bool {
+    text.split_once('-')
+        .is_some_and(|(a, b)| valid_clock(a) && valid_clock(b))
+}
+
+fn any_text(_: &str) -> bool {
+    true
 }
 
 pub struct State {
@@ -193,7 +266,7 @@ fn on_key(state: &mut State, key: KeyEvent) -> Effect {
             KeyCode::Char('b') => Effect::ToggleBreak,
             KeyCode::Char('n') => {
                 state.mode = Mode::Note {
-                    input: String::new(),
+                    input: TextInput::default(),
                 };
                 Effect::None
             }
@@ -211,26 +284,18 @@ fn on_key(state: &mut State, key: KeyEvent) -> Effect {
             KeyCode::Char(c @ ('a' | 'e' | 'd' | 'm' | 'c')) => row_key(state, c),
             _ => Effect::None,
         },
-        Mode::Note { mut input } => {
-            match key.code {
-                KeyCode::Esc => return Effect::None,
-                KeyCode::Enter => {
-                    let text = input.trim();
-                    return if text.is_empty() {
-                        Effect::None
-                    } else {
-                        Effect::Note(text.to_owned())
-                    };
+        Mode::Note { mut input } => match key.code {
+            KeyCode::Esc => Effect::None,
+            KeyCode::Enter if input.text.trim().is_empty() => Effect::None,
+            _ => {
+                if let Some(text) = text_key(&mut input, key, any_text, "") {
+                    Effect::Note(text)
+                } else {
+                    state.mode = Mode::Note { input };
+                    Effect::None
                 }
-                KeyCode::Char(c) => input.push(c),
-                KeyCode::Backspace => {
-                    input.pop();
-                }
-                _ => {}
             }
-            state.mode = Mode::Note { input };
-            Effect::None
-        }
+        },
         other => edit_key(state, other, key),
     }
 }
@@ -276,7 +341,12 @@ fn reassign_key(
 fn edit_key(state: &mut State, mode: Mode, key: KeyEvent) -> Effect {
     match mode {
         Mode::Reassign { input, selected } => reassign_key(state, input, selected, key),
-        Mode::EditTime { mut input } => match text_key(&mut input, key) {
+        Mode::EditTime { mut input } => match text_key(
+            &mut input,
+            key,
+            valid_range,
+            "use HH:MM-HH:MM, e.g. 09:00-10:30",
+        ) {
             Some(text) => match state.selected_row() {
                 Some(r) => Effect::Edit {
                     start: r.start,
@@ -290,19 +360,21 @@ fn edit_key(state: &mut State, mode: Mode, key: KeyEvent) -> Effect {
                 Effect::None
             }
         },
-        Mode::Cut { mut input } => match text_key(&mut input, key) {
-            Some(at) => match state.selected_row() {
-                Some(r) => Effect::Cut { start: r.start, at },
-                None => Effect::None,
-            },
-            None if key.code == KeyCode::Esc => Effect::None,
-            None => {
-                state.mode = Mode::Cut { input };
-                Effect::None
+        Mode::Cut { mut input } => {
+            match text_key(&mut input, key, valid_clock, "use HH:MM, e.g. 12:30") {
+                Some(at) => match state.selected_row() {
+                    Some(r) => Effect::Cut { start: r.start, at },
+                    None => Effect::None,
+                },
+                None if key.code == KeyCode::Esc => Effect::None,
+                None => {
+                    state.mode = Mode::Cut { input };
+                    Effect::None
+                }
             }
-        },
+        }
         Mode::EndAt { mut input, hint } => {
-            if key.code == KeyCode::Enter && input.trim().is_empty() {
+            if key.code == KeyCode::Enter && input.text.trim().is_empty() {
                 if hint.is_some() {
                     return Effect::EndAt(None);
                 }
@@ -310,7 +382,7 @@ fn edit_key(state: &mut State, mode: Mode, key: KeyEvent) -> Effect {
                 state.mode = Mode::EndAt { input, hint };
                 return Effect::None;
             }
-            match text_key(&mut input, key) {
+            match text_key(&mut input, key, valid_clock, "use HH:MM, e.g. 18:30") {
                 Some(text) => Effect::EndAt(Some(text)),
                 None if key.code == KeyCode::Esc => Effect::None,
                 None => {
@@ -351,22 +423,24 @@ fn edit_key(state: &mut State, mode: Mode, key: KeyEvent) -> Effect {
     }
 }
 
-/// Edit a one-line input. Returns the trimmed text on Enter (if non-empty).
-fn text_key(input: &mut String, key: KeyEvent) -> Option<String> {
-    match key.code {
-        KeyCode::Enter => {
-            let t = input.trim();
-            (!t.is_empty()).then(|| t.to_owned())
-        }
-        KeyCode::Char(c) => {
-            input.push(c);
-            None
-        }
-        KeyCode::Backspace => {
-            input.pop();
-            None
-        }
-        _ => None,
+/// Edit a one-line input. On Enter returns the trimmed text if `valid`
+/// accepts it; otherwise keeps the input open and sets `warning` below it.
+fn text_key(
+    input: &mut TextInput,
+    key: KeyEvent,
+    valid: fn(&str) -> bool,
+    warning: &str,
+) -> Option<String> {
+    if key.code != KeyCode::Enter {
+        input.key(key);
+        return None;
+    }
+    let t = input.text.trim();
+    if valid(t) {
+        Some(t.to_owned())
+    } else {
+        input.error = Some(warning.to_owned());
+        None
     }
 }
 
@@ -377,7 +451,7 @@ fn end_at_mode(state: &mut State) -> Effect {
     );
     if running {
         state.mode = Mode::EndAt {
-            input: String::new(),
+            input: TextInput::default(),
             hint: state.today.as_ref().and_then(|t| t.end_hint),
         };
     } else {
@@ -408,12 +482,14 @@ fn row_key(state: &mut State, key: char) -> Effect {
             Effect::None
         }
         'e' => {
-            state.mode = Mode::EditTime { input: prefill };
+            state.mode = Mode::EditTime {
+                input: TextInput::new(prefill),
+            };
             Effect::None
         }
         'c' => {
             state.mode = Mode::Cut {
-                input: String::new(),
+                input: TextInput::default(),
             };
             Effect::None
         }
@@ -547,11 +623,17 @@ pub fn draw(state: &State, frame: &mut Frame, area: Rect) {
     }
 }
 
-fn draw_input(frame: &mut Frame, area: Rect, input: &str, title: &str) {
-    let r = centred(area, 60, 3);
+fn draw_input(frame: &mut Frame, area: Rect, input: &TextInput, title: &str) {
+    let r = centred(area, 60, if input.error.is_some() { 4 } else { 3 });
     frame.render_widget(Clear, r);
+    let at = input.byte_at(input.cursor);
+    let (before, after) = input.text.split_at(at);
+    let mut lines = vec![Line::raw(format!("{before}▏{after}"))];
+    if let Some(e) = &input.error {
+        lines.push(Line::styled(e.clone(), Style::default().fg(Color::Red)));
+    }
     frame.render_widget(
-        Paragraph::new(format!("{input}▏")).block(
+        Paragraph::new(lines).block(
             Block::default()
                 .borders(Borders::ALL)
                 .title(title.to_owned()),
@@ -669,5 +751,44 @@ mod tests {
         let mut s = loaded(1, Some(status), Some(at(500)));
         update(&mut s, key(KeyCode::Char('E')));
         assert_eq!(update(&mut s, key(KeyCode::Enter)), Effect::EndAt(None));
+    }
+
+    fn typed(keys: &[KeyCode]) -> TextInput {
+        let mut i = TextInput::new("09:00-10:00".to_owned());
+        for k in keys {
+            i.key(KeyEvent::new(*k, KeyModifiers::NONE));
+        }
+        i
+    }
+
+    #[test]
+    fn input_cursor_moves_and_edits_in_place() {
+        let i = typed(&[KeyCode::Home, KeyCode::Delete, KeyCode::Char('1')]);
+        assert_eq!((i.text.as_str(), i.cursor), ("19:00-10:00", 1));
+        let i = typed(&[
+            KeyCode::Home,
+            KeyCode::End,
+            KeyCode::Left,
+            KeyCode::Backspace,
+        ]);
+        assert_eq!((i.text.as_str(), i.cursor), ("09:00-10:0", 9));
+    }
+
+    #[test]
+    fn edit_rejects_bad_time_and_warns() {
+        let mut s = loaded(1, None, None);
+        update(&mut s, key(KeyCode::Char('e')));
+        update(&mut s, key(KeyCode::Backspace));
+        update(&mut s, key(KeyCode::Char('x')));
+        assert_eq!(update(&mut s, key(KeyCode::Enter)), Effect::None);
+        let Mode::EditTime { input } = &s.mode else {
+            panic!("edit closed on bad input")
+        };
+        assert!(input.error.is_some());
+        update(&mut s, key(KeyCode::Backspace));
+        let Mode::EditTime { input } = &s.mode else {
+            panic!()
+        };
+        assert!(input.error.is_none(), "edit clears the warning");
     }
 }

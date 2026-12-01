@@ -153,7 +153,7 @@ pub fn note_slot(intervals: &[TimerInterval], at: Instant, now: Instant) -> Opti
 }
 
 /// `HH:MM` or `H:MM` as the most recent past occurrence in `now`'s offset.
-fn parse_hm(text: &str) -> Result<jiff::civil::Time, Error> {
+pub fn parse_hm(text: &str) -> Result<jiff::civil::Time, Error> {
     let bad = || Error::BadTime(text.to_owned());
     let (h, m) = text.trim().split_once(':').ok_or_else(bad)?;
     if m.len() != 2 || h.is_empty() || h.len() > 2 {
