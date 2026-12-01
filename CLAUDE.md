@@ -199,6 +199,13 @@ missing_errors_doc = "allow"
 
 Before every commit, `mise run check` must pass.
 
+## Version control
+
+- Git via the `git` CLI. Remote is GitHub (`origin`); `gh` only for GitHub-side actions git cannot do (creating the repo, PRs).
+- **Conventional Commits** for every commit: `<type>(<optional scope>): <summary>`, imperative, lower case, no trailing period. Types: `feat`, `fix`, `refactor`, `test`, `docs`, `chore`, `ci`, `build`, `perf`. Scope is the feature or module name (`tracking`, `core`, `tui`, …). Breaking change: `!` after the type and a `BREAKING CHANGE:` footer.
+- Branch per ticket: `ticket-NN-<slug>`, merged into `main`.
+- Never commit plans or specs (`docs/plans/`, `.superpowers/`); they are git-ignored.
+
 ## Workflow per ticket
 
 1. Read the ticket and the design sections it names.
