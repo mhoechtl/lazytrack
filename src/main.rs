@@ -1,9 +1,5 @@
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
-mod core;
-mod features;
-mod tui;
-
 use std::ffi::OsStr;
 use std::io::Write;
 use std::process::ExitCode;

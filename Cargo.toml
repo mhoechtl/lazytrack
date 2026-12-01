@@ -10,6 +10,13 @@ publish = false
 name = "lt"
 path = "src/main.rs"
 
+[dependencies]
+rusqlite = { version = "0.43.0", default-features = false, features = ["bundled"] }
+jiff = { version = "1.0.3", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
+toml = { version = "1.2.3", default-features = false, features = ["parse", "serde", "std"] }
+serde = { version = "1.0.229", default-features = false, features = ["derive", "std"] }
+clap = { version = "4.6.10", default-features = false, features = ["derive", "std", "help", "usage", "error-context"] }
+
 [lints.rust]
 unsafe_code = "forbid"
 unused_must_use = "deny"
@@ -26,3 +33,7 @@ print_stdout = "deny"
 print_stderr = "deny"
 module_name_repetitions = "allow"
 missing_errors_doc = "allow"
+
+[lints.cargo]
+# Remove once clap, serde and toml are used (tickets 02 tasks 4-5); restores dead-dependency detection.
+unused_dependencies = "allow"

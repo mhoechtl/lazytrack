@@ -6,6 +6,7 @@ One repo, one crate, one binary. No workspace and no second repo until a second 
 
 ```
 src/
+  lib.rs             # module tree; main.rs and tests/ use it as `lazytrack::`
   main.rs            # parse CLI, dispatch to a feature
   cli.rs             # clap definitions only
   core/              # shared kernel, no feature knowledge
