@@ -35,17 +35,48 @@ fn write(ctx: &mut Ctx, rows: &[(Instant, Instant, Action)]) -> Result<(), Error
     Ok(())
 }
 
-/// Put `what` over `[start, end]`.
+/// Put `what` over `[start, end]`. When `end` is now and a timer runs, the
+/// timer follows: it switches to `what` so the row keeps growing as edited.
 pub fn set_slot(ctx: &mut Ctx, start: Instant, end: Instant, what: Slot) -> Result<(), Error> {
-    write(ctx, &[(start, end, Action::of(what))])
+    write(ctx, &[(start, end, Action::of(what))])?;
+    if !reaches_running(ctx, end)? {
+        return Ok(());
+    }
+    match what {
+        Slot::Topic(id) => {
+            let topics = tracking::service::topics(ctx.db.conn())?;
+            if let Some(t) = topics.into_iter().find(|t| t.id == id) {
+                tracking::service::start(ctx, Some(&t.name))?;
+            }
+        }
+        Slot::Break => {
+            if !matches!(
+                tracking::service::status(ctx)?,
+                Some(tracking::service::Status::OnBreak { .. })
+            ) {
+                tracking::service::take_break(ctx, None, None)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether a span ending at `end` is the row a running timer still grows.
+fn reaches_running(ctx: &Ctx, end: Instant) -> Result<bool, Error> {
+    Ok(end.utc == ctx.clock.now().utc && tracking::service::status(ctx)?.is_some())
 }
 
 pub fn reassign(ctx: &mut Ctx, span: &Span, topic: TopicId) -> Result<(), Error> {
     set_slot(ctx, span.start, span.end, Slot::Topic(topic))
 }
 
+/// Remove `span`. Deleting the running row also stops the timer.
 pub fn delete(ctx: &mut Ctx, span: &Span) -> Result<(), Error> {
-    write(ctx, &[(span.start, span.end, Action::Delete)])
+    write(ctx, &[(span.start, span.end, Action::Delete)])?;
+    if reaches_running(ctx, span.end)? {
+        tracking::service::stop(ctx)?;
+    }
+    Ok(())
 }
 
 /// Extend `span` over the gap and `next`.
@@ -151,6 +182,54 @@ mod tests {
         let got = spans(&ctx).unwrap();
         assert_eq!(ms(&got), vec![(9 * H, 12 * H)]);
         assert_eq!(got[0].what, s[0].what);
+    }
+
+    fn running_name(ctx: &Ctx) -> Option<String> {
+        match tracking::service::status(ctx).unwrap() {
+            Some(tracking::service::Status::Running { topic, .. }) => Some(topic.name),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn reassign_running_row_switches_timer() {
+        let mut ctx = ctx_at(9 * H);
+        tracking::service::start(&mut ctx, Some("internal")).unwrap();
+        set_now(&mut ctx, 10 * H);
+        let other = tracking::service::ensure_topic(&mut ctx, "other").unwrap();
+        let s = spans(&ctx).unwrap();
+        set_slot(&mut ctx, s[0].start, s[0].end, Slot::Topic(other.id)).unwrap();
+        set_now(&mut ctx, 11 * H);
+        assert_eq!(running_name(&ctx).as_deref(), Some("other"));
+        let got = spans(&ctx).unwrap();
+        assert_eq!(ms(&got), vec![(9 * H, 10 * H), (10 * H, 11 * H)]);
+        assert!(got.iter().all(|s| s.what == Slot::Topic(other.id)));
+    }
+
+    #[test]
+    fn reassign_running_row_to_break_starts_break() {
+        let mut ctx = ctx_at(9 * H);
+        tracking::service::start(&mut ctx, Some("internal")).unwrap();
+        set_now(&mut ctx, 10 * H);
+        let s = spans(&ctx).unwrap();
+        set_slot(&mut ctx, s[0].start, s[0].end, Slot::Break).unwrap();
+        set_now(&mut ctx, 11 * H);
+        assert!(matches!(
+            tracking::service::status(&ctx).unwrap(),
+            Some(tracking::service::Status::OnBreak { .. })
+        ));
+    }
+
+    #[test]
+    fn delete_running_row_stops_timer() {
+        let mut ctx = ctx_at(9 * H);
+        tracking::service::start(&mut ctx, Some("internal")).unwrap();
+        set_now(&mut ctx, 10 * H);
+        let s = spans(&ctx).unwrap();
+        delete(&mut ctx, &s[0]).unwrap();
+        set_now(&mut ctx, 11 * H);
+        assert!(tracking::service::status(&ctx).unwrap().is_none());
+        assert_eq!(ms(&spans(&ctx).unwrap()), vec![]);
     }
 
     #[test]
