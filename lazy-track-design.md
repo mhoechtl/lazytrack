@@ -359,7 +359,7 @@ Kept against the review's advice: Claude session titles stay in V1, because the 
 
 1. **Agent-only time at export:** exported by default and removable with one key, or held back until confirmed? (Current: shown flagged, exported unless dropped.)
 2. **Toggl:** are tasks, tags or the billable flag in use?
-3. **Day boundary:** cutoff for late work (e.g. before 04:00 belongs to the previous day)? Needed before ticket 02.
+3. **Day boundary:** Decided: see `DEFAULT_DAY_CUTOFF` in src/core/time.rs.
 4. **Granularity:** minimum entry length and rounding; maximum entries per topic per day?
 5. **Event retention:** keep events forever, or compact after N days?
 6. **Project:** open source from the start, licence, AUR and/or `cargo install`?

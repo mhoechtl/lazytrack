@@ -10,7 +10,7 @@ Sizes: S = up to half a day, M = about a day, L = two to three days. Split an L 
 ## P0 Setup
 
 - [x] [01 Repo setup](01-repo-setup.md) · S
-- [ ] [02 Core: store, time, config, CLI skeleton](02-core.md) · M
+- [x] [02 Core: store, time, config, CLI skeleton](02-core.md) · M
 
 ## P1 TUI with tracking
 
