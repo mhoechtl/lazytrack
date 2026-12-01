@@ -220,6 +220,33 @@ pub fn format_elapsed(d: SignedDuration) -> String {
     }
 }
 
+/// Topics matching `query` for the picker, best first: exact, then prefix, then
+/// substring (case-insensitive). Ties break by position in `recent`, then name.
+/// An empty query keeps every topic.
+#[must_use]
+pub fn rank_topics<'a>(query: &str, topics: &'a [Topic], recent: &[TopicId]) -> Vec<&'a Topic> {
+    let q = query.trim().to_lowercase();
+    let mut ranked: Vec<(u8, usize, String, &Topic)> = topics
+        .iter()
+        .filter_map(|t| {
+            let name = t.name.to_lowercase();
+            let group = if q.is_empty() || name == q {
+                0
+            } else if name.starts_with(&q) {
+                1
+            } else if name.contains(&q) {
+                2
+            } else {
+                return None;
+            };
+            let pos = recent.iter().position(|r| *r == t.id).unwrap_or(usize::MAX);
+            Some((group, pos, name, t))
+        })
+        .collect();
+    ranked.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
+    ranked.into_iter().map(|(_, _, _, t)| t).collect()
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -468,5 +495,53 @@ mod tests {
         assert_eq!(format_elapsed(SignedDuration::from_secs(0)), "0m");
         assert_eq!(format_elapsed(SignedDuration::from_secs(12 * 60)), "12m");
         assert_eq!(format_elapsed(SignedDuration::from_secs(65 * 60)), "1h05m");
+    }
+
+    fn topics(names: &[&str]) -> Vec<Topic> {
+        names
+            .iter()
+            .zip(1..)
+            .map(|(n, i)| Topic {
+                id: TopicId(i),
+                name: (*n).to_owned(),
+            })
+            .collect()
+    }
+
+    fn names(ranked: &[&Topic]) -> Vec<String> {
+        ranked.iter().map(|t| t.name.clone()).collect()
+    }
+
+    #[test]
+    fn rank_empty_query_recent_first() {
+        let ts = topics(&["a", "b", "c"]);
+        let r = rank_topics("", &ts, &[TopicId(3), TopicId(1)]);
+        assert_eq!(names(&r), ["c", "a", "b"]);
+    }
+
+    #[test]
+    fn rank_exact_before_prefix_before_substring() {
+        let ts = topics(&["rapid", "api-docs", "api"]);
+        assert_eq!(
+            names(&rank_topics("API", &ts, &[])),
+            ["api", "api-docs", "rapid"]
+        );
+    }
+
+    #[test]
+    fn rank_drops_non_matches() {
+        assert_eq!(
+            rank_topics("zz", &topics(&["a", "b"]), &[]),
+            Vec::<&Topic>::new()
+        );
+    }
+
+    #[test]
+    fn rank_recent_breaks_ties() {
+        let ts = topics(&["web-a", "web-b"]);
+        assert_eq!(
+            names(&rank_topics("web", &ts, &[TopicId(2)])),
+            ["web-b", "web-a"]
+        );
     }
 }

@@ -7,7 +7,7 @@ use super::logic::{self, Resolve};
 use super::model::{Error, Note, Slot, TimerInterval, TimerKind, Topic, TopicId};
 use super::store;
 use crate::core::ctx::Ctx;
-use crate::core::time::Instant;
+use crate::core::time::{Instant, day_of};
 
 pub enum Started {
     New(Topic),
@@ -261,6 +261,72 @@ pub fn notes(conn: &Connection) -> Result<Vec<Note>, Error> {
     Ok(store::notes(conn)?)
 }
 
+/// One line of the Today timeline. `what == None` is a break.
+pub struct TodayRow {
+    pub what: Option<Topic>,
+    pub start: Instant,
+    pub end: Option<Instant>,
+}
+
+/// Everything the Today view shows, read in one go.
+pub struct Today {
+    /// Intervals whose (effective) end falls on today's tracking day, oldest first.
+    /// Not clipped: a timer running since yesterday shows its real start.
+    pub rows: Vec<TodayRow>,
+    pub status: Option<Status>,
+    pub topics: Vec<Topic>,
+    /// Distinct topics from history, most recent first.
+    pub recent: Vec<TopicId>,
+    pub now: Instant,
+}
+
+/// Read model for the TUI Today view.
+pub fn today(ctx: &Ctx) -> Result<Today, Error> {
+    let now = ctx.clock.now();
+    let conn = ctx.db.conn();
+    let topics = store::topics(conn)?;
+    let all = history(conn, now)?;
+    let cutoff = ctx.config.day_cutoff;
+    let day = day_of(now, cutoff);
+    let name = |id: TopicId| {
+        topics
+            .iter()
+            .find(|t| t.id == id)
+            .cloned()
+            .unwrap_or(Topic {
+                id,
+                name: format!("#{}", id.0),
+            })
+    };
+    let mut recent: Vec<TopicId> = Vec::new();
+    for i in all.iter().rev() {
+        if let Slot::Topic(id) = i.what
+            && !recent.contains(&id)
+        {
+            recent.push(id);
+        }
+    }
+    let rows = all
+        .iter()
+        .filter(|i| day_of(i.effective_end(now), cutoff) == day)
+        .map(|i| TodayRow {
+            what: match i.what {
+                Slot::Topic(id) => Some(name(id)),
+                Slot::Break => None,
+            },
+            start: i.start,
+            end: i.end,
+        })
+        .collect();
+    Ok(Today {
+        rows,
+        status: status(ctx)?,
+        topics,
+        recent,
+        now,
+    })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -400,5 +466,36 @@ mod tests {
         assert_eq!(ns.len(), 1);
         assert_eq!((ns[0].at, ns[0].text.as_str()), (at(5000), text));
         assert_eq!(history(ctx.db.conn(), at(20_000)).unwrap(), vec![]);
+    }
+
+    #[test]
+    fn today_excludes_yesterday_keeps_running() {
+        let h = 3_600_000;
+        // Default cutoff 04:00 UTC; "today" = day of 34h (10:00 on day 2).
+        let mut ctx = ctx_at(10 * h);
+        start(&mut ctx, Some("a")).unwrap();
+        set_now(&mut ctx, 11 * h);
+        stop(&mut ctx).unwrap();
+        set_now(&mut ctx, 23 * h);
+        start(&mut ctx, Some("b")).unwrap();
+        set_now(&mut ctx, 34 * h);
+        let t = today(&ctx).unwrap();
+        assert_eq!(t.rows.len(), 1);
+        assert_eq!(t.rows[0].what.as_ref().map(|t| t.name.as_str()), Some("b"));
+        assert_eq!(t.rows[0].end, None);
+    }
+
+    #[test]
+    fn today_recent_is_most_recent_first() {
+        let mut ctx = ctx_at(0);
+        start(&mut ctx, Some("a")).unwrap();
+        set_now(&mut ctx, 1000);
+        start(&mut ctx, Some("b")).unwrap();
+        set_now(&mut ctx, 2000);
+        start(&mut ctx, Some("a")).unwrap();
+        let t = today(&ctx).unwrap();
+        let a = t.topics.iter().find(|t| t.name == "a").unwrap().id;
+        let b = t.topics.iter().find(|t| t.name == "b").unwrap().id;
+        assert_eq!(t.recent, vec![a, b]);
     }
 }

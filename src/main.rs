@@ -12,14 +12,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     // Read-only: a missing config file yields defaults and creates nothing.
     let config = config::load(&config::default_path()?)?;
-    // Later: no subcommand opens the TUI.
-    let Some(command) = cli.command else {
-        return Ok(());
-    };
     let mut ctx = Ctx {
         db: db::open(&db::resolve_path(cli.db.as_deref())?)?,
         clock: Box::new(SystemClock),
         config,
+    };
+    let Some(command) = cli.command else {
+        return lazytrack::tui::run(&mut ctx);
     };
     match command {
         Command::Start { topic } => {
