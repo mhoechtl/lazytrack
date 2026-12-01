@@ -24,7 +24,8 @@ struct Envelope {
 /// Sources lazytrack writes itself; external spool writers must not forge them.
 const RESERVED_SOURCES: &[&str] = &[crate::features::tracking::SOURCE];
 
-/// Source names are `[A-Za-z0-9_-]{1,64}`: no path separators, no dots, not reserved.
+/// Source names are `[a-z0-9_-]{1,64}`: no path separators, no dots, not reserved.
+/// Lowercase only, so a mistyped `Claude` cannot dodge the claude prompt filter.
 #[must_use]
 pub fn valid_source(source: &str) -> bool {
     !RESERVED_SOURCES.contains(&source)
@@ -32,7 +33,7 @@ pub fn valid_source(source: &str) -> bool {
         && source.len() <= MAX_SOURCE_LEN
         && source
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
 /// Wrap a JSON object from stdin into one spool line ending in `\n`.
@@ -190,7 +191,7 @@ mod tests {
         for ok in ["test", "claude", "a_b-1"] {
             assert!(valid_source(ok), "{ok}");
         }
-        for bad in ["", "../x", "a.b", &"a".repeat(65)] {
+        for bad in ["", "../x", "a.b", "Claude", &"a".repeat(65)] {
             assert!(!valid_source(bad), "{bad}");
         }
     }

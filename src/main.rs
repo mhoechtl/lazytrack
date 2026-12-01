@@ -14,7 +14,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Hooks call this; it must not depend on config, and only reads the DB.
     if let Some(Command::Event { source }) = &cli.command {
         // Claude hook input carries the prompt; only the claude command may write that source.
-        if source == claude::SOURCE {
+        if source.eq_ignore_ascii_case(claude::SOURCE) {
             let db = cli.db.clone();
             claude::cmd::event(&move |cwd| rules::hook_redact(db.as_deref(), cwd));
         } else {
