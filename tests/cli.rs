@@ -144,3 +144,33 @@ fn report_csv_one_row_per_topic() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn rules_edit_with_closed_stdin_applies_nothing() {
+    let dir = fresh_dir("rules-eof");
+    let db = dir.join("t.db");
+    let out = Command::new(env!("CARGO_BIN_EXE_lt"))
+        .args(["--db", db.to_str().unwrap(), "rules", "edit"])
+        .env("HOME", &dir)
+        .env("XDG_DATA_HOME", dir.join("data"))
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env_remove("VISUAL")
+        .env(
+            "EDITOR",
+            r#"printf '[[rule]]\nkind = "cwd"\npattern = "~/x"\nredact = true\n' >>"#,
+        )
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let c = rusqlite::Connection::open(&db).unwrap();
+    let n: i64 = c
+        .query_row("SELECT count(*) FROM rules", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 0, "{}", String::from_utf8_lossy(&out.stdout));
+    std::fs::remove_dir_all(&dir).unwrap();
+}

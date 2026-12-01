@@ -145,8 +145,9 @@ pub fn edit(ctx: &mut Ctx, after: &dyn Fn(&Connection, bool) -> Result<usize>) -
         print!("Apply? [Enter = yes, n = no] ");
         std::io::stdout().flush()?;
         let mut answer = String::new();
-        std::io::stdin().lock().read_line(&mut answer)?;
-        if answer.trim().eq_ignore_ascii_case("n") {
+        // EOF (no terminal, closed stdin) is not consent.
+        let read = std::io::stdin().lock().read_line(&mut answer)?;
+        if read == 0 || answer.trim().eq_ignore_ascii_case("n") {
             println!("nothing changed");
             return Ok(());
         }
