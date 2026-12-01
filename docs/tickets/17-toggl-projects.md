@@ -6,7 +6,7 @@
 
 ## Scope
 
-- Feature `export`. The `Tracker` trait from design §9 (`projects`, `list`, `push`, `update`, `delete`) in `tracker.rs`; Toggl is the only implementation, in `trackers/toggl.rs`. No code outside that file mentions Toggl (see `CLAUDE.md`, adapters).
+- Feature `export`. The `Tracker` trait from design §9 (`projects`, `list`, `push`, `update`, `delete`) in `tracker.rs`; Toggl is the only implementation, in `trackers/toggl.rs`. No code outside that file mentions Toggl (see `docs/dev/architecture.md`, adapters).
 - Auth: API token in a 0600 file under `~/.config/lazytrack/` (std only). A keyring crate is added only if the user asks for it; never in `config.toml`, never logged.
 - `lt topics sync`: pull workspaces, clients, projects → `topics` as `client/project`, with `external_id` and `workspace_id`. Archived projects become `active = false`; rules pointing at them are flagged (ticket 14's Rules tab).
 - Linking existing local topics (created by hand since ticket 03) to Toggl projects: exact-name matches link automatically; the rest are offered one by one with a guess, one key each.

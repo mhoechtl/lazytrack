@@ -77,7 +77,7 @@ Make daily time tracking cost almost nothing, and still end each week with accur
 | D18 | **No LLM, no git, no Waybar in V1** | User | V1 descriptions are the user's notes, editable at the weekly confirm. |
 | D19 | Rules live in the DB; `lt rules edit` round-trips them as TOML in `$EDITOR` | Proposed | One-key rules from the TUI must persist without rewriting a hand-edited file. |
 | D20 | Approved days are frozen against rule changes | Proposed, from review | |
-| D21 | One repo, one crate, feature-based modules; name `lazytrack`, binary `lt` | Proposed | Not multi-repo: one binary, one release, one version. See `CLAUDE.md`. |
+| D21 | One repo, one crate, feature-based modules; name `lazytrack`, binary `lt` | Proposed | Not multi-repo: one binary, one release, one version. See `docs/dev/architecture.md`. |
 | D22 | **Manual tracking comes first:** start/switch/stop a topic and start/stop a break from the TUI with one key | User | The tool is usable before any sensor exists. |
 | D23 | **Agent work while the user is away is tracked** and shown next to breaks | User | Marked `agent_only` so it can be reviewed and excluded. |
 | D24 | **Titles (window and Claude session) are matching input** and are structurally excluded from anything that leaves the machine | User + proposed | §5.5. |

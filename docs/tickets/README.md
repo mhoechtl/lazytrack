@@ -3,7 +3,7 @@
 Build order: setup → TUI with manual tracking → Claude hook → Hyprland watcher → Toggl → setup command.
 Each phase ends with a tool that is usable by itself.
 
-Every ticket follows the workflow in `/CLAUDE.md`: plan with superpowers, build test-first, verify, **prune tests**, tick the box here.
+Every ticket follows the workflow in `docs/dev/workflow.md`: plan with superpowers, build test-first, verify, **prune tests**, tick the box here.
 
 Sizes: S = up to half a day, M = about a day, L = two to three days. Split an L further when planning if it helps.
 
