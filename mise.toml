@@ -3,6 +3,8 @@ lockfile = true
 
 [tools]
 rust = { version = "1.100.1", components = "clippy,rustfmt" }
+uv = "0.13.9"
+"pipx:graphifyy" = { version = "0.9.56", uvx = true }
 
 [tasks.fmt]
 description = "Check formatting with cargo fmt"
@@ -23,3 +25,7 @@ depends = ["fmt", "lint", "test"]
 [tasks.install-hooks]
 description = "Point git at the repo's .githooks directory"
 run = "git config core.hooksPath .githooks"
+
+[tasks.graph]
+description = "Rebuild the graphify code graph locally (no LLM)"
+run = "graphify update ."
