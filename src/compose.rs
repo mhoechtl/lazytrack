@@ -165,13 +165,14 @@ pub fn attribution_inputs(
             });
         }
     }
-    // Break overrides are already in the spans; the rest also act on agent time.
+    // Overrides also act on agent time; replaying Break keeps a later break above an
+    // older Topic override on the same range.
     for o in review::service::overrides(ctx)? {
         let action = match o.action {
             review::Action::Topic(t) => attribution::OverrideAction::Topic(t.0),
             review::Action::Delete => attribution::OverrideAction::Delete,
             review::Action::DropAgent => attribution::OverrideAction::DropAgent,
-            review::Action::Break => continue,
+            review::Action::Break => attribution::OverrideAction::Break,
         };
         input.overrides.push(attribution::RangeOverride {
             start: o.start,
@@ -281,5 +282,37 @@ mod tests {
             .unwrap()
             .len();
         assert_eq!(n, 2);
+    }
+
+    #[test]
+    fn break_over_older_topic_override_is_not_counted_as_work() {
+        let mut ctx = Ctx {
+            db: open_in_memory().unwrap(),
+            clock: Box::new(FixedClock(at(T))),
+            config: Config::default(),
+        };
+        tracking::service::start(&mut ctx, Some("a")).unwrap();
+        ctx.clock = Box::new(FixedClock(at(T + 120 * MIN)));
+        tracking::service::stop(&mut ctx).unwrap();
+        ctx.db
+            .conn()
+            .execute("INSERT INTO topics(project) VALUES ('b')", ())
+            .unwrap();
+        let b = tracking::TopicId(ctx.db.conn().last_insert_rowid());
+        ctx.clock = Box::new(FixedClock(at(T + 130 * MIN)));
+        review::service::set_slot(&mut ctx, at(T), at(T + 30 * MIN), Slot::Topic(b)).unwrap();
+        ctx.clock = Box::new(FixedClock(at(T + 140 * MIN)));
+        review::service::set_slot(&mut ctx, at(T + 15 * MIN), at(T + 30 * MIN), Slot::Break)
+            .unwrap();
+        let days = open_days(&ctx);
+        refresh(&mut ctx, &days).unwrap();
+        let day = day_of(at(T), ctx.config.day_cutoff);
+        let on_b: i64 = attribution::service::blocks(ctx.db.conn(), day, day)
+            .unwrap()
+            .iter()
+            .filter(|x| x.topic == Some(b.0))
+            .map(|x| x.share_seconds)
+            .sum();
+        assert_eq!(on_b, 15 * 60);
     }
 }
