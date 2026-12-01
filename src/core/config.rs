@@ -26,8 +26,8 @@ struct Raw {
     day_cutoff: Option<String>,
 }
 
-/// Parse config text. Errors carry the TOML message only, never the source
-/// line, so file content cannot leak into an error.
+/// Parse config text. Errors never carry file content: unknown keys name the
+/// key, everything else names only the line.
 pub fn parse(text: &str) -> Result<Config> {
     let raw: Raw = toml::from_str(text).map_err(|e| {
         let msg = e.message();
@@ -36,7 +36,14 @@ pub fn parse(text: &str) -> Result<Config> {
         {
             return Error::ConfigUnknownKey(key.to_owned());
         }
-        Error::ConfigParse(msg.to_owned())
+        // Other messages can embed the offending value, so report the line only.
+        let line = e
+            .span()
+            .map(|r| text.get(..r.start).unwrap_or("").matches('\n').count() + 1);
+        Error::ConfigParse(match line {
+            Some(n) => format!("invalid config at line {n}"),
+            None => "invalid config".to_owned(),
+        })
     })?;
     let mut config = Config::default();
     if let Some(s) = raw.day_cutoff {
@@ -106,6 +113,15 @@ mod tests {
         let e = parse("day_cutoff = \"secret-value").unwrap_err();
         assert!(matches!(e, Error::ConfigParse(_)));
         assert!(!e.to_string().contains("secret-value"));
+    }
+
+    #[test]
+    fn wrong_type_names_line_not_value() {
+        let e = parse("\n\nday_cutoff = 12345").unwrap_err();
+        let m = e.to_string();
+        assert!(matches!(e, Error::ConfigParse(_)));
+        assert!(!m.contains("12345"), "{m}");
+        assert!(m.contains("line 3"), "{m}");
     }
 
     #[test]
