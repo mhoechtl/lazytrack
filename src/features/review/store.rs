@@ -18,6 +18,7 @@ pub fn insert(
         Action::Topic(t) => ("topic", Some(t.0)),
         Action::Break => ("break", None),
         Action::Delete => ("delete", None),
+        Action::DropAgent => ("drop_agent", None),
     };
     conn.execute(
         "INSERT INTO overrides(start_ts, start_offset, end_ts, end_offset, action, topic_id, created_at) \
@@ -67,6 +68,7 @@ pub fn all(conn: &Connection) -> Result<Vec<Override>> {
             ("topic", Some(t)) => Action::Topic(TopicId(t)),
             ("break", _) => Action::Break,
             ("delete", _) => Action::Delete,
+            ("drop_agent", _) => Action::DropAgent,
             _ => continue,
         };
         out.push(Override {

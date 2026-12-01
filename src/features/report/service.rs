@@ -1,23 +1,29 @@
-//! Report use case: effective spans, split by day, totalled and rounded.
+//! Report use case: attribution blocks per day, totalled and rounded.
+//! Callers refresh attribution for the range first (see `compose::report`).
 
 use super::logic;
 use super::model::{DayReport, Error, Range};
 use crate::core::ctx::Ctx;
-use crate::features::{review, tracking};
+use crate::features::{attribution, review, tracking};
 
 /// One rounded report per day of `range`, oldest first. Empty days included.
 pub fn report(ctx: &Ctx, range: Range) -> Result<Vec<DayReport>, Error> {
     let conn = ctx.db.conn();
+    let days = logic::days(range);
+    let (Some(first), Some(last)) = (days.first(), days.last()) else {
+        return Ok(Vec::new());
+    };
+    let blocks = attribution::service::blocks(conn, *first, *last)?;
     let spans = review::service::spans(ctx)?;
     let split = logic::split_by_day(&spans, ctx.config.day_cutoff);
     let topics = tracking::service::topics(conn)?;
     let notes = tracking::service::notes(conn)?;
     let cfg = &ctx.config;
-    Ok(logic::days(range)
+    Ok(days
         .into_iter()
         .map(|d| {
             logic::round(
-                &logic::day_report(d, &split, &topics, &notes),
+                &logic::day_report(d, &blocks, &split, &topics, &notes),
                 cfg.round_minutes,
                 cfg.min_minutes,
             )

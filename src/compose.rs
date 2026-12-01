@@ -1,15 +1,20 @@
-//! Composition glue between `matching` and `claude`. Neither feature imports the
-//! other; this module hands `claude` the rules as plain closures.
+//! Composition glue between features that must not import each other: `matching`
+//! rules handed to `claude` as closures, and attribution inputs gathered from
+//! `review` and `claude` (attribution sits upstream of `review`).
 
 use std::path::Path;
 
 use rusqlite::Connection;
 
+use crate::core::ctx::Ctx;
 use crate::core::db;
 use crate::core::error::Result;
+use crate::core::time::{Day, Instant, day_of};
 use crate::features::claude::{self, Assignment, Rules, SessionFacts};
 use crate::features::matching::{self, Matcher, Subject};
 use crate::features::spool::SpoolLine;
+use crate::features::tracking::Slot;
+use crate::features::{attribution, report, review};
 
 /// `$HOME`, or empty (then `~` rules match nothing).
 #[must_use]
@@ -88,4 +93,193 @@ pub fn after_rules_change(
     };
     claude::service::reassign_all(conn, now, &r)?;
     Ok(n)
+}
+
+/// Tracking-day window `[start, end)` covering `days`, in the current offset.
+fn day_window(ctx: &Ctx, days: &[Day]) -> Result<Option<(jiff::Timestamp, jiff::Timestamp)>> {
+    let (Some(first), Some(last)) = (
+        days.iter().min_by_key(|d| d.0),
+        days.iter().max_by_key(|d| d.0),
+    ) else {
+        return Ok(None);
+    };
+    let offset = ctx.clock.now().offset;
+    let cut = ctx.config.day_cutoff.0;
+    let start = offset.to_timestamp(first.0.to_datetime(cut))?;
+    let end = offset.to_timestamp(last.0.tomorrow()?.to_datetime(cut))?;
+    Ok(Some((start, end)))
+}
+
+fn clip(
+    s: Instant,
+    e: Instant,
+    from: jiff::Timestamp,
+    to: jiff::Timestamp,
+) -> Option<(Instant, Instant)> {
+    let s = if s.utc < from {
+        Instant { utc: from, ..s }
+    } else {
+        s
+    };
+    let e = if e.utc > to {
+        Instant { utc: to, ..e }
+    } else {
+        e
+    };
+    (s.utc < e.utc).then_some((s, e))
+}
+
+/// Attribution inputs for `[from, to)`: timer spans with every override already
+/// applied (`review`), Claude turns, and the overrides that act on agent time.
+pub fn attribution_inputs(
+    ctx: &Ctx,
+    from: jiff::Timestamp,
+    to: jiff::Timestamp,
+) -> std::result::Result<attribution::Inputs, review::Error> {
+    let mut input = attribution::Inputs::default();
+    for s in review::service::spans(ctx)? {
+        let Some((a, b)) = clip(s.start, s.end, from, to) else {
+            continue;
+        };
+        match s.what {
+            Slot::Topic(t) => input.foreground.push(attribution::Interval {
+                start: a,
+                end: b,
+                topic: t.0,
+            }),
+            Slot::Break => input.breaks.push((a, b)),
+        }
+    }
+    let turns = claude::service::turns_for_attribution(
+        ctx.db.conn(),
+        from.as_millisecond(),
+        to.as_millisecond(),
+    )?;
+    for (session_id, topic, s, e) in turns {
+        if let Some((start, end)) = clip(s, e, from, to) {
+            input.turns.push(attribution::AgentTurn {
+                start,
+                end,
+                topic,
+                session_id,
+            });
+        }
+    }
+    // Break overrides are already in the spans; the rest also act on agent time.
+    for o in review::service::overrides(ctx)? {
+        let action = match o.action {
+            review::Action::Topic(t) => attribution::OverrideAction::Topic(t.0),
+            review::Action::Delete => attribution::OverrideAction::Delete,
+            review::Action::DropAgent => attribution::OverrideAction::DropAgent,
+            review::Action::Break => continue,
+        };
+        input.overrides.push(attribution::RangeOverride {
+            start: o.start,
+            end: o.end,
+            action,
+            order: (o.created_at.as_millisecond(), o.id),
+        });
+    }
+    Ok(input)
+}
+
+/// Rebuild attribution for `days`. No day can be approved yet, so all are rebuilt.
+pub fn refresh(ctx: &mut Ctx, days: &[Day]) -> std::result::Result<(), review::Error> {
+    let Some((from, to)) = day_window(ctx, days)? else {
+        return Ok(());
+    };
+    let input = attribution_inputs(ctx, from, to)?;
+    let w = attribution::Weights {
+        foreground: ctx.config.foreground_weight,
+        background: ctx.config.background_weight,
+    };
+    let cutoff = ctx.config.day_cutoff;
+    attribution::service::rebuild(ctx.db.conn_mut(), days, &input, w, cutoff, &|_| false)?;
+    Ok(())
+}
+
+/// Today and yesterday: the days a fresh ingest can touch.
+#[must_use]
+pub fn open_days(ctx: &Ctx) -> Vec<Day> {
+    let today = day_of(ctx.clock.now(), ctx.config.day_cutoff);
+    let mut days = vec![today];
+    if let Ok(y) = today.0.yesterday() {
+        days.insert(0, Day(y));
+    }
+    days
+}
+
+/// Rebuild the range's days, then build the report from their blocks.
+pub fn report(
+    ctx: &mut Ctx,
+    range: report::Range,
+) -> std::result::Result<Vec<report::DayReport>, report::Error> {
+    refresh(ctx, &report::logic::days(range))?;
+    report::service::report(ctx, range)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::core::config::Config;
+    use crate::core::db::open_in_memory;
+    use crate::core::time::FixedClock;
+    use crate::features::tracking;
+
+    /// 2026-03-10 10:00 UTC, in ms.
+    const T: i64 = 1_773_136_800_000;
+    const MIN: i64 = 60_000;
+
+    fn at(ms: i64) -> Instant {
+        Instant {
+            utc: jiff::Timestamp::from_millisecond(ms).unwrap(),
+            offset: jiff::tz::Offset::UTC,
+        }
+    }
+
+    #[test]
+    fn refresh_splits_timer_and_turn_and_honours_drop_agent() {
+        let mut ctx = Ctx {
+            db: open_in_memory().unwrap(),
+            clock: Box::new(FixedClock(at(T))),
+            config: Config::default(),
+        };
+        tracking::service::start(&mut ctx, Some("b")).unwrap();
+        ctx.clock = Box::new(FixedClock(at(T + 30 * MIN)));
+        tracking::service::take_break(&mut ctx, None, None).unwrap();
+        ctx.clock = Box::new(FixedClock(at(T + 60 * MIN)));
+        tracking::service::stop(&mut ctx).unwrap();
+        ctx.db
+            .conn()
+            .execute(
+                "INSERT INTO claude_turns(session_id, cwd, start, end, utc_offset, source) \
+                 VALUES ('s', '', ?1, ?2, 0, 'hook')",
+                (T, T + 60 * MIN),
+            )
+            .unwrap();
+        let days = open_days(&ctx);
+        refresh(&mut ctx, &days).unwrap();
+        let day = day_of(at(T), ctx.config.day_cutoff);
+        let got: Vec<(Option<i64>, bool, i64)> =
+            attribution::service::blocks(ctx.db.conn(), day, day)
+                .unwrap()
+                .iter()
+                .map(|b| (b.topic, b.agent_only, b.share_seconds))
+                .collect();
+        assert_eq!(
+            got,
+            vec![
+                (Some(1), false, 1200),
+                (None, false, 600),
+                (None, true, 1800)
+            ]
+        );
+        review::service::drop_agent(&mut ctx, at(T + 30 * MIN), at(T + 60 * MIN)).unwrap();
+        refresh(&mut ctx, &days).unwrap();
+        let n = attribution::service::blocks(ctx.db.conn(), day, day)
+            .unwrap()
+            .len();
+        assert_eq!(n, 2);
+    }
 }

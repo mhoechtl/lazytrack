@@ -320,9 +320,11 @@ pub fn notes(conn: &Connection) -> Result<Vec<Note>, Error> {
     Ok(store::notes(conn)?)
 }
 
-/// One line of the Today timeline. `what == None` is a break.
+/// One line of the Today timeline. `what == None` is a break, or unsorted when `agent`.
 pub struct TodayRow {
     pub what: Option<Topic>,
+    /// Agent-only time (no timer ran); `d` drops it.
+    pub agent: bool,
     pub start: Instant,
     pub end: Option<Instant>,
 }
@@ -375,6 +377,7 @@ pub fn today(ctx: &Ctx) -> Result<Today, Error> {
                 Slot::Topic(id) => Some(name(id)),
                 Slot::Break => None,
             },
+            agent: false,
             start: i.start,
             end: i.end,
         })

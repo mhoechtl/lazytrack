@@ -14,12 +14,22 @@ pub struct Config {
     pub round_minutes: u32,
     /// Report drops topics shorter than this per day; 0 = keep all.
     pub min_minutes: u32,
+    /// Attribution weight of the foreground timer topic.
+    pub foreground_weight: u32,
+    /// Attribution weight of each background (agent) topic.
+    pub background_weight: u32,
 }
 
 /// Default report rounding unit (design §14.4).
 pub const DEFAULT_ROUND_MINUTES: u32 = 15;
 /// Default minimum topic time per day in reports; 0 = off.
 pub const DEFAULT_MIN_MINUTES: u32 = 0;
+/// Default foreground weight: the timer counts twice an agent (design D16).
+pub const DEFAULT_FOREGROUND_WEIGHT: u32 = 2;
+/// Default background weight per agent topic (design D16).
+pub const DEFAULT_BACKGROUND_WEIGHT: u32 = 1;
+/// Largest accepted attribution weight.
+const MAX_WEIGHT: i64 = 100;
 /// Largest accepted value for the minute keys.
 const MAX_MINUTES: i64 = 240;
 
@@ -29,6 +39,8 @@ impl Default for Config {
             day_cutoff: DEFAULT_DAY_CUTOFF,
             round_minutes: DEFAULT_ROUND_MINUTES,
             min_minutes: DEFAULT_MIN_MINUTES,
+            foreground_weight: DEFAULT_FOREGROUND_WEIGHT,
+            background_weight: DEFAULT_BACKGROUND_WEIGHT,
         }
     }
 }
@@ -39,6 +51,21 @@ struct Raw {
     day_cutoff: Option<String>,
     round_minutes: Option<i64>,
     min_minutes: Option<i64>,
+    attribution: Option<RawAttribution>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAttribution {
+    foreground_weight: Option<i64>,
+    background_weight: Option<i64>,
+}
+
+fn weight(key: &str, v: i64) -> Result<u32> {
+    u32::try_from(v)
+        .ok()
+        .filter(|w| (1..=MAX_WEIGHT).contains(&i64::from(*w)))
+        .ok_or_else(|| Error::ConfigParse(format!("{key}: expected 1..={MAX_WEIGHT}")))
 }
 
 fn minutes(key: &str, v: i64) -> Result<u32> {
@@ -84,6 +111,14 @@ pub fn parse(text: &str) -> Result<Config> {
     if let Some(v) = raw.min_minutes {
         config.min_minutes = minutes("min_minutes", v)?;
     }
+    if let Some(a) = raw.attribution {
+        if let Some(v) = a.foreground_weight {
+            config.foreground_weight = weight("foreground_weight", v)?;
+        }
+        if let Some(v) = a.background_weight {
+            config.background_weight = weight("background_weight", v)?;
+        }
+    }
     Ok(config)
 }
 
@@ -121,6 +156,26 @@ mod tests {
     fn rounding_keys_parsed() {
         let c = parse("round_minutes = 6\nmin_minutes = 2").unwrap();
         assert_eq!((c.round_minutes, c.min_minutes), (6, 2));
+    }
+
+    #[test]
+    fn attribution_weights() {
+        let c = parse("[attribution]\nforeground_weight = 3\nbackground_weight = 1").unwrap();
+        assert_eq!((c.foreground_weight, c.background_weight), (3, 1));
+        let d = parse("").unwrap();
+        assert_eq!(
+            (d.foreground_weight, d.background_weight),
+            (DEFAULT_FOREGROUND_WEIGHT, DEFAULT_BACKGROUND_WEIGHT)
+        );
+        for bad in ["0", "-1", "101"] {
+            let t = format!("[attribution]\nforeground_weight = {bad}");
+            assert!(matches!(parse(&t), Err(Error::ConfigParse(_))), "{bad}");
+        }
+        let e = parse("[attribution]\nweight = 1").unwrap_err();
+        assert!(
+            matches!(e, Error::ConfigUnknownKey(ref k) if k == "weight"),
+            "{e}"
+        );
     }
 
     #[test]

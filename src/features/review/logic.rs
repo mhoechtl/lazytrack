@@ -29,6 +29,9 @@ pub fn apply_overrides(spans: &[Span], overrides: &[Override]) -> Vec<Span> {
     ordered.sort_by_key(|o| (o.created_at, o.id));
     let mut out: Vec<Span> = spans.to_vec();
     for o in ordered {
+        if o.action == Action::DropAgent {
+            continue;
+        }
         let mut next = Vec::with_capacity(out.len() + 2);
         for s in out {
             if s.end.utc <= o.start.utc || s.start.utc >= o.end.utc {
@@ -45,7 +48,7 @@ pub fn apply_overrides(spans: &[Span], overrides: &[Override]) -> Vec<Span> {
         let what = match o.action {
             Action::Topic(t) => Some(Slot::Topic(t)),
             Action::Break => Some(Slot::Break),
-            Action::Delete => None,
+            Action::Delete | Action::DropAgent => None,
         };
         if let Some(what) = what {
             next.push(Span {
@@ -150,6 +153,15 @@ mod tests {
         let base = [span(A, 9 * H, 10 * H)];
         assert_eq!(
             apply_overrides(&base, &[ov(1, 0, 11 * H, 12 * H, Action::Delete)]),
+            base.to_vec()
+        );
+    }
+
+    #[test]
+    fn drop_agent_keeps_timer_span() {
+        let base = [span(A, 9 * H, 11 * H)];
+        assert_eq!(
+            apply_overrides(&base, &[ov(1, 0, 9 * H, 10 * H, Action::DropAgent)]),
             base.to_vec()
         );
     }

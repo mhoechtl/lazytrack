@@ -181,6 +181,11 @@ One line in the shell rc, added by `lt setup`: on each prompt, append `{ts, cwd,
 3. Claimants with the same topic merge and keep the highest weight. The slice is divided between the distinct topics in proportion to weight. Shares always sum to the slice's wall-clock length. Weights are two config values; with no foreground claimant the background ones share the slice equally.
 4. Results are stored as `allocations(slice_start, slice_end, topic_id, share, agent_only, evidence)`. Blocks and entries are built from allocations.
 
+Implementation choices (code: [`src/features/attribution/logic.rs`](src/features/attribution/logic.rs), inputs gathered in [`src/compose.rs`](src/compose.rs)):
+- **Unsorted.** A turn whose session has no topic claims as unsorted; it is never dropped or given a made-up topic.
+- **Overrides last.** Per slice, oldest first: a topic override gives the whole slice to that topic and drops agent time; delete empties it; a break override removes only the foreground, so agent time becomes agent-only; `drop_agent` (the `d` key on an agent-only row) removes only agent time. Leftover seconds go to the foreground topic.
+- **Rebuilt, never stale.** Allocations and blocks for today and yesterday are rebuilt after every ingest, and a report or the Today view rebuilds its days before reading. Nothing to run by hand.
+
 Examples:
 - Agent works 30 min in repo A while the user is focused on project B → B 20, A 10.
 - Two sessions in the same repo plus focus on that repo's editor → 100% to that topic, once.

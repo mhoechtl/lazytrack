@@ -20,6 +20,8 @@ pub struct DayReport {
     /// Seconds descending, then name.
     pub topics: Vec<TopicTotal>,
     pub break_seconds: i64,
+    /// Exact seconds no timer claimed but an agent did; included in topic totals.
+    pub agent_only_seconds: i64,
     /// Exact topic seconds before rounding.
     pub tracked_seconds: i64,
 }

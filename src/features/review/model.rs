@@ -19,6 +19,8 @@ pub enum Action {
     Topic(TopicId),
     Break,
     Delete,
+    /// Removes agent-only time in the range (see `attribution`); timer spans are untouched.
+    DropAgent,
 }
 
 impl Action {

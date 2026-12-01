@@ -120,6 +120,7 @@ mod tests {
                 })
                 .collect(),
             break_seconds: 0,
+            agent_only_seconds: 0,
             tracked_seconds: 0,
         }
     }

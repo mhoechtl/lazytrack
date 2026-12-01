@@ -79,6 +79,16 @@ pub fn delete(ctx: &mut Ctx, span: &Span) -> Result<(), Error> {
     Ok(())
 }
 
+/// Drop agent-only time in `[start, end]` (one undoable batch).
+pub fn drop_agent(ctx: &mut Ctx, start: Instant, end: Instant) -> Result<(), Error> {
+    write(ctx, &[(start, end, Action::DropAgent)])
+}
+
+/// Every stored override, oldest batch first.
+pub fn overrides(ctx: &Ctx) -> Result<Vec<super::model::Override>, Error> {
+    Ok(store::all(ctx.db.conn())?)
+}
+
 /// Extend `span` over the gap and `next`.
 pub fn merge_next(ctx: &mut Ctx, span: &Span, next: &Span) -> Result<(), Error> {
     write(ctx, &[(span.start, next.end, Action::of(span.what))])

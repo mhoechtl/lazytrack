@@ -1,5 +1,6 @@
 //! Reports: `lt report [DAY|week] --format md|csv` and the TUI Week tab.
-//! Reads effective spans from `review`; rounding happens only when rendering.
+//! Totals come from `attribution` blocks, breaks from `review` spans; rounding
+//! happens only when rendering.
 
 pub mod cmd;
 pub mod logic;

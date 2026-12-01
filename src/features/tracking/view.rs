@@ -21,7 +21,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("n", "note"),
     ("a", "reassign"),
     ("e", "edit"),
-    ("d", "delete"),
+    ("d", "delete / drop agent"),
     ("m", "merge"),
     ("c", "cut"),
     ("u", "undo"),
@@ -160,6 +160,11 @@ pub enum Effect {
     },
     Delete {
         start: Instant,
+    },
+    /// Drop the agent-only time of a row.
+    DropAgent {
+        start: Instant,
+        end: Instant,
     },
     MergeNext {
         start: Instant,
@@ -479,6 +484,14 @@ fn row_key(state: &mut State, key: char) -> Effect {
     };
     let start = row.start;
     let now = state.today.as_ref().map_or(row.start, |t| t.now);
+    if row.agent {
+        let end = row.end.unwrap_or(now);
+        if key == 'd' {
+            return Effect::DropAgent { start, end };
+        }
+        state.message = Some("agent-only time: d drops it".to_owned());
+        return Effect::None;
+    }
     let prefill = format!("{}-{}", hhmm(row.start), hhmm(row.end.unwrap_or(now)));
     let is_last = state
         .today
@@ -555,9 +568,19 @@ fn timeline(t: &Today) -> Vec<ListItem<'static>> {
         .iter()
         .map(|r| {
             let end = r.end.map_or_else(|| "now  ".to_owned(), hhmm);
-            let what = r.what.as_ref().map_or("break", |t| t.name.as_str());
+            let name = r
+                .what
+                .as_ref()
+                .map_or(if r.agent { "unsorted" } else { "break" }, |t| {
+                    t.name.as_str()
+                });
+            let what = if r.agent {
+                format!("agent: {name}")
+            } else {
+                name.to_owned()
+            };
             let len = format_elapsed(r.start.utc.duration_until(r.end.unwrap_or(t.now).utc));
-            let style = if r.what.is_none() {
+            let style = if r.what.is_none() || r.agent {
                 Style::default().add_modifier(Modifier::DIM)
             } else {
                 Style::default()
@@ -712,6 +735,7 @@ mod tests {
                 let i = i64::try_from(i).unwrap();
                 TodayRow {
                     what: None,
+                    agent: false,
                     start: at(i * 1000),
                     end: Some(at(i * 1000 + 500)),
                 }
@@ -817,6 +841,21 @@ mod tests {
         assert_eq!(
             update(&mut s, key(KeyCode::Enter)),
             Effect::Start(Some("acme2".to_owned()))
+        );
+    }
+
+    #[test]
+    fn d_on_agent_row_drops_agent() {
+        let mut s = loaded(2, None, None);
+        if let Some(t) = s.today.as_mut() {
+            t.rows[1].agent = true;
+        }
+        assert_eq!(
+            update(&mut s, key(KeyCode::Char('d'))),
+            Effect::DropAgent {
+                start: at(1000),
+                end: at(1500)
+            }
         );
     }
 }

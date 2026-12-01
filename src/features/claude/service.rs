@@ -17,7 +17,7 @@ use super::model::{HookEvent, HookKind, LaneRow, Rules, SessionFacts, Transcript
 use super::store::{self, EventRow};
 use crate::core::ctx::Ctx;
 use crate::core::error::Result;
-use crate::core::time::Day;
+use crate::core::time::{Day, Instant};
 
 /// Bytes read from the end of a transcript at `Stop`. A turn's `turn_duration` line is
 /// near the end; large tool outputs between it and the title lines fit well within this.
@@ -331,6 +331,18 @@ pub fn place(
     session_id: &str,
 ) -> Result<Option<(String, Option<String>, bool)>> {
     store::place(conn, session_id)
+}
+
+/// `(session_id, topic_id, start, end)` of one turn.
+pub type TurnSpan = (String, Option<i64>, Instant, Instant);
+
+/// Turns overlapping `[from_ms, to_ms)` for attribution: session id, topic, start,
+/// end. No title or cwd leaves this feature.
+pub fn turns_for_attribution(conn: &Connection, from_ms: i64, to_ms: i64) -> Result<Vec<TurnSpan>> {
+    Ok(store::turns_between(conn, from_ms, to_ms)?
+        .into_iter()
+        .map(|t| (t.session_id, t.topic_id, t.turn.start, t.turn.end))
+        .collect())
 }
 
 /// Lane rows for `day`, using the day cutoff and the current offset.

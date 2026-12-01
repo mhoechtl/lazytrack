@@ -70,6 +70,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "rules",
         sql: include_str!("../../migrations/006_rules.sql"),
     },
+    Migration {
+        version: 7,
+        name: "attribution",
+        sql: include_str!("../../migrations/007_attribution.sql"),
+    },
 ];
 
 /// Default database location under `XDG_DATA_HOME`, falling back to `$HOME/.local/share`.
@@ -314,5 +319,26 @@ mod tests {
                 .execute("INSERT INTO topics(project) VALUES ('acme')", [])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn overrides_survive_attribution_migration() {
+        let mut c = Connection::open_in_memory().unwrap();
+        migrate(&mut c, &MIGRATIONS[..6]).unwrap();
+        c.execute_batch(
+            "INSERT INTO overrides(id, start_ts, start_offset, end_ts, end_offset, action, created_at) \
+             VALUES (42, 1, 0, 2, 0, 'break', 77)",
+        )
+        .unwrap();
+        migrate(&mut c, MIGRATIONS).unwrap();
+        assert_eq!(
+            count(&c, "SELECT created_at FROM overrides WHERE id = 42"),
+            77
+        );
+        c.execute_batch(
+            "INSERT INTO overrides(start_ts, start_offset, end_ts, end_offset, action, created_at) \
+             VALUES (1, 0, 2, 0, 'drop_agent', 78)",
+        )
+        .unwrap();
     }
 }

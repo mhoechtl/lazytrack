@@ -10,15 +10,17 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
+use crate::compose;
 use crate::core::ctx::Ctx;
 use crate::core::time::day_of;
+use crate::features::attribution;
 use crate::features::claude;
 use crate::features::matching;
 use crate::features::report;
 use crate::features::review;
 use crate::features::tracking::service::{self, Breaked, Started, Status, Stopped, TodayRow};
 use crate::features::tracking::view::{self, Effect, HINTS, Msg, State};
-use crate::features::tracking::{Slot, Topic, logic};
+use crate::features::tracking::{Slot, Topic, TopicId, logic};
 
 const TABS: &[&str] = &["Inbox", "Today", "Week", "Rules"];
 const TODAY: usize = 1;
@@ -194,11 +196,11 @@ fn step(tab: usize, forward: bool) -> usize {
 }
 
 /// Reload the active tab only.
-fn reload(ctx: &Ctx, app: &mut App) {
+fn reload(ctx: &mut Ctx, app: &mut App) {
     if app.tab == WEEK {
         let today = day_of(ctx.clock.now(), ctx.config.day_cutoff);
         let msg = match report::logic::parse_range(Some("week"), today)
-            .and_then(|r| report::service::report(ctx, r))
+            .and_then(|r| compose::report(ctx, r))
         {
             Ok(r) => report::view::Msg::Loaded(r),
             Err(e) => report::view::Msg::Failed(e.to_string()),
@@ -206,6 +208,9 @@ fn reload(ctx: &Ctx, app: &mut App) {
         report::view::update(&mut app.week, msg);
         return;
     }
+    // Best effort: a failed rebuild shows the last stored blocks.
+    let days = compose::open_days(ctx);
+    let _ = compose::refresh(ctx, &days);
     let msg = match load_today(ctx) {
         Ok(t) => {
             // The lane is best effort; a failure leaves it empty.
@@ -247,12 +252,23 @@ fn load_today(ctx: &Ctx) -> Result<service::Today, String> {
         .filter(|s| day_of(s.end, cutoff) == day)
         .map(|s| TodayRow {
             what: name(s.what),
+            agent: false,
             start: s.start,
             end: Some(s.end),
         })
         .collect();
+    // Agent-only blocks sit next to the breaks they overlap.
+    let blocks =
+        attribution::service::blocks(ctx.db.conn(), day, day).map_err(|e| e.to_string())?;
+    rows.extend(blocks.iter().filter(|b| b.agent_only).map(|b| TodayRow {
+        what: b.topic.and_then(|id| name(Slot::Topic(TopicId(id)))),
+        agent: true,
+        start: b.start,
+        end: Some(b.end),
+    }));
+    rows.sort_by_key(|r| (r.start.utc, r.agent));
     if running
-        && let Some(last) = rows.last_mut()
+        && let Some(last) = rows.iter_mut().rev().find(|r| !r.agent)
         && last.end.is_some_and(|e| e.utc == today.now.utc)
     {
         last.end = None;
@@ -295,6 +311,10 @@ fn edit_effect(ctx: &mut Ctx, effect: Effect) -> Result<String, String> {
             let (span, _) = span_at(ctx, start)?;
             review::service::delete(ctx, &span).map_err(|e| err(&e))?;
             Ok("deleted (u to undo)".to_owned())
+        }
+        Effect::DropAgent { start, end } => {
+            review::service::drop_agent(ctx, start, end).map_err(|e| err(&e))?;
+            Ok("agent time dropped (u to undo)".to_owned())
         }
         Effect::MergeNext { start } => {
             let (span, next) = span_at(ctx, start)?;

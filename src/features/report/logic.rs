@@ -6,6 +6,7 @@ use jiff::ToSpan;
 
 use super::model::{DayReport, Error, Format, Range, TopicTotal};
 use crate::core::time::{Cutoff, Day, day_of};
+use crate::features::attribution::Block;
 use crate::features::review::Span;
 use crate::features::tracking::{Note, Slot, Topic};
 
@@ -46,41 +47,73 @@ fn secs(s: &Span) -> i64 {
     s.start.utc.duration_until(s.end.utc).as_secs()
 }
 
-/// Exact totals for `day`. Notes inside a topic span of that day become its description.
+/// Name shown for time with no topic (an agent session no rule placed).
+pub const UNSORTED: &str = "unsorted";
+
+/// Exact totals for `day` from attribution blocks. Agent-only time counts toward its
+/// topic and is also summed in `agent_only_seconds`. Breaks come from the effective
+/// spans. Notes inside a block of that day become its topic's description.
 #[must_use]
-pub fn day_report(day: Day, spans: &[(Day, Span)], topics: &[Topic], notes: &[Note]) -> DayReport {
-    let name = |slot: Slot| match slot {
-        Slot::Topic(id) => topics
+pub fn day_report(
+    day: Day,
+    blocks: &[Block],
+    spans: &[(Day, Span)],
+    topics: &[Topic],
+    notes: &[Note],
+) -> DayReport {
+    let name = |id: Option<i64>| match id {
+        Some(id) => topics
             .iter()
-            .find(|t| t.id == id)
-            .map_or_else(|| format!("#{}", id.0), |t| t.name.clone()),
-        Slot::Break => String::new(),
+            .find(|t| t.id.0 == id)
+            .map_or_else(|| format!("#{id}"), |t| t.name.clone()),
+        None => UNSORTED.to_owned(),
     };
+    let today: Vec<&Block> = blocks.iter().filter(|b| b.day == day).collect();
+    // Each note goes to one block: the densest covering it (the timer's, when shared).
+    let density = |b: &Block| {
+        let len = b.start.utc.duration_until(b.end.utc).as_millis().max(1);
+        i128::from(b.share_seconds) * 1_000_000 / len
+    };
+    let owner = |note: &Note| {
+        today
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.start.utc <= note.at.utc && note.at.utc < b.end.utc)
+            .max_by_key(|(i, b)| (density(b), std::cmp::Reverse(*i)))
+            .map(|(i, _)| i)
+    };
+    let owners: Vec<Option<usize>> = notes.iter().map(owner).collect();
     let mut totals: Vec<(TopicTotal, Vec<&Note>)> = Vec::new();
-    let mut break_seconds = 0;
-    for (_, s) in spans.iter().filter(|(d, _)| *d == day) {
-        if s.what == Slot::Break {
-            break_seconds += secs(s);
-            continue;
+    let mut agent_only_seconds = 0;
+    for (i, b) in today.iter().enumerate() {
+        if b.agent_only {
+            agent_only_seconds += b.share_seconds;
         }
-        let n = name(s.what);
+        let n = name(b.topic);
         let inside = notes
             .iter()
-            .filter(|note| s.start.utc <= note.at.utc && note.at.utc < s.end.utc);
+            .zip(&owners)
+            .filter(|(_, o)| **o == Some(i))
+            .map(|(n, _)| n);
         if let Some((t, ns)) = totals.iter_mut().find(|(t, _)| t.topic == n) {
-            t.seconds += secs(s);
+            t.seconds += b.share_seconds;
             ns.extend(inside);
         } else {
             totals.push((
                 TopicTotal {
                     topic: n,
-                    seconds: secs(s),
+                    seconds: b.share_seconds,
                     description: String::new(),
                 },
                 inside.collect(),
             ));
         }
     }
+    let break_seconds = spans
+        .iter()
+        .filter(|(d, s)| *d == day && s.what == Slot::Break)
+        .map(|(_, s)| secs(s))
+        .sum();
     let mut topics: Vec<TopicTotal> = totals
         .into_iter()
         .map(|(mut t, mut ns)| {
@@ -99,6 +132,7 @@ pub fn day_report(day: Day, spans: &[(Day, Span)], topics: &[Topic], notes: &[No
         tracked_seconds: topics.iter().map(|t| t.seconds).sum(),
         topics,
         break_seconds,
+        agent_only_seconds,
     }
 }
 
@@ -209,6 +243,9 @@ pub fn render(reports: &[DayReport], format: Format) -> String {
                 if r.break_seconds > 0 {
                     let _ = writeln!(out, "\nBreaks: {}", hm(r.break_seconds));
                 }
+                if r.agent_only_seconds > 0 {
+                    let _ = writeln!(out, "\nAgent-only: {}", hm(r.agent_only_seconds));
+                }
                 out.push('\n');
             }
             if reports.len() > 1 {
@@ -283,9 +320,8 @@ pub fn days(range: Range) -> Vec<Day> {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use crate::core::time::{DEFAULT_DAY_CUTOFF, Instant};
-    use crate::features::review::closed;
-    use crate::features::tracking::{TimerInterval, TopicId};
+    use crate::core::time::Instant;
+    use crate::features::tracking::TopicId;
     use jiff::civil::date;
 
     const MIN: i64 = 60_000;
@@ -317,51 +353,59 @@ mod tests {
                 })
                 .collect(),
             break_seconds: 0,
+            agent_only_seconds: 0,
             tracked_seconds: topics.iter().map(|(_, m)| m * 60).sum(),
         }
     }
 
-    #[test]
-    fn rows_sum_to_wall_clock() {
-        let iv = |what, s: i64, e: Option<i64>| TimerInterval {
-            what,
+    fn block(topic: Option<i64>, s: i64, e: i64, share: i64, agent_only: bool) -> Block {
+        Block {
+            day: Day(date(1970, 1, 1)),
             start: at(s),
-            end: e.map(at),
-        };
-        let a = Slot::Topic(TopicId(1));
-        let b = Slot::Topic(TopicId(2));
-        let c = Slot::Topic(TopicId(3));
-        let base = 9 * H;
-        let intervals = [
-            iv(a, base, Some(base + 80 * MIN)),
-            iv(Slot::Break, base + 80 * MIN, Some(base + 110 * MIN)),
-            iv(b, base + 110 * MIN, Some(base + 187 * MIN)),
-            iv(c, base + 187 * MIN, None),
-        ];
-        let spans = closed(&intervals, at(base + 210 * MIN));
-        let split = split_by_day(&spans, DEFAULT_DAY_CUTOFF);
-        let topics = [topic(1, "a"), topic(2, "b"), topic(3, "c")];
-        let r = day_report(Day(date(1970, 1, 1)), &split, &topics, &[]);
-        let rows: i64 = r.topics.iter().map(|t| t.seconds).sum();
-        assert_eq!(rows, r.tracked_seconds);
-        assert_eq!(rows, 3 * 3600);
-        assert_eq!(r.break_seconds, 30 * 60);
+            end: at(e),
+            topic,
+            share_seconds: share,
+            agent_only,
+        }
     }
 
     #[test]
-    fn split_spans_cutoff() {
-        let day2 = 24 * H;
-        let spans = [Span {
-            what: Slot::Topic(TopicId(1)),
-            start: at(day2 + 2 * H),
-            end: at(day2 + 5 * H),
-        }];
-        let split = split_by_day(&spans, DEFAULT_DAY_CUTOFF);
-        let topics = [topic(1, "a")];
-        let d1 = day_report(Day(date(1970, 1, 1)), &split, &topics, &[]);
-        let d2 = day_report(Day(date(1970, 1, 2)), &split, &topics, &[]);
-        assert_eq!(d1.tracked_seconds, 2 * 3600);
-        assert_eq!(d2.tracked_seconds, 3600);
+    fn totals_from_blocks() {
+        let base = 9 * H;
+        let blocks = [
+            block(Some(1), base, base + 30 * MIN, 1200, false),
+            block(None, base, base + 30 * MIN, 600, false),
+            block(None, base + 30 * MIN, base + 60 * MIN, 1800, true),
+        ];
+        let breaks = [(
+            Day(date(1970, 1, 1)),
+            Span {
+                what: Slot::Break,
+                start: at(base + 30 * MIN),
+                end: at(base + 60 * MIN),
+            },
+        )];
+        let note = Note {
+            at: at(base + 40 * MIN),
+            seq: 0,
+            text: "n".to_owned(),
+        };
+        let r = day_report(
+            Day(date(1970, 1, 1)),
+            &blocks,
+            &breaks,
+            &[topic(1, "a")],
+            &[note],
+        );
+        let got: Vec<(&str, i64, &str)> = r
+            .topics
+            .iter()
+            .map(|t| (t.topic.as_str(), t.seconds, t.description.as_str()))
+            .collect();
+        assert_eq!(got, vec![(UNSORTED, 2400, "n"), ("a", 1200, "")]);
+        assert_eq!(r.tracked_seconds, 3600);
+        assert_eq!(r.break_seconds, 1800);
+        assert_eq!(r.agent_only_seconds, 1800);
     }
 
     #[test]

@@ -58,6 +58,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     Err(e) => eprintln!("lt: claude ingest failed: {e}"),
                 }
+                let days = rules::open_days(&ctx);
+                if let Err(e) = rules::refresh(&mut ctx, &days) {
+                    eprintln!("lt: attribution rebuild failed: {e}");
+                }
             }
         }
     }
@@ -82,7 +86,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 FormatArg::Md => report::Format::Md,
                 FormatArg::Csv => report::Format::Csv,
             };
-            report::cmd::report(&ctx, range.as_deref(), format)?;
+            report::cmd::report(&mut ctx, range.as_deref(), format, &|c, days| {
+                Ok(rules::refresh(c, days)?)
+            })?;
         }
         Command::Rules {
             command: RulesCommand::Edit,
