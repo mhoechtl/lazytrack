@@ -1,0 +1,378 @@
+# lazytrack — Design Decisions & Plan
+
+*Status: design draft v0.4 · 2026-12-01 · v0.3 plus user decisions on breaks, split weights, agent-away time, build order*
+
+---
+
+## 0. North star
+
+> **Track time without tracking time.**
+> lazytrack watches, sorts and drafts your day on your own machine. You just confirm.
+
+**The one rule: every feature must make time tracking lazier.** If it adds a step, a prompt, a setting, or something to remember, we reconsider it or drop it. Every decision below is judged against this first.
+
+Three checks before anything ships:
+
+1. **Does it work if the user does nothing?** Passive data alone must give a usable day.
+2. **Is every question answerable with one key?** A pre-filled guess, Enter to accept.
+3. **Does raw activity stay on the machine?** Raw events (window titles, URLs, prompts, session titles) never reach an LLM or any service. Only what the user confirmed at export leaves: topic, time, and the description shown on the confirm screen.
+
+---
+
+## 1. Goal
+
+Make daily time tracking cost almost nothing, and still end each week with accurate entries in the user's real time tracker (Toggl first).
+
+**Pipeline:** passive capture → local deterministic matching to the tracker's own projects → one-key review of leftovers → weekly confirm → export.
+
+**Interaction budget (honest version)**
+
+| When | Effort |
+|---|---|
+| Setup | One command, `lt setup`. |
+| First days | 15–30 min in total building rules from the top apps, repos and titles. |
+| Normal day, after ~2 weeks of rules | 0 required actions during the day; 30–60 s in the inbox. |
+| Skipped days | No backlog duty: old items auto-resolve to the best guess and are flagged. |
+| Weekly | ~2 min to confirm and send. |
+
+---
+
+## 2. Design principles
+
+1. **Works if the user types nothing.**
+2. **One inbox.** Unsorted time, away gaps and rule suggestions are one list, biggest first, one key each. The weekly confirm is the same list filtered to "flagged", then one key to send.
+3. **No interruptions by default.** Away gaps go to the inbox with a guess.
+4. **Skipped days don't pile up.** Items older than N days resolve to the best guess; unconfirmed away gaps are not exported.
+5. **Private by construction.** Private activity is redacted by the sensor before anything touches the disk.
+6. **No LLM in matching.** Deterministic, and every block shows the rule that matched it.
+7. **Topics are the tracker's projects.** Imported, not maintained twice.
+8. **Everything but `lt` is optional.**
+9. **Wall-clock is never counted twice.** Parallel work is split, not added.
+
+---
+
+## 3. Decisions
+
+"User" = decided by the user. "Proposed" = my call, open to correction.
+
+| # | Decision | Status | Notes |
+|---|---|---|---|
+| D1 | Language: Rust, one binary | User | |
+| D2 | V1 platform: Linux, Omarchy / Hyprland | User | |
+| D3 | V1 coding-agent integration: Claude Code hooks only | User | |
+| D4 | Native window + idle watcher inside `lt` (`lt watch`) | Proposed; research and review both support it | More code for us (~400–600 lines), nothing for the user to install. M0 compares it against awatcher for one day. |
+| D5 | ActivityWatch is an optional importer only | Proposed | |
+| D6 | **`lt watch` writes SQLite directly. A JSONL spool exists only for short-lived writers** (hooks, notes, third-party sensors) | Proposed, changed by review | v0.2 routed everything through the spool; that could lose data. |
+| D7 | `lt watch` drains the spool every minute; any other `lt` run drains it too | Proposed | No separate timer unit. |
+| D8 | Layers: events → allocations/blocks → entries | Proposed | |
+| D9 | **Private rules run inside the sensor, before write.** A new private rule also scrubs matching past events | Proposed | Scrubbing is the one allowed mutation of events. |
+| D10 | Two separate flags: `redact` (drop text) and `non_work` (do not export) | Proposed, from review | A client portal can be billable and redacted. |
+| D11 | Matching = rules engine + label-to-rule suggestions, no LLM | User | |
+| D12 | Target tracker: Toggl first, behind a `Tracker` trait | User | |
+| D13 | **Export is aggregated:** one entry per topic per contiguous run, merged up to a daily cap | Proposed, from review | Toggl API quotas make one-entry-per-block unworkable. |
+| D14 | UI: lazygit-style TUI (`lt`) + CLI, ratatui | User | |
+| D15 | Claude sessions stored with `started_at`, `active_seconds`, `ended_at`, `title` | User | Turn intervals are the underlying data; the integer is derived. |
+| D16 | **Parallel work is split**; the focused window weighs more than a background agent (2 : 1, configurable) | User | §5.4. |
+| D17 | No automatic export | User | |
+| D18 | **No LLM, no git, no Waybar in V1** | User | V1 descriptions are the user's notes, editable at the weekly confirm. |
+| D19 | Rules live in the DB; `lt rules edit` round-trips them as TOML in `$EDITOR` | Proposed | One-key rules from the TUI must persist without rewriting a hand-edited file. |
+| D20 | Approved days are frozen against rule changes | Proposed, from review | |
+| D21 | One repo, one crate, feature-based modules; name `lazytrack`, binary `lt` | Proposed | Not multi-repo: one binary, one release, one version. See `CLAUDE.md`. |
+| D22 | **Manual tracking comes first:** start/switch/stop a topic and start/stop a break from the TUI with one key | User | The tool is usable before any sensor exists. |
+| D23 | **Agent work while the user is away is tracked** and shown next to breaks | User | Marked `agent_only` so it can be reviewed and excluded. |
+| D24 | **Titles (window and Claude session) are matching input** and are structurally excluded from anything that leaves the machine | User + proposed | §5.5. |
+| D25 | Toggl export must work on the **Free plan** quota | User | 30 requests/hour reported; the outbox paces itself. |
+| D26 | Build order: TUI with manual tracking → Claude hook → Hyprland watcher → Toggl | User | §11. |
+
+---
+
+## 4. Architecture
+
+```
+ lt watch (long-running user service)
+ ├─ Hyprland socket2 ─ focus, title, workspace ─┐
+ ├─ Wayland idle + lock, logind sleep ──────────┼─► private filter ─► events (SQLite, WAL)
+ └─ every minute: drain spool ──────────────────┘        ▲
+                                                         │
+ short-lived writers (append one JSONL line, exit)       │
+ ├─ Claude Code hook   lt event claude ──► spool/claude.jsonl
+ ├─ shell precmd hook  lt event shell  ──► spool/shell.jsonl
+ ├─ lt note                            ──► spool/note.jsonl
+ └─ third-party sensors                ──► spool/<name>.jsonl
+
+ events ─► timeline slices ─► allocations (split) ─► blocks ─► inbox (TUI)
+                                                                  │
+ Toggl ─► project list ─► topics                   weekly confirm ▼
+                                              entries ─► outbox ─► Toggl
+```
+
+### Components
+
+| Piece | Required | What it does | Must never |
+|---|---|---|---|
+| `lt` TUI + CLI | **yes** | Store, match, inbox, approve, export. Works alone as a manual tracker. | Call an LLM during matching |
+| `lt watch` | no (on by default) | Focus, idle, lock, sleep; drains the spool. | Write unredacted private text |
+| Claude Code hook | no | Turn start/stop with session id and cwd; session title. | Store prompt text; block Claude (<50 ms, exit 0) |
+| Shell precmd hook | no | cwd of the focused terminal, so terminals without Claude still map to a repo. | |
+| Tracker (Toggl) | for export only | Pull projects, push entries. | Push without confirmation |
+| Waybar module, git descriptions, AW importer, browser extension, LLM descriptions, calendar | no, post-V1 | | |
+
+### How they communicate
+
+- **`lt watch` → DB:** direct SQLite writes (WAL, `busy_timeout`). It is the same binary, so no intermediate format.
+- **Short-lived writers → spool:** one JSON object per line appended to `~/.local/share/lazytrack/spool/<source>.jsonl`, directory mode 0700. No lock and no running `lt` needed, so a hook costs a few milliseconds.
+- **Spool → DB:** the reader never truncates. It stores a byte offset per file **in the same transaction** as the events it inserted, keeps an unterminated last line for the next pass, and relies on a unique index on the event columns so a crash cannot duplicate. Files rotate by size once fully consumed.
+- **`lt` ↔ tracker:** HTTPS to Toggl on `lt topics sync` and on confirmed export only.
+
+### Sensor health
+
+- `lt watch` writes a heartbeat every minute, so "sensor dead" and "user idle" are distinguishable.
+- Events carry `boot_id` and a monotonic timestamp next to wall-clock time.
+- Suspend is detected from the gap between monotonic and wall-clock time at the one-minute tick; the open focus interval is closed at the last heartbeat, so a suspend does not stretch the last window across the night.
+- On Hyprland restart the socket path changes; the watcher rescans `$XDG_RUNTIME_DIR/hypr/` instead of trusting `HYPRLAND_INSTANCE_SIGNATURE`.
+- The first-terminal line and `lt doctor` report a dead sensor.
+
+---
+
+## 5. Sensors and attribution
+
+### 5.1 `lt watch` (native, Hyprland)
+
+- **Focus:** socket2 lines `EVENT>>DATA`. `activewindow>>CLASS,TITLE` (split on the first comma), `activewindowv2>>ADDR` to know the focused address, `windowtitlev2>>ADDR,TITLE` filtered to that address (it fires for every window), `workspacev2>>ID,NAME`. One `hyprctl activewindow -j` at start and on reconnect.
+- **Idle:** `ext_idle_notifier_v1` v2 `get_input_idle_notification`, which ignores inhibitors, so a playing video is not presence.
+- **Lock:** `hyprland_lock_notifier_v1` if advertised (to verify), else idle only.
+- **Web-app domain:** Omarchy `--app` windows have class `chrome-<host>__<path>-<Profile>`; the domain is parsed from it.
+- **Normal browser tabs:** title only in V1. The daily browser here is Firefox, so `domain` rules do not apply to normal tabs until an extension exists. Consequences: default private rules are title-based, and the post-V1 extension must cover Firefox.
+- **Crates:** `wayland-client`, `wayland-protocols`, own tolerant socket2 parser.
+
+### 5.2 Claude Code hook
+
+`UserPromptSubmit` and `Stop` (plus `SessionStart`, `SessionEnd`, `SubagentStop`) call `lt event claude`, which appends `{ts, session_id, cwd, kind}`. The hook input contains the prompt; `lt` does not read that field.
+
+**Working time, in order of preference**
+
+1. Transcript line `{"type":"system","subtype":"turn_duration","durationMs":N,"timestamp":…}`: Claude's own per-turn working time. Read from the tail of the file at `Stop`.
+2. Fallback: `UserPromptSubmit` → `Stop` timestamps from the hook, capped when a `Stop` never arrives.
+
+Claude Code exposes no ready-made "working time" parameter: hooks carry no duration, and the status-line values are wall-clock since start (`total_duration_ms`, idle included) and model API time only (`total_api_duration_ms`).
+
+**Stored**
+
+| Table | Fields |
+|---|---|
+| `claude_turns` | `session_id, cwd, branch, start, end, source` (the data everything else uses) |
+| `claude_sessions` | `session_id, cwd, started_at, ended_at, active_seconds, title` (derived: `active_seconds` = sum of turn durations) |
+
+- `branch` comes from running git in `cwd`; the hook does not provide it.
+- `title`: last `custom-title` line, else last `ai-title` line, read from the transcript tail only. It is a model summary of the user's prompts, so it is treated like prompt text: used for local matching (§5.5), never exported, never sent to an LLM, and not stored when `cwd` matches a redact rule.
+- **The hook prints nothing.** Claude Code adds `UserPromptSubmit` hook stdout to the model's context, so `lt event claude` must be silent on stdout in every code path.
+- Transcript format is internal to Claude Code. Missing lines never fail the hook.
+
+### 5.3 Shell precmd hook
+
+One line in the shell rc, added by `lt setup`: on each prompt, append `{ts, cwd, tty/pid}`. Gives terminal windows a cwd without Claude, so `cwd` and `git_remote` rules apply to plain terminal work.
+
+### 5.4 Attribution: the timeline and the split
+
+1. Cut the day into slices at every change (focus, idle, lock, turn start/end).
+2. Each slice has **claimants**:
+   - the **foreground** topic, only while the user is present (not idle, not locked, not on a break): the manual timer if one is running, else the focused window's topic. Weight 2.
+   - each Claude session that is mid-turn: a **background** claimant. Weight 1.
+3. Claimants with the same topic merge and keep the highest weight. The slice is divided between the distinct topics in proportion to weight. Shares always sum to the slice's wall-clock length. Weights are two config values; with no foreground claimant the background ones share the slice equally.
+4. Results are stored as `allocations(slice_start, slice_end, topic_id, share, agent_only, evidence)`. Blocks and entries are built from allocations.
+
+Examples:
+- Agent works 30 min in repo A while the user is focused on project B → B 20, A 10.
+- Two sessions in the same repo plus focus on that repo's editor → 100% to that topic, once.
+- User takes a 30 min break while an agent works in repo A → A 30, marked `agent_only`.
+
+**Breaks and away time.** A break is a period where the user is not working: started explicitly (`b` in the TUI, `lt break`) or detected as an idle/lock gap by the watcher. During a break there is no foreground claimant. Agent turns during a break are still tracked to their topic and marked `agent_only`. The day view shows break time and agent-only time side by side, so the user can see "45 min lunch, agent worked 30 of it on A" and keep or drop the agent-only share with one key. Explicit breaks and detected gaps that overlap are merged, the explicit one wins on boundaries.
+
+### 5.5 Titles: used for matching, kept from leaving
+
+Window titles and Claude session titles are good matching input (`title_regex` applies to both). Matching runs locally in Rust with no model involved, so using a title for matching exposes it to nothing. The leak paths, and how each is closed:
+
+| Path | Closed by |
+|---|---|
+| Export to the tracker | Entries carry topic, time and the description shown on the confirm screen. Titles are evidence and are not a field of `Entry`. |
+| A future LLM feature | Its payload type has no title field; adding one is a code change, not a config slip. V1 has no LLM call at all. |
+| The hook leaking into Claude's context | `lt event claude` writes to the spool and prints nothing (§5.2). |
+| A coding agent reading the database | Same-user file permissions cannot stop this. `lt setup` offers to add a deny rule for `~/.local/share/lazytrack/**` to Claude Code's settings. |
+| Tests and bug reports | Fixtures are synthetic. `lt doctor` output contains counts, never titles. |
+
+---
+
+## 6. Data model
+
+| Layer | Tables | Mutable? |
+|---|---|---|
+| Events | `events(id, ts, utc_offset, mono_ts, boot_id, duration, source, kind, data_json, redacted)` · `claude_turns` · `spool_offsets(file, offset)` | Append-only, except the private scrub (D9) |
+| Matching | `rules(id, kind, pattern…, topic_id, flags, priority, created_at, last_hit, hits)` · `overrides(start, end, topic_id/flag, created_at)` · `topics(id, tracker, workspace_id, external_id, client, project, active)` | Edited by the user |
+| Derived | `allocations(…)` · `blocks(day, start, end, topic_id, share_seconds, rule_id, confidence, evidence_ids, description, state)` · `claude_sessions` | Rebuilt by `lt reprocess` for days that are not approved |
+| Entries | `entries(id, day, start, duration, topic_id, description, billable, tags, approved_at)` · `outbox(entry_id, state, external_id, attempts, last_error)` | Changed only by re-opening a day |
+
+- **User edits survive reprocessing** because they are stored as time-range overrides and applied last, not as labels on blocks whose boundaries can move.
+- **Approved days are frozen.** New rules re-apply to open days only.
+- **Day boundary** is a config value fixed before the schema ships (open question 3); events also store their UTC offset.
+
+**Files:** `~/.config/lazytrack/config.toml` (settings), `~/.local/share/lazytrack/lazytrack.db`, `~/.local/share/lazytrack/spool/*.jsonl`.
+
+---
+
+## 7. Matching (no LLM)
+
+**Rule kinds and priority, highest first**
+
+| Priority | Kind | Example |
+|---|---|---|
+| 1 | override (user time range), manual timer, break | "09:00–10:30 is Acme" |
+| 2 | note | `lt note acme review` |
+| 3 | `cwd` / `git_remote` (shell or Claude) | `~/code/acme-*` |
+| 4 | `app` + `title_regex` | Figma window with "acme" in the title |
+| 5 | `domain` (web-app class; URL later) | `chrome-linear.app__…` |
+| 6 | `app` alone | Slack |
+| 7 | `workspace` | workspace 3 |
+| 8 | inheritance, then fallback topic | |
+
+Within a kind, the longer pattern wins, then the most recently confirmed rule.
+
+**The hard cases**
+
+- **Chat, email, generic tabs:** short visits (under a threshold) between two stretches of the same topic inherit that topic ("sandwich"). Longer unmatched stretches go to a configurable fallback topic (e.g. "Internal") and are flagged, instead of flooding the inbox.
+- **Same app for several clients:** `app` + `title_regex`.
+- **Terminals:** shell hook cwd; Claude session cwd.
+- **Meetings and away:** inbox item with a guess; calendar sensor after V1.
+
+**Learning and upkeep**
+
+- Labelling an inbox item offers rule scopes (this app / this app + a word from the title / this repo). No exact-title rules, they overfit.
+- Before a rule is saved, the TUI shows how many open blocks would change.
+- Rules track hits and last-hit date; unused rules and rules pointing at archived Toggl projects are flagged in the Rules tab.
+
+**Privacy rules** have the same matchers and set `redact` and/or `non_work`. Defaults ship title-based (banking, health, "Private Browsing"). Pressing `p` on a block creates a rule and scrubs matching past events.
+
+---
+
+## 8. Descriptions
+
+V1: the description is the user's notes for that block, or empty. It is visible and editable on the weekly confirm screen before it leaves the machine.
+
+Post-V1: branch and commit subjects from git. Post-V1 LLM option: direct API call (not `claude -p`, which would fire our own hook and load project context), allowlisted fields only, `--dry-run` shows the payload, reply restricted to `{block_id: description}`.
+
+---
+
+## 9. Tracker integration
+
+```rust
+trait Tracker {
+    fn projects(&self) -> Result<Vec<Topic>>;
+    fn list(&self, range: DateRange) -> Result<Vec<RemoteEntry>>;   // reconcile
+    fn push(&self, entry: &Entry) -> Result<ExternalId>;
+    fn update(&self, entry: &Entry) -> Result<()>;
+    fn delete(&self, id: &ExternalId) -> Result<()>;
+}
+```
+
+- **Aggregation:** contiguous allocations of one topic become one entry; small fragments merge until the day has at most N entries per topic. This avoids six-minute fragments in client reports.
+- **Sized for the Free plan:** 30 requests/hour reported, no bulk create found. A week of 5 days × ~4 entries plus one project sync and one reconcile fits in one hour. When it does not, the user still confirms once; the outbox sends what the quota allows and `lt watch` (or the next `lt` run) sends the rest when the quota resets. Quota is a config value so higher plans go faster.
+- **Split time needs concrete start times.** Shares are laid out one after another inside the slice they came from, so entries do not overlap.
+- **Idempotent export:** each entry goes through the outbox (`pending → sent → confirmed`). Before retrying after a failure, `list(range)` is fetched once and matched, so a crash between POST and saving the id cannot create a duplicate.
+- **Edits made in Toggl after export** win; `lt` shows the difference and does not overwrite.
+- **No tracker configured:** topics are typed by hand; export is Markdown/CSV.
+
+---
+
+## 10. TUI and CLI
+
+**Panes:** `Days` │ `Blocks (timeline)` │ `Evidence` + key-hint bar. **Tabs:** Inbox · Today · Week · Rules
+
+| Key | Action |
+|---|---|
+| `s` | start / switch the manual timer (fuzzy topic picker, Enter = last topic) |
+| `b` | start / end a break |
+| `S` | stop the manual timer |
+| `Enter` | accept the suggested topic |
+| `a` | assign another topic → offer a rule |
+| `p` | mark private → offer a rule, scrub past |
+| `m` / `c` | merge / cut (split) |
+| `d` | delete an interval / drop an agent-only block |
+| `n` | note |
+| `A` | approve day / week |
+| `x` | export |
+
+**CLI:** `lt`, `lt start [TOPIC]`, `lt stop`, `lt break`, `lt setup`, `lt doctor`, `lt watch`, `lt event <source>`, `lt note`, `lt status`, `lt report [DAY|WEEK]`, `lt reprocess`, `lt rules edit`, `lt topics sync`, `lt export`.
+
+First terminal of the day prints one line (`lt: yesterday 7h12 sorted, 2 in inbox`, or a sensor warning). It never opens the TUI.
+
+---
+
+## 11. V1 scope and milestones
+
+**In V1:** manual timer and breaks · notes · reports · Claude hook with turns, sessions, titles · rules engine with weighted split · Hyprland watcher · shell hook · TUI inbox · Toggl import/export.
+**After V1:** Waybar module, git descriptions, LLM descriptions, calendar sensor, browser extension (Firefox + Chromium), AW importer, other compositors, other agents.
+
+Each phase ends with a tool that is usable by itself. Tickets are in `docs/tickets/`.
+
+| Phase | Deliverable | Done when |
+|---|---|---|
+| **P0 Setup** | Repo, lints, module skeleton, store, CLI skeleton | `cargo fmt`, `clippy` and `test` pass on an empty feature set |
+| **P1 TUI with tracking** | Manual timer, breaks, notes, TUI, day/week report | A day is tracked by hand with one key per switch and prints as topic totals |
+| **P2 Claude hook** | Spool, hook, turns and sessions, cwd rules, weighted split | Agent work appears in the day without any typing and is split against the manual timer and breaks |
+| **P3 Hyprland watcher** | Spike, `lt watch`, idle/lock, window rules, inbox, shell hook | A day with no manual input is mostly sorted; leftovers clear in <60 s |
+| **P4 Toggl** | Project sync, aggregation, weekly confirm, outbox | A week lands in Toggl in ~2 min on the Free plan; a killed export creates no duplicates |
+| **P5 Setup** | `lt setup`, `lt doctor`, first-terminal line | Fresh machine to tracking with one command |
+
+---
+
+## 12. Sensor research summary (2026-12-01)
+
+| Candidate | Maintained | On Hyprland | Main problem |
+|---|---|---|---|
+| aw-server-rust | Yes | n/a | Extra daemon on `:5600`; HTTP API we do not control |
+| awatcher | Yes (v0.4.0) | Yes, polls 1 s / 4 s | Needs an AW server; open issues for gaps and stale focus; idle obeys inhibitors |
+| aw-watcher-window-hyprland | No (2025-06) | Spawns `hyprctl` per poll | Abandoned, no AFK |
+| aw-watcher-web | Yes (MV3) | Browser-side | Needs the AW server; one install per profile |
+| **Native (chosen)** | Ours | Yes, event-driven | More code to own; Hyprland IPC may drift; Hyprland only |
+
+Native is not simpler to build. It is chosen because it removes installs for the user and gives event-accurate, input-only idle data. awatcher is the fallback if M0 shows the native watcher is not clearly better.
+
+---
+
+## 13. Review outcome (2026-12-01)
+
+An independent review of v0.2 found four blockers; all are addressed above.
+
+| Finding | Change |
+|---|---|
+| One Toggl entry per block exceeds API quotas; export not idempotent | Aggregated entries, outbox, reconcile (§9) |
+| Attribution contradicted the split decision; `blocks.topic_id` could not hold a split | Timeline + allocations (§5.4, §6) |
+| Spool truncation could lose or duplicate events | Watcher writes the DB directly; offset-tracked spool (§4) |
+| Private titles sat on disk before filtering; domain rules do not work in Firefox tabs; titles are prompt content | Filter in the sensor, scrub, title-based defaults, titles local-only (§5, §7) |
+| Matching under-specified | Priority table, sandwich inheritance, fallback topic, shell hook (§7) |
+| Edits lost on reprocess | Time-range overrides, frozen approved days (§6) |
+
+Kept against the review's advice: Claude session titles stay in V1, because the user asked for them. They are local-only.
+
+---
+
+## 14. Open questions
+
+1. **Agent-only time at export:** exported by default and removable with one key, or held back until confirmed? (Current: shown flagged, exported unless dropped.)
+2. **Toggl:** are tasks, tags or the billable flag in use?
+3. **Day boundary:** cutoff for late work (e.g. before 04:00 belongs to the previous day)? Needed before ticket 02.
+4. **Granularity:** minimum entry length and rounding; maximum entries per topic per day?
+5. **Event retention:** keep events forever, or compact after N days?
+6. **Project:** open source from the start, licence, AUR and/or `cargo install`?
+
+**To verify in the P3 spike (hook items in P2):** live socket2 formats and title escaping; `hyprland_lock_notifier_v1` availability; `--app` class format; whether `Stop` fires on interrupt and whether `turn_duration` is written before the `Stop` hook runs; Toggl bulk-create and overlapping-entry behaviour.
+
+---
+
+## 15. References
+
+- Hyprland IPC — https://github.com/hyprwm/hyprland-wiki/blob/main/content/ipc/_index.md
+- ext-idle-notify-v1 — https://wayland.app/protocols/ext-idle-notify-v1
+- Claude Code hooks — https://code.claude.com/docs/en/hooks
+- Toggl API limits — https://support.toggl.com/api-webhook-limits
+- Toggl time entries — https://engineering.toggl.com/docs/track/api/time_entries/
+- awatcher — https://github.com/2e3s/awatcher
