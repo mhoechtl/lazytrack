@@ -12,6 +12,10 @@ use crate::core::time::Instant;
 pub const TURN_CAP_MS: i64 = 60 * 60 * 1000;
 /// A `turn_duration` line may be written a little after the `Stop` hook fires.
 pub const MATCH_SLACK_MS: i64 = 10 * 1000;
+/// A turn closed by anything but `Stop` (interrupt, crash, a later prompt or
+/// `SessionEnd`) and with no matching `turn_duration` counts at most this long: the
+/// time after it is more likely idle than agent work.
+pub const NO_STOP_CAP_MS: i64 = 10 * 60 * 1000;
 
 /// Keep only the whitelisted hook fields. `None` when the input is not a hook object
 /// or lacks `session_id` or `hook_event_name`.
@@ -102,10 +106,15 @@ struct Duration {
     used: bool,
 }
 
-/// Turn for an open window `[start, close]`: transcript times when an unused
-/// `turn_duration` ends inside the window (plus slack), else hook times.
-fn close(start: Instant, close: Instant, durations: &mut [Duration]) -> Option<Turn> {
-    let (lo, hi) = (ms(start), ms(close) + MATCH_SLACK_MS);
+/// Turn for an open window `[start, window_end]`: transcript times when an unused
+/// `turn_duration` ends inside the window (plus slack), else `[start, end]`.
+fn close(
+    start: Instant,
+    window_end: Instant,
+    end: Instant,
+    durations: &mut [Duration],
+) -> Option<Turn> {
+    let (lo, hi) = (ms(start), ms(window_end) + MATCH_SLACK_MS);
     if let Some(d) = durations
         .iter_mut()
         .find(|d| !d.used && d.ts >= lo && d.ts <= hi)
@@ -119,13 +128,14 @@ fn close(start: Instant, close: Instant, durations: &mut [Duration]) -> Option<T
     }
     Some(Turn {
         start,
-        end: close,
+        end,
         source: TurnSource::Hook,
     })
 }
 
+/// `next`, or `start + NO_STOP_CAP_MS` when that comes first.
 fn capped(start: Instant, next: Instant) -> Instant {
-    let cap = ms(start) + TURN_CAP_MS;
+    let cap = ms(start) + NO_STOP_CAP_MS;
     if ms(next) <= cap {
         next
     } else {
@@ -134,9 +144,10 @@ fn capped(start: Instant, next: Instant) -> Instant {
 }
 
 /// Turns of one session from its events (sorted by `ts`). A turn opens at a prompt and
-/// closes at the next `Stop` or `SessionEnd`; `SubagentStop` does not close it. A turn
-/// with no `Stop` ends at the next prompt or `SessionStart`, capped at `TURN_CAP_MS`; if
-/// nothing follows and the cap has not passed by `now`, it is still open and not returned.
+/// closes at the next `Stop`; `SubagentStop` does not close it. A turn with no `Stop`
+/// ends at the next prompt, `SessionStart` or `SessionEnd`, capped at `NO_STOP_CAP_MS`
+/// unless a `turn_duration` matches; if nothing follows and `TURN_CAP_MS` has not
+/// passed by `now`, it is still open and not returned.
 #[must_use]
 pub fn derive_turns(events: &[HookEvent], now: jiff::Timestamp) -> Vec<Turn> {
     let mut durations: Vec<Duration> = Vec::new();
@@ -158,15 +169,13 @@ pub fn derive_turns(events: &[HookEvent], now: jiff::Timestamp) -> Vec<Turn> {
     for e in events {
         match (e.kind, open) {
             (HookKind::Prompt, None) => open = Some(e.ts),
-            (HookKind::Prompt | HookKind::SessionStart, Some(s))
-                if ms(e.ts) - ms(s) > TURN_CAP_MS || e.kind == HookKind::SessionStart =>
-            {
-                // Lost `Stop`: close the old turn and (for a prompt) open a new one.
-                turns.extend(close(s, capped(s, e.ts), &mut durations));
+            (HookKind::Prompt | HookKind::SessionStart | HookKind::SessionEnd, Some(s)) => {
+                // No `Stop`: close the old turn and (for a prompt) open a new one.
+                turns.extend(close(s, e.ts, capped(s, e.ts), &mut durations));
                 open = (e.kind == HookKind::Prompt).then_some(e.ts);
             }
-            (HookKind::Stop | HookKind::SessionEnd, Some(s)) => {
-                turns.extend(close(s, e.ts, &mut durations));
+            (HookKind::Stop, Some(s)) => {
+                turns.extend(close(s, e.ts, e.ts, &mut durations));
                 open = None;
             }
             _ => {}
@@ -175,8 +184,8 @@ pub fn derive_turns(events: &[HookEvent], now: jiff::Timestamp) -> Vec<Turn> {
     if let Some(s) = open
         && now.as_millisecond() - ms(s) >= TURN_CAP_MS
     {
-        let end = at(ms(s) + TURN_CAP_MS, s.offset);
-        turns.extend(end.and_then(|end| close(s, end, &mut durations)));
+        let window = at(ms(s) + TURN_CAP_MS, s.offset);
+        turns.extend(window.and_then(|w| close(s, w, capped(s, w), &mut durations)));
     }
     // A `Stop` without a prompt still yields its unused transcript turn, unless it
     // overlaps a turn already counted.
@@ -477,7 +486,57 @@ mod tests {
     }
 
     #[test]
-    fn two_prompts_before_one_stop_is_one_turn() {
+    fn late_session_end_without_stop_adds_only_the_no_stop_cap() {
+        let evs = [
+            ev(T0, HookKind::Prompt),
+            ev(T0 + 12 * TURN_CAP_MS, HookKind::SessionEnd),
+        ];
+        let got: Vec<_> = derive_turns(&evs, ts(T0 + 13 * TURN_CAP_MS))
+            .iter()
+            .map(span)
+            .collect();
+        assert_eq!(got, [(0, NO_STOP_CAP_MS, TurnSource::Hook)]);
+    }
+
+    #[test]
+    fn idle_gap_between_prompts_without_stop_is_not_counted() {
+        let evs = [
+            ev(T0, HookKind::Prompt),
+            ev(T0 + 45 * MIN, HookKind::Prompt),
+            ev(T0 + 46 * MIN, HookKind::Stop),
+        ];
+        let got: Vec<_> = derive_turns(&evs, ts(T0 + 50 * MIN))
+            .iter()
+            .map(span)
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (0, NO_STOP_CAP_MS, TurnSource::Hook),
+                (45 * MIN, 46 * MIN, TurnSource::Hook)
+            ]
+        );
+    }
+
+    #[test]
+    fn session_end_uses_a_matching_transcript_duration() {
+        let evs = [
+            ev(T0, HookKind::Prompt),
+            with_turn(
+                ev(T0 + 2 * TURN_CAP_MS, HookKind::SessionEnd),
+                T0 + 30 * MIN,
+                29 * MIN,
+            ),
+        ];
+        let got: Vec<_> = derive_turns(&evs, ts(T0 + 3 * TURN_CAP_MS))
+            .iter()
+            .map(span)
+            .collect();
+        assert_eq!(got, [(MIN, 30 * MIN, TurnSource::Transcript)]);
+    }
+
+    #[test]
+    fn two_prompts_before_one_stop_cover_the_same_span() {
         let evs = [
             ev(T0, HookKind::Prompt),
             ev(T0 + MIN, HookKind::Prompt),
@@ -488,7 +547,10 @@ mod tests {
             .iter()
             .map(span)
             .collect();
-        assert_eq!(got, [(0, 3 * MIN, TurnSource::Hook)]);
+        assert_eq!(
+            got,
+            [(0, MIN, TurnSource::Hook), (MIN, 3 * MIN, TurnSource::Hook)]
+        );
     }
 
     #[test]
@@ -499,7 +561,7 @@ mod tests {
             .iter()
             .map(span)
             .collect();
-        assert_eq!(got, [(0, TURN_CAP_MS, TurnSource::Hook)]);
+        assert_eq!(got, [(0, NO_STOP_CAP_MS, TurnSource::Hook)]);
 
         // Next event inside the cap ends the turn there; past the cap, the cap wins.
         let evs = [
@@ -517,7 +579,7 @@ mod tests {
             got,
             [
                 (0, 10 * MIN, TurnSource::Hook),
-                (20 * MIN, 20 * MIN + TURN_CAP_MS, TurnSource::Hook),
+                (20 * MIN, 20 * MIN + NO_STOP_CAP_MS, TurnSource::Hook),
                 (
                     20 * MIN + TURN_CAP_MS + MIN,
                     30 * MIN + TURN_CAP_MS,
