@@ -8,7 +8,7 @@ Default answer to "should we add a crate?" is no.
 3. **A crate must be maintained and actually used.** Before adding: a release in the last 12 months, active issue handling, no open advisory, licence compatible. After adding: it is used for the thing it was added for. A dependency whose last use was removed is deleted in the same commit.
 4. **Minimal surface.** `default-features = false` and only the features in use. Prefer the crate with fewer transitive dependencies.
 5. **Every dependency has a row in the ledger below**, added in the same commit, with the reason. No row, no merge.
-6. `Cargo.lock` is committed.
+6. `Cargo.lock` is committed. Dependabot opens update PRs, see [`.github/dependabot.yml`](../../.github/dependabot.yml); each still passes rules 3–5.
 
 ### Ledger
 
