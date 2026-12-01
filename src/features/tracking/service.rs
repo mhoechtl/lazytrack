@@ -4,7 +4,7 @@ use jiff::SignedDuration;
 use rusqlite::Connection;
 
 use super::logic::{self, Resolve};
-use super::model::{Error, TimerInterval, TimerKind, Topic, TopicId};
+use super::model::{Error, Note, Slot, TimerInterval, TimerKind, Topic, TopicId};
 use super::store;
 use crate::core::ctx::Ctx;
 use crate::core::time::Instant;
@@ -30,10 +30,32 @@ pub enum Stopped {
     NothingRunning,
 }
 
-pub struct Status {
-    pub topic: Topic,
-    pub since: Instant,
-    pub elapsed: SignedDuration,
+pub enum Status {
+    Running {
+        topic: Topic,
+        since: Instant,
+        elapsed: SignedDuration,
+    },
+    OnBreak {
+        since: Instant,
+        paused: Option<Topic>,
+    },
+}
+
+pub enum Breaked {
+    Started {
+        at: Instant,
+        paused: Option<Topic>,
+    },
+    Ended {
+        at: Instant,
+        resumed: Option<Topic>,
+        length: SignedDuration,
+    },
+    Recorded {
+        start: Instant,
+        end: Instant,
+    },
 }
 
 /// All manual timer intervals up to `now`.
@@ -61,10 +83,8 @@ pub fn start(ctx: &mut Ctx, typed: Option<&str>) -> Result<Started, Error> {
     let now = ctx.clock.now();
     let tx = ctx.db.conn_mut().transaction()?;
     let events = store::events(&tx)?;
-    let current = logic::intervals(&events, now)
-        .into_iter()
-        .last()
-        .filter(|i| i.end.is_none());
+    let current = logic::running_topic(&events, now);
+    let on_break = open_break(&events, now).is_some();
     let typed = typed.map(str::trim).filter(|t| !t.is_empty());
     let (target, is_new) = match typed {
         None => (
@@ -92,14 +112,15 @@ pub fn start(ctx: &mut Ctx, typed: Option<&str>) -> Result<Started, Error> {
         }
     };
     let result = match current {
-        Some(c) if c.topic == target.id => {
+        Some((t, since)) if t == target.id && !on_break => {
             return Ok(Started::AlreadyRunning {
                 topic: target,
-                elapsed: c.start.utc.duration_until(now.utc),
+                elapsed: since.utc.duration_until(now.utc),
             });
         }
-        Some(c) => Started::Switched {
-            from: load(&tx, c.topic)?,
+        Some((t, _)) if t == target.id => Started::Resumed(target.clone()),
+        Some((t, _)) => Started::Switched {
+            from: load(&tx, t)?,
             to: target.clone(),
         },
         None if is_new => Started::New(target.clone()),
@@ -114,30 +135,130 @@ pub fn start(ctx: &mut Ctx, typed: Option<&str>) -> Result<Started, Error> {
 pub fn stop(ctx: &mut Ctx) -> Result<Stopped, Error> {
     let now = ctx.clock.now();
     let tx = ctx.db.conn_mut().transaction()?;
-    let Some(cur) = running(&tx, now)? else {
+    let Some((id, since)) = logic::running_topic(&store::events(&tx)?, now) else {
         return Ok(Stopped::NothingRunning);
     };
+    // Also ends an open break (see `logic::intervals`).
     store::insert_event(&tx, now, TimerKind::Stop)?;
-    let topic = load(&tx, cur.topic)?;
+    let topic = load(&tx, id)?;
     tx.commit()?;
     Ok(Stopped::Stopped {
         topic,
-        elapsed: cur.start.utc.duration_until(now.utc),
+        elapsed: since.utc.duration_until(now.utc),
     })
 }
 
-/// The running timer, if any. Overnight timers stay running.
+/// The running timer or open break, if any. Overnight timers stay running.
 pub fn status(ctx: &Ctx) -> Result<Option<Status>, Error> {
     let now = ctx.clock.now();
     let conn = ctx.db.conn();
+    let events = store::events(conn)?;
+    if let Some(since) = open_break(&events, now) {
+        return Ok(Some(Status::OnBreak {
+            since,
+            paused: paused_topic(conn, &events, now)?,
+        }));
+    }
     let Some(cur) = running(conn, now)? else {
         return Ok(None);
     };
-    Ok(Some(Status {
-        topic: load(conn, cur.topic)?,
+    let Slot::Topic(id) = cur.what else {
+        return Ok(None);
+    };
+    Ok(Some(Status::Running {
+        topic: load(conn, id)?,
         since: cur.start,
         elapsed: cur.start.utc.duration_until(now.utc),
     }))
+}
+
+/// Start of the open break at `now`, if any.
+fn open_break(events: &[super::model::TimerEvent], now: Instant) -> Option<Instant> {
+    logic::intervals(events, now)
+        .into_iter()
+        .rfind(|i| i.what == Slot::Break && i.end.is_none())
+        .map(|i| i.start)
+}
+
+fn paused_topic(
+    conn: &Connection,
+    events: &[super::model::TimerEvent],
+    now: Instant,
+) -> Result<Option<Topic>, Error> {
+    logic::running_topic(events, now)
+        .map(|(id, _)| load(conn, id))
+        .transpose()
+}
+
+fn shift(i: Instant, d: SignedDuration) -> Result<Instant, Error> {
+    Ok(Instant {
+        utc: i.utc.checked_add(d)?,
+        offset: i.offset,
+    })
+}
+
+/// `lt break`: toggle at `at` (default now), or record a closed span of `length`
+/// (`[now - length, now]`, or `[at, at + length]` with `at`).
+pub fn take_break(
+    ctx: &mut Ctx,
+    at: Option<Instant>,
+    length: Option<SignedDuration>,
+) -> Result<Breaked, Error> {
+    let now = ctx.clock.now();
+    let tx = ctx.db.conn_mut().transaction()?;
+    let events = store::events(&tx)?;
+    let open = open_break(&events, now);
+    let result = if let Some(len) = length {
+        if open.is_some() {
+            return Err(Error::AlreadyOnBreak);
+        }
+        let (start, end) = match at {
+            Some(a) => (a, shift(a, len)?),
+            None => (shift(now, -len)?, now),
+        };
+        if end.utc > now.utc {
+            return Err(Error::Future);
+        }
+        store::insert_event(&tx, start, TimerKind::BreakStart)?;
+        store::insert_event(&tx, end, TimerKind::BreakEnd)?;
+        Breaked::Recorded { start, end }
+    } else if let Some(since) = open {
+        let at = at.unwrap_or(now);
+        if at.utc < since.utc {
+            return Err(Error::BeforeBreakStart);
+        }
+        store::insert_event(&tx, at, TimerKind::BreakEnd)?;
+        Breaked::Ended {
+            at,
+            resumed: paused_topic(&tx, &events, now)?,
+            length: since.utc.duration_until(at.utc),
+        }
+    } else {
+        let at = at.unwrap_or(now);
+        store::insert_event(&tx, at, TimerKind::BreakStart)?;
+        Breaked::Started {
+            at,
+            paused: paused_topic(&tx, &events, now)?,
+        }
+    };
+    tx.commit()?;
+    Ok(result)
+}
+
+/// Store a note at `at` (default now). Returns the moment stored.
+pub fn note(ctx: &mut Ctx, at: Option<Instant>, text: &str) -> Result<Instant, Error> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(Error::EmptyNote);
+    }
+    let at = at.unwrap_or_else(|| ctx.clock.now());
+    store::insert_note(ctx.db.conn(), at, text)?;
+    Ok(at)
+}
+
+/// All notes, oldest first.
+pub fn notes(conn: &Connection) -> Result<Vec<Note>, Error> {
+    Ok(store::notes(conn)?)
 }
 
 #[cfg(test)]
@@ -177,5 +298,107 @@ mod tests {
             Ok(Started::AlreadyRunning { .. })
         ));
         assert_eq!(history(ctx.db.conn(), at(3000)).unwrap().len(), 2);
+    }
+
+    fn set_now(ctx: &mut Ctx, ms: i64) {
+        ctx.clock = Box::new(FixedClock(at(ms)));
+    }
+
+    fn slots(ctx: &Ctx, now: i64) -> Vec<(Slot, i64, Option<i64>)> {
+        history(ctx.db.conn(), at(now))
+            .unwrap()
+            .into_iter()
+            .map(|i| {
+                (
+                    i.what,
+                    i.start.utc.as_millisecond(),
+                    i.end.map(|e| e.utc.as_millisecond()),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn break_toggle_resumes() {
+        let mut ctx = ctx_at(0);
+        start(&mut ctx, Some("acme")).unwrap();
+        set_now(&mut ctx, 1000);
+        assert!(matches!(
+            take_break(&mut ctx, None, None),
+            Ok(Breaked::Started {
+                paused: Some(_),
+                ..
+            })
+        ));
+        assert!(matches!(
+            status(&ctx),
+            Ok(Some(Status::OnBreak { paused: Some(t), .. })) if t.name == "acme"
+        ));
+        set_now(&mut ctx, 2000);
+        assert!(matches!(
+            take_break(&mut ctx, None, None),
+            Ok(Breaked::Ended { resumed: Some(t), .. }) if t.name == "acme"
+        ));
+        let s = slots(&ctx, 3000);
+        assert_eq!(s.len(), 3);
+        assert_eq!(s[1], (Slot::Break, 1000, Some(2000)));
+        assert_eq!(s[2].2, None);
+    }
+
+    #[test]
+    fn break_for_records_span() {
+        let min = 60_000;
+        let mut ctx = ctx_at(0);
+        start(&mut ctx, Some("acme")).unwrap();
+        set_now(&mut ctx, 60 * min);
+        let len = SignedDuration::from_mins(30);
+        assert!(matches!(
+            take_break(&mut ctx, None, Some(len)),
+            Ok(Breaked::Recorded { .. })
+        ));
+        let s = slots(&ctx, 60 * min);
+        assert_eq!(s[0].1..s[0].2.unwrap(), 0..30 * min);
+        assert_eq!(s[1], (Slot::Break, 30 * min, Some(60 * min)));
+        assert!(matches!(
+            take_break(&mut ctx, Some(at(50 * min)), Some(len)),
+            Err(Error::Future)
+        ));
+    }
+
+    fn event_count(ctx: &Ctx) -> i64 {
+        ctx.db
+            .conn()
+            .query_row("SELECT count(*) FROM events", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn break_end_before_start_errors() {
+        let min = 60_000;
+        let mut ctx = ctx_at(10 * min);
+        take_break(&mut ctx, None, None).unwrap();
+        set_now(&mut ctx, 20 * min);
+        let n = event_count(&ctx);
+        assert!(matches!(
+            take_break(&mut ctx, Some(at(5 * min)), None),
+            Err(Error::BeforeBreakStart)
+        ));
+        assert!(matches!(
+            take_break(&mut ctx, None, Some(SignedDuration::from_mins(5))),
+            Err(Error::AlreadyOnBreak)
+        ));
+        assert_eq!(event_count(&ctx), n);
+    }
+
+    #[test]
+    fn note_at_past_time() {
+        let mut ctx = ctx_at(10_000);
+        assert!(matches!(note(&mut ctx, None, "  "), Err(Error::EmptyNote)));
+        let text = "fixed \"login\" bug — ü";
+        assert_eq!(note(&mut ctx, Some(at(5000)), text).unwrap(), at(5000));
+        let ns = notes(ctx.db.conn()).unwrap();
+        assert_eq!(ns.len(), 1);
+        assert_eq!((ns[0].at, ns[0].text.as_str()), (at(5000), text));
+        assert_eq!(history(ctx.db.conn(), at(20_000)).unwrap(), vec![]);
     }
 }

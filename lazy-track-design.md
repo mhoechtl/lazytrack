@@ -186,7 +186,7 @@ Examples:
 - Two sessions in the same repo plus focus on that repo's editor → 100% to that topic, once.
 - User takes a 30 min break while an agent works in repo A → A 30, marked `agent_only`.
 
-**Breaks and away time.** A break is a period where the user is not working: started explicitly (`b` in the TUI, `lt break`) or detected as an idle/lock gap by the watcher. During a break there is no foreground claimant. Agent turns during a break are still tracked to their topic and marked `agent_only`. The day view shows break time and agent-only time side by side, so the user can see "45 min lunch, agent worked 30 of it on A" and keep or drop the agent-only share with one key. Explicit breaks and detected gaps that overlap are merged, the explicit one wins on boundaries.
+**Breaks and away time.** A break is a period where the user is not working: started explicitly (`b` in the TUI, `lt break`) or detected as an idle/lock gap by the watcher. During a break there is no foreground claimant. Agent turns during a break are still tracked to their topic and marked `agent_only`. The day view shows break time and agent-only time side by side, so the user can see "45 min lunch, agent worked 30 of it on A" and keep or drop the agent-only share with one key. Explicit breaks and detected gaps that overlap are merged, the explicit one wins on boundaries. An explicit break that is never ended runs until the next `lt start`/`lt stop` recorded after it; a break recorded later for a past span (`lt break --for`) is cut out of whatever topics it overlaps.
 
 ### 5.5 Titles: used for matching, kept from leaving
 

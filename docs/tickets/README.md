@@ -15,7 +15,7 @@ Sizes: S = up to half a day, M = about a day, L = two to three days. Split an L 
 ## P1 TUI with tracking
 
 - [x] [03 Topics and manual timer](03-manual-timer.md) · M
-- [ ] [04 Breaks and notes](04-breaks-notes.md) · S
+- [x] [04 Breaks and notes](04-breaks-notes.md) · S
 - [ ] [05 TUI shell and Today view](05-tui-shell.md) · L
 - [ ] [06 Reports and time-range edits](06-report-overrides.md) · M
 

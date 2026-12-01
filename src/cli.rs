@@ -25,4 +25,21 @@ pub enum Command {
     Stop,
     /// Show the running topic and elapsed time.
     Status,
+    /// Start or end a break. The running topic resumes when it ends.
+    Break {
+        /// Record a finished break of this length, e.g. 30m or 1h15m.
+        #[arg(long = "for")]
+        length: Option<String>,
+        /// When it started (or ended, if on break), e.g. 12:15.
+        #[arg(long)]
+        at: Option<String>,
+    },
+    /// Attach a note to now, or to `--at` time.
+    Note {
+        /// When, e.g. 9:30.
+        #[arg(long)]
+        at: Option<String>,
+        /// Note text; several words are joined with spaces.
+        text: Vec<String>,
+    },
 }

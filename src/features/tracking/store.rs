@@ -2,7 +2,7 @@
 
 use rusqlite::{Connection, OptionalExtension, Row};
 
-use super::model::{TimerEvent, TimerKind, Topic, TopicId};
+use super::model::{Note, TimerEvent, TimerKind, Topic, TopicId};
 use crate::core::error::Result;
 use crate::core::time::Instant;
 
@@ -44,6 +44,8 @@ pub fn insert_event(conn: &Connection, at: Instant, kind: TimerKind) -> Result<(
     let (k, data) = match kind {
         TimerKind::Start(t) => ("start", format!("{{\"topic\":{}}}", t.0)),
         TimerKind::Stop => ("stop", "{}".to_owned()),
+        TimerKind::BreakStart => ("break_start", "{}".to_owned()),
+        TimerKind::BreakEnd => ("break_end", "{}".to_owned()),
     };
     conn.execute(
         "INSERT OR IGNORE INTO events(ts, utc_offset, source, kind, data_json) \
@@ -59,7 +61,7 @@ pub fn insert_event(conn: &Connection, at: Instant, kind: TimerKind) -> Result<(
     Ok(())
 }
 
-/// Manual timer events, oldest first. Rows with an unknown kind are skipped.
+/// Manual timer events, oldest first. Rows with another kind (e.g. `note`) are skipped.
 pub fn events(conn: &Connection) -> Result<Vec<TimerEvent>> {
     let mut st = conn.prepare(
         "SELECT id, ts, utc_offset, kind, json_extract(data_json, '$.topic') \
@@ -80,13 +82,58 @@ pub fn events(conn: &Connection) -> Result<Vec<TimerEvent>> {
         let kind = match (kind.as_str(), topic) {
             ("start", Some(t)) => TimerKind::Start(TopicId(t)),
             ("stop", _) => TimerKind::Stop,
+            ("break_start", _) => TimerKind::BreakStart,
+            ("break_end", _) => TimerKind::BreakEnd,
             _ => continue,
         };
-        let at = Instant {
-            utc: jiff::Timestamp::from_millisecond(ts)?,
-            offset: jiff::tz::Offset::from_seconds(off)?,
-        };
-        out.push(TimerEvent { seq, at, kind });
+        out.push(TimerEvent {
+            seq,
+            at: instant(ts, off)?,
+            kind,
+        });
+    }
+    Ok(out)
+}
+
+fn instant(ts: i64, off: i32) -> Result<Instant> {
+    Ok(Instant {
+        utc: jiff::Timestamp::from_millisecond(ts)?,
+        offset: jiff::tz::Offset::from_seconds(off)?,
+    })
+}
+
+/// Store a note; the JSON is built by SQLite so the text needs no escaping here.
+pub fn insert_note(conn: &Connection, at: Instant, text: &str) -> Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO events(ts, utc_offset, source, kind, data_json) \
+         VALUES (?1, ?2, ?3, 'note', json_object('text', ?4))",
+        (at.utc.as_millisecond(), at.offset.seconds(), SOURCE, text),
+    )?;
+    Ok(())
+}
+
+/// Manual notes, oldest first.
+pub fn notes(conn: &Connection) -> Result<Vec<Note>> {
+    let mut st = conn.prepare(
+        "SELECT id, ts, utc_offset, json_extract(data_json, '$.text') \
+         FROM events WHERE source = ?1 AND kind = 'note' ORDER BY ts, id",
+    )?;
+    let rows = st.query_map([SOURCE], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, i32>(2)?,
+            r.get::<_, Option<String>>(3)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (seq, ts, off, text) = row?;
+        out.push(Note {
+            seq,
+            at: instant(ts, off)?,
+            text: text.unwrap_or_default(),
+        });
     }
     Ok(out)
 }

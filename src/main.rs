@@ -28,6 +28,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Command::Stop => tracking::cmd::stop(&mut ctx)?,
         Command::Status => tracking::cmd::status(&ctx)?,
+        Command::Break { length, at } => {
+            tracking::cmd::take_break(&mut ctx, at.as_deref(), length.as_deref())?;
+        }
+        Command::Note { at, text } => {
+            tracking::cmd::note(&mut ctx, at.as_deref(), &text.join(" "))?;
+        }
     }
     Ok(())
 }

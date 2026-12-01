@@ -17,6 +17,23 @@ pub struct Topic {
 pub enum TimerKind {
     Start(TopicId),
     Stop,
+    BreakStart,
+    BreakEnd,
+}
+
+/// What an interval was spent on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Slot {
+    Topic(TopicId),
+    Break,
+}
+
+/// A free-text remark attached to a moment (`kind = "note"`). Never printed or sent anywhere.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Note {
+    pub seq: i64,
+    pub at: Instant,
+    pub text: String,
 }
 
 /// One manual timer event as read from `events` (source = "manual").
@@ -27,10 +44,10 @@ pub struct TimerEvent {
     pub kind: TimerKind,
 }
 
-/// Time on one topic. `end == None` means still running.
+/// Time on one topic or a break. `end == None` means still running.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TimerInterval {
-    pub topic: TopicId,
+    pub what: Slot,
     pub start: Instant,
     pub end: Option<Instant>,
 }
@@ -53,6 +70,18 @@ pub enum Error {
         typed: String,
         names: Vec<String>,
     },
+    /// `--at` value that is not a clock time.
+    BadTime(String),
+    /// `--for` value that is not a usable duration.
+    BadDuration(String),
+    /// Ending a break at a time before it started.
+    BeforeBreakStart,
+    /// A recorded break would end after now.
+    Future,
+    /// `lt break --for` while a break is open.
+    AlreadyOnBreak,
+    /// `lt note` with no text.
+    EmptyNote,
 }
 
 impl fmt::Display for Error {
@@ -66,6 +95,16 @@ impl fmt::Display for Error {
             Self::Ambiguous { typed, names } => {
                 write!(f, "`{typed}` matches {}; type more", names.join(", "))
             }
+            Self::BadTime(t) => write!(f, "`{t}` is not a time; use HH:MM, e.g. 12:15"),
+            Self::BadDuration(t) => {
+                write!(f, "`{t}` is not a duration; use e.g. 30m or 1h15m")
+            }
+            Self::BeforeBreakStart => write!(f, "a break cannot end before it started"),
+            Self::Future => write!(f, "that break would end in the future"),
+            Self::AlreadyOnBreak => {
+                write!(f, "already on break; run `lt break` to end it")
+            }
+            Self::EmptyNote => write!(f, "note text is empty: `lt note fixed login bug`"),
         }
     }
 }

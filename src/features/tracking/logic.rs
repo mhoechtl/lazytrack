@@ -2,21 +2,17 @@
 
 use jiff::SignedDuration;
 
-use super::model::{TimerEvent, TimerInterval, TimerKind, Topic, TopicId};
+use super::model::{Error, Slot, TimerEvent, TimerInterval, TimerKind, Topic, TopicId};
 use crate::core::time::Instant;
 
-/// Turn manual timer events into back-to-back intervals.
+/// Topic intervals from start/stop only (breaks not applied).
 ///
 /// Sorted by (utc, seq) first, so events a few ms out of order are fine.
 /// - Start while running another topic closes it at the same instant (switch).
 /// - Start of the topic already running is ignored (keeps the earlier start).
 /// - Stop with nothing running is ignored.
 /// - A start with no stop stays open (`end: None`).
-/// - Events after `now` are ignored.
-#[must_use]
-pub fn intervals(events: &[TimerEvent], now: Instant) -> Vec<TimerInterval> {
-    let mut sorted: Vec<&TimerEvent> = events.iter().filter(|e| e.at.utc <= now.utc).collect();
-    sorted.sort_by_key(|e| (e.at.utc, e.seq));
+fn topic_spans(sorted: &[&TimerEvent]) -> Vec<(TopicId, Instant, Option<Instant>)> {
     let mut out = Vec::new();
     let mut open: Option<(TopicId, Instant)> = None;
     for e in sorted {
@@ -24,33 +20,114 @@ pub fn intervals(events: &[TimerEvent], now: Instant) -> Vec<TimerInterval> {
             (TimerKind::Start(t), Some((cur, _))) if t == cur => {}
             (TimerKind::Start(t), cur) => {
                 if let Some((topic, start)) = cur {
-                    out.push(TimerInterval {
-                        topic,
-                        start,
-                        end: Some(e.at),
-                    });
+                    out.push((topic, start, Some(e.at)));
                 }
                 open = Some((t, e.at));
             }
             (TimerKind::Stop, Some((topic, start))) => {
-                out.push(TimerInterval {
-                    topic,
-                    start,
-                    end: Some(e.at),
-                });
+                out.push((topic, start, Some(e.at)));
                 open = None;
             }
-            (TimerKind::Stop, None) => {}
+            (TimerKind::Stop | TimerKind::BreakStart | TimerKind::BreakEnd, _) => {}
         }
     }
     if let Some((topic, start)) = open {
-        out.push(TimerInterval {
-            topic,
-            start,
-            end: None,
-        });
+        out.push((topic, start, None));
     }
     out
+}
+
+/// Break spans, paired in (utc, seq) order.
+/// - `break_start` while a break is open is ignored; `break_end` with none open is ignored.
+/// - An open break ends at the first Start/Stop recorded after it (higher seq), so
+///   `lt start` while on break caps it, but a retroactive break written later is not
+///   cut by switches recorded before it.
+fn break_spans(sorted: &[&TimerEvent]) -> Vec<(Instant, Option<Instant>)> {
+    let mut out = Vec::new();
+    let mut open: Option<(Instant, i64)> = None;
+    for e in sorted {
+        match (e.kind, open) {
+            (TimerKind::BreakStart, None) => open = Some((e.at, e.seq)),
+            (TimerKind::BreakEnd, Some((start, _))) => {
+                out.push((start, Some(e.at)));
+                open = None;
+            }
+            (TimerKind::Start(_) | TimerKind::Stop, Some((start, seq))) if e.seq > seq => {
+                out.push((start, Some(e.at)));
+                open = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some((start, _)) = open {
+        out.push((start, None));
+    }
+    out
+}
+
+fn sorted_until(events: &[TimerEvent], now: Instant) -> Vec<&TimerEvent> {
+    let mut sorted: Vec<&TimerEvent> = events.iter().filter(|e| e.at.utc <= now.utc).collect();
+    sorted.sort_by_key(|e| (e.at.utc, e.seq));
+    sorted
+}
+
+/// Turn manual timer events into intervals sorted by start.
+///
+/// Topic time comes from start/stop (see `topic_spans`); break spans (see `break_spans`)
+/// are cut out of it and emitted as `Slot::Break`, so ending a break resumes the topic
+/// underneath. Events after `now` are ignored.
+#[must_use]
+pub fn intervals(events: &[TimerEvent], now: Instant) -> Vec<TimerInterval> {
+    let sorted = sorted_until(events, now);
+    let breaks = break_spans(&sorted);
+    let mut out: Vec<TimerInterval> = breaks
+        .iter()
+        .map(|&(start, end)| TimerInterval {
+            what: Slot::Break,
+            start,
+            end,
+        })
+        .collect();
+    let before = |a: Instant, b: Option<Instant>| b.is_none_or(|b| a.utc < b.utc);
+    for (topic, s, e) in topic_spans(&sorted) {
+        let mut cur = Some(s);
+        for &(bs, be) in &breaks {
+            let Some(c) = cur else { break };
+            if !(before(bs, e) && before(c, be)) {
+                continue;
+            }
+            if bs.utc > c.utc {
+                out.push(TimerInterval {
+                    what: Slot::Topic(topic),
+                    start: c,
+                    end: Some(bs),
+                });
+            }
+            cur = be;
+        }
+        if let Some(c) = cur
+            && before(c, e)
+        {
+            out.push(TimerInterval {
+                what: Slot::Topic(topic),
+                start: c,
+                end: e,
+            });
+        }
+    }
+    out.retain(|i| i.end != Some(i.start));
+    out.sort_by_key(|i| i.start.utc);
+    out
+}
+
+/// The topic whose timer is running at `now` (also while on break), with its start.
+#[must_use]
+pub fn running_topic(events: &[TimerEvent], now: Instant) -> Option<(TopicId, Instant)> {
+    topic_spans(&sorted_until(events, now))
+        .into_iter()
+        .last()
+        .filter(|(_, _, end)| end.is_none())
+        .map(|(t, s, _)| (t, s))
 }
 
 /// Topic of the most recent Start, for `lt start` with no argument.
@@ -60,10 +137,48 @@ pub fn last_topic(events: &[TimerEvent]) -> Option<TopicId> {
         .iter()
         .filter_map(|e| match e.kind {
             TimerKind::Start(t) => Some((e.at.utc, e.seq, t)),
-            TimerKind::Stop => None,
+            _ => None,
         })
         .max_by_key(|&(utc, seq, _)| (utc, seq))
         .map(|(_, _, t)| t)
+}
+
+/// Index of the interval a note at `at` falls in (`start <= at < end`).
+/// A note exactly on a boundary belongs to the later interval.
+#[must_use]
+pub fn note_slot(intervals: &[TimerInterval], at: Instant, now: Instant) -> Option<usize> {
+    intervals
+        .iter()
+        .rposition(|i| i.start.utc <= at.utc && at.utc < i.effective_end(now).utc)
+}
+
+/// `HH:MM` or `H:MM` as the most recent past occurrence in `now`'s offset.
+pub fn parse_clock(text: &str, now: Instant) -> Result<Instant, Error> {
+    let bad = || Error::BadTime(text.to_owned());
+    let (h, m) = text.trim().split_once(':').ok_or_else(bad)?;
+    if m.len() != 2 || h.is_empty() || h.len() > 2 {
+        return Err(bad());
+    }
+    let h: i8 = h.parse().map_err(|_| bad())?;
+    let m: i8 = m.parse().map_err(|_| bad())?;
+    let time = jiff::civil::Time::new(h, m, 0, 0).map_err(|_| bad())?;
+    let date = now.offset.to_datetime(now.utc).date();
+    let mut utc = now.offset.to_timestamp(date.to_datetime(time))?;
+    if utc > now.utc {
+        utc = utc.checked_sub(SignedDuration::from_hours(24))?;
+    }
+    Ok(Instant {
+        utc,
+        offset: now.offset,
+    })
+}
+
+/// A break length like `30m` or `1h15m`: more than zero, at most 24h.
+pub fn parse_duration(text: &str) -> Result<SignedDuration, Error> {
+    match text.trim().parse::<SignedDuration>() {
+        Ok(d) if d.is_positive() && d <= SignedDuration::from_hours(24) => Ok(d),
+        _ => Err(Error::BadDuration(text.to_owned())),
+    }
 }
 
 /// Outcome of matching typed text against known topics.
@@ -130,7 +245,15 @@ mod tests {
 
     fn iv(topic: TopicId, s: i64, e: Option<i64>) -> TimerInterval {
         TimerInterval {
-            topic,
+            what: Slot::Topic(topic),
+            start: at(s),
+            end: e.map(at),
+        }
+    }
+
+    fn brk(s: i64, e: Option<i64>) -> TimerInterval {
+        TimerInterval {
+            what: Slot::Break,
             start: at(s),
             end: e.map(at),
         }
@@ -188,6 +311,132 @@ mod tests {
     fn events_after_now_ignored() {
         let evs = [ev(1, 0, TimerKind::Start(A)), ev(2, 50, TimerKind::Stop)];
         assert_eq!(intervals(&evs, at(40)), vec![iv(A, 0, None)]);
+    }
+
+    #[test]
+    fn break_splits_timer() {
+        let evs = [
+            ev(1, 0, TimerKind::Start(A)),
+            ev(2, 10, TimerKind::BreakStart),
+            ev(3, 20, TimerKind::BreakEnd),
+        ];
+        assert_eq!(
+            intervals(&evs, at(100)),
+            vec![iv(A, 0, Some(10)), brk(10, Some(20)), iv(A, 20, None)]
+        );
+    }
+
+    #[test]
+    fn break_without_timer() {
+        let evs = [
+            ev(1, 10, TimerKind::BreakStart),
+            ev(2, 20, TimerKind::BreakEnd),
+        ];
+        assert_eq!(intervals(&evs, at(100)), vec![brk(10, Some(20))]);
+    }
+
+    #[test]
+    fn retro_break_overlaps_two_topics() {
+        let evs = [
+            ev(1, 0, TimerKind::Start(A)),
+            ev(2, 45, TimerKind::Start(B)),
+            ev(3, 30, TimerKind::BreakStart),
+            ev(4, 60, TimerKind::BreakEnd),
+        ];
+        assert_eq!(
+            intervals(&evs, at(100)),
+            vec![iv(A, 0, Some(30)), brk(30, Some(60)), iv(B, 60, None)]
+        );
+    }
+
+    #[test]
+    fn unterminated_break_runs() {
+        let evs = [
+            ev(1, 0, TimerKind::Start(A)),
+            ev(2, 10, TimerKind::BreakStart),
+        ];
+        assert_eq!(
+            intervals(&evs, at(50)),
+            vec![iv(A, 0, Some(10)), brk(10, None)]
+        );
+    }
+
+    #[test]
+    fn start_caps_open_break() {
+        let evs = [
+            ev(1, 0, TimerKind::Start(A)),
+            ev(2, 10, TimerKind::BreakStart),
+            ev(3, 30, TimerKind::Start(B)),
+        ];
+        assert_eq!(
+            intervals(&evs, at(100)),
+            vec![iv(A, 0, Some(10)), brk(10, Some(30)), iv(B, 30, None)]
+        );
+    }
+
+    #[test]
+    fn stop_during_break() {
+        let evs = [
+            ev(1, 0, TimerKind::Start(A)),
+            ev(2, 10, TimerKind::BreakStart),
+            ev(3, 30, TimerKind::Stop),
+        ];
+        assert_eq!(
+            intervals(&evs, at(100)),
+            vec![iv(A, 0, Some(10)), brk(10, Some(30))]
+        );
+    }
+
+    #[test]
+    fn note_slot_picks_interval() {
+        let ivs = [iv(A, 10, Some(20)), brk(20, Some(30)), iv(A, 30, None)];
+        let now = at(100);
+        assert_eq!(note_slot(&ivs, at(15), now), Some(0));
+        assert_eq!(note_slot(&ivs, at(20), now), Some(1));
+        assert_eq!(note_slot(&ivs, at(35), now), Some(2));
+        assert_eq!(note_slot(&ivs, at(5), now), None);
+    }
+
+    fn local(utc: &str) -> Instant {
+        Instant {
+            utc: utc.parse().unwrap(),
+            offset: jiff::tz::offset(1),
+        }
+    }
+
+    #[test]
+    fn clock_time_today() {
+        let r = parse_clock("12:15", local("2026-03-10T12:00:00Z")).unwrap();
+        assert_eq!(r, local("2026-03-10T11:15:00Z"));
+        let r = parse_clock("9:30", local("2026-03-10T12:00:00Z")).unwrap();
+        assert_eq!(r, local("2026-03-10T08:30:00Z"));
+    }
+
+    #[test]
+    fn clock_time_wraps_to_yesterday() {
+        // now 00:10 local on 03-10; 23:50 means 03-09 23:50 local.
+        let r = parse_clock("23:50", local("2026-03-09T23:10:00Z")).unwrap();
+        assert_eq!(r, local("2026-03-09T22:50:00Z"));
+    }
+
+    #[test]
+    fn clock_rejects() {
+        let now = local("2026-03-10T12:00:00Z");
+        for t in ["25:00", "abc", "", "12:5", "12:60"] {
+            assert!(matches!(parse_clock(t, now), Err(Error::BadTime(_))), "{t}");
+        }
+    }
+
+    #[test]
+    fn duration_parses_and_rejects() {
+        assert_eq!(parse_duration("30m").unwrap().as_secs(), 1800);
+        assert_eq!(parse_duration("1h30m").unwrap().as_secs(), 5400);
+        for t in ["0m", "abc", "25h", "-5m"] {
+            assert!(
+                matches!(parse_duration(t), Err(Error::BadDuration(_))),
+                "{t}"
+            );
+        }
     }
 
     #[test]

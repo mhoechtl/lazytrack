@@ -88,3 +88,22 @@ fn status_shows_running_and_stop_idle_is_ok() {
     assert!(String::from_utf8_lossy(&out.stdout).starts_with("acme"));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn break_toggle_splits_timer() {
+    use lazytrack::core::time::{Clock, SystemClock};
+    use lazytrack::features::tracking::Slot;
+    let dir = fresh_dir("break");
+    let db = db_arg(&dir);
+    for args in [&["start", "acme"][..], &["break"], &["break"], &["status"]] {
+        let mut a = vec!["--db", db.as_str()];
+        a.extend_from_slice(args);
+        assert!(run(&dir, &a).status.success(), "{args:?}");
+    }
+    let conn = lazytrack::core::db::open(std::path::Path::new(&db)).unwrap();
+    let ivs =
+        lazytrack::features::tracking::service::history(conn.conn(), SystemClock.now()).unwrap();
+    let what: Vec<bool> = ivs.iter().map(|i| i.what == Slot::Break).collect();
+    assert_eq!(what, [false, true, false]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
