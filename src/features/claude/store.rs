@@ -200,6 +200,18 @@ pub fn stored_branch(conn: &Connection, session_id: &str) -> Result<Option<Strin
         .flatten())
 }
 
+/// The rule that assigned a session's topic at its last rebuild.
+pub fn stored_rule(conn: &Connection, session_id: &str) -> Result<Option<i64>> {
+    Ok(conn
+        .query_row(
+            "SELECT rule_id FROM claude_sessions WHERE session_id = ?1",
+            params![session_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten())
+}
+
 /// Replace one session's row and all of its turns.
 pub fn replace_session(conn: &Connection, s: &Session, turns: &[Turn]) -> Result<()> {
     conn.execute(

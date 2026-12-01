@@ -155,11 +155,6 @@ struct Git<'a> {
     remote_of: &'a dyn Fn(&str) -> Option<String>,
 }
 
-const REAL_GIT: Git<'static> = Git {
-    branch_of: &git_branch,
-    remote_of: &git_remote,
-};
-
 /// Rebuild turns and sessions for every session touched by claude events past the
 /// watermark, then advance it. Full per-session rebuilds make this idempotent.
 pub fn ingest(
@@ -167,7 +162,13 @@ pub fn ingest(
     now: jiff::Timestamp,
     rules: &Rules<'_>,
 ) -> Result<IngestStats> {
-    ingest_with(conn, now, rules, &REAL_GIT)
+    let branch_of = cached(&git_branch);
+    let remote_of = cached(&git_remote);
+    let git = Git {
+        branch_of: &branch_of,
+        remote_of: &remote_of,
+    };
+    ingest_with(conn, now, rules, &git)
 }
 
 fn ingest_with(
@@ -322,7 +323,10 @@ fn rebuild(
             s.rule_id = Some(a.rule_id);
         }
     }
-    stats.hit_rules.extend(s.rule_id);
+    // A hit is a rule newly assigning the session, not every rebuild of it.
+    if s.rule_id.is_some() && s.rule_id != store::stored_rule(conn, id)? {
+        stats.hit_rules.extend(s.rule_id);
+    }
     store::replace_session(conn, &s, &turns)?;
     stats.sessions += 1;
     Ok(())
@@ -502,6 +506,12 @@ mod tests {
         );
         let st = ingest_with(&mut c, now(), &rules(), &git(Some("main"))).unwrap();
         assert_eq!(st.hit_rules, [4]);
+        let again = ingest_with(&mut c, now(), &rules(), &git(Some("main"))).unwrap();
+        assert_eq!(
+            again.hit_rules,
+            [] as [i64; 0],
+            "a rebuild is not a new hit"
+        );
         let s = session(&c);
         assert_eq!((s.3, s.4), (Some(1), Some(4)));
         assign(&c, "s", 2, T0).unwrap();
