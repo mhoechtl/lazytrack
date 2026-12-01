@@ -1,0 +1,25 @@
+[settings]
+lockfile = true
+
+[tools]
+rust = { version = "1.100.1", components = "clippy,rustfmt" }
+
+[tasks.fmt]
+description = "Check formatting with cargo fmt"
+run = "cargo fmt --check"
+
+[tasks.lint]
+description = "Run clippy on all targets, warnings are errors"
+run = "cargo clippy --all-targets -- -D warnings"
+
+[tasks.test]
+description = "Run the test suite"
+run = "cargo test"
+
+[tasks.check]
+description = "Run fmt, lint and test; fails if any fails"
+depends = ["fmt", "lint", "test"]
+
+[tasks.install-hooks]
+description = "Point git at the repo's .githooks directory"
+run = "git config core.hooksPath .githooks"
