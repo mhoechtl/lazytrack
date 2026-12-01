@@ -180,7 +180,7 @@ fn ingest_with(
     let mark = store::get_watermark(&tx)?;
     let new = store::events_after(&tx, mark)?;
     let mut stats = IngestStats::default();
-    let mut touched = BTreeSet::new();
+    let mut touched: BTreeSet<String> = BTreeSet::new();
     let mut last = mark;
     for row in &new {
         last = last.max(row.id);
@@ -194,9 +194,15 @@ fn ingest_with(
     // A turn left open (no `Stop`) is emitted only once its cap passes, with no new
     // event to trigger it, so recent sessions are rebuilt too.
     let since = now.as_millisecond() - 2 * logic::TURN_CAP_MS;
-    touched.extend(store::sessions_ended_since(&tx, since)?);
-    for id in touched {
-        rebuild(&tx, &id, now, rules, git, &mut stats)?;
+    let recent: BTreeSet<String> = store::sessions_ended_since(&tx, since)?
+        .into_iter()
+        .filter(|id| !touched.contains(id))
+        .collect();
+    for id in &touched {
+        rebuild(&tx, id, now, rules, git, true, &mut stats)?;
+    }
+    for id in &recent {
+        rebuild(&tx, id, now, rules, git, false, &mut stats)?;
     }
     store::set_watermark(&tx, last)?;
     tx.commit()?;
@@ -209,24 +215,38 @@ pub fn reassign_all(
     now: jiff::Timestamp,
     rules: &Rules<'_>,
 ) -> Result<IngestStats> {
+    let branch_of = cached(&git_branch);
     let remote_of = cached(&git_remote);
     let git = Git {
-        branch_of: &git_branch,
+        branch_of: &branch_of,
         remote_of: &remote_of,
     };
+    reassign_with(conn, now, rules, &git)
+}
+
+fn reassign_with(
+    conn: &Connection,
+    now: jiff::Timestamp,
+    rules: &Rules<'_>,
+    git: &Git<'_>,
+) -> Result<IngestStats> {
     let mut stats = IngestStats::default();
     for id in store::all_session_ids(conn)? {
-        rebuild(conn, &id, now, rules, &git, &mut stats)?;
+        rebuild(conn, &id, now, rules, git, false, &mut stats)?;
     }
     Ok(stats)
 }
 
+/// `fresh`: the session has new events, so its branch is read from git again;
+/// otherwise the stored branch wins (the repo may have moved on since).
+#[allow(clippy::too_many_arguments)]
 fn rebuild(
     conn: &Connection,
     id: &str,
     now: jiff::Timestamp,
     rules: &Rules<'_>,
     git: &Git<'_>,
+    fresh: bool,
     stats: &mut IngestStats,
 ) -> Result<()> {
     let rows = store::session_events(conn, id)?;
@@ -255,10 +275,16 @@ fn rebuild(
         .iter()
         .find_map(|e| e.redact_rule)
         .or_else(|| (rules.redact)(&facts));
-    let branch = match (redact, cwd.and_then(git.branch_of)) {
-        (Some(_), _) => None,
-        (None, Some(b)) => Some(b),
-        (None, None) => store::stored_branch(conn, id)?,
+    let branch = match redact {
+        Some(_) => None,
+        None if fresh => match cwd.and_then(git.branch_of) {
+            Some(b) => Some(b),
+            None => store::stored_branch(conn, id)?,
+        },
+        None => match store::stored_branch(conn, id)? {
+            Some(b) => Some(b),
+            None => cwd.and_then(git.branch_of),
+        },
     };
     let assign = (rules.assign)(&facts);
     let Some(mut s) = logic::summarize_session(id, &events, &turns, branch) else {
@@ -483,6 +509,24 @@ mod tests {
         ingest_with(&mut c, now(), &rules(), &git(None)).unwrap();
         let s = session(&c);
         assert_eq!((s.3, s.4), (Some(2), None), "manual pick beats the rule");
+    }
+
+    #[test]
+    fn reassign_keeps_the_stored_branch() {
+        let mut c = db();
+        topics(&c);
+        put(
+            &c,
+            T0,
+            r#"{"session_id":"s","cwd":"/home/u/code/acme-api","kind":"SessionStart"}"#,
+        );
+        ingest_with(&mut c, now(), &rules(), &git(Some("main"))).unwrap();
+        let later = Git {
+            branch_of: &|_| Some("other".to_owned()),
+            remote_of: &|_| None,
+        };
+        reassign_with(&c, now(), &rules(), &later).unwrap();
+        assert_eq!(session(&c).2.as_deref(), Some("main"));
     }
 
     #[test]
