@@ -227,6 +227,15 @@ fn picker_rows<'a>(today: Option<&'a Today>, input: &'a str) -> Vec<Row<'a>> {
     rows
 }
 
+/// Tab in a picker: copy the highlighted topic's name into the input
+/// without picking it, so it can be edited before Enter.
+fn fill(today: Option<&Today>, input: &mut String, selected: &mut usize) {
+    if let Some(Row::Topic(t)) = picker_rows(today, input).get(*selected) {
+        *input = t.name.clone();
+        *selected = 0;
+    }
+}
+
 pub fn update(state: &mut State, msg: Msg) -> Effect {
     match msg {
         Msg::Key(key) => on_key(state, key),
@@ -326,6 +335,7 @@ fn reassign_key(
             input.pop();
             selected = 0;
         }
+        KeyCode::Tab => fill(state.today.as_ref(), &mut input, &mut selected),
         KeyCode::Up => selected = selected.saturating_sub(1),
         KeyCode::Down => {
             let len = picker_rows(state.today.as_ref(), &input).len();
@@ -406,6 +416,7 @@ fn edit_key(state: &mut State, mode: Mode, key: KeyEvent) -> Effect {
                     input.pop();
                     selected = 0;
                 }
+                KeyCode::Tab => fill(state.today.as_ref(), &mut input, &mut selected),
                 KeyCode::Up => selected = selected.saturating_sub(1),
                 KeyCode::Down => {
                     let len = picker_rows(state.today.as_ref(), &input).len();
@@ -600,7 +611,7 @@ pub fn draw(state: &State, frame: &mut Frame, area: Rect) {
             area,
             input,
             *selected,
-            " Start (Enter on empty = last topic) ",
+            " Start (Tab = fill, Enter on empty = last topic) ",
         ),
         Mode::Reassign { input, selected } => draw_picker(
             state,
@@ -608,7 +619,7 @@ pub fn draw(state: &State, frame: &mut Frame, area: Rect) {
             area,
             input,
             *selected,
-            " Reassign (Enter on empty = break) ",
+            " Reassign (Tab = fill, Enter on empty = break) ",
         ),
         Mode::Note { input } => draw_input(frame, area, input, " Note "),
         Mode::EditTime { input } => draw_input(frame, area, input, " Edit HH:MM-HH:MM "),
@@ -790,5 +801,22 @@ mod tests {
             panic!()
         };
         assert!(input.error.is_none(), "edit clears the warning");
+    }
+
+    #[test]
+    fn picker_tab_fills_without_starting() {
+        let mut s = loaded(0, None, None);
+        s.today.as_mut().unwrap().topics = vec![Topic {
+            id: super::super::model::TopicId(1),
+            name: "acme".to_owned(),
+        }];
+        update(&mut s, key(KeyCode::Char('s')));
+        update(&mut s, key(KeyCode::Char('a')));
+        assert_eq!(update(&mut s, key(KeyCode::Tab)), Effect::None);
+        update(&mut s, key(KeyCode::Char('2')));
+        assert_eq!(
+            update(&mut s, key(KeyCode::Enter)),
+            Effect::Start(Some("acme2".to_owned()))
+        );
     }
 }
