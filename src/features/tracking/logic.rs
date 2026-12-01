@@ -28,7 +28,13 @@ fn topic_spans(sorted: &[&TimerEvent]) -> Vec<(TopicId, Instant, Option<Instant>
                 out.push((topic, start, Some(e.at)));
                 open = None;
             }
-            (TimerKind::Stop | TimerKind::BreakStart | TimerKind::BreakEnd, _) => {}
+            (
+                TimerKind::Stop
+                | TimerKind::BreakStart
+                | TimerKind::BreakEnd
+                | TimerKind::Break { .. },
+                _,
+            ) => {}
         }
     }
     if let Some((topic, start)) = open {
@@ -37,8 +43,9 @@ fn topic_spans(sorted: &[&TimerEvent]) -> Vec<(TopicId, Instant, Option<Instant>
     out
 }
 
-/// Break spans, paired in (utc, seq) order.
-/// - `break_start` while a break is open is ignored; `break_end` with none open is ignored.
+/// Break spans, sorted by start and merged where they overlap.
+/// - A `Break` event (retroactive) is a span by itself and never pairs with other rows.
+/// - `break_start`/`break_end` pair in (utc, seq) order. `break_start` while a break is open is ignored; `break_end` with none open is ignored.
 /// - An open break ends at the first Start/Stop recorded after it (higher seq), so
 ///   `lt start` while on break caps it, but a retroactive break written later is not
 ///   cut by switches recorded before it.
@@ -47,6 +54,7 @@ fn break_spans(sorted: &[&TimerEvent]) -> Vec<(Instant, Option<Instant>)> {
     let mut open: Option<(Instant, i64)> = None;
     for e in sorted {
         match (e.kind, open) {
+            (TimerKind::Break { end }, _) => out.push((e.at, Some(end))),
             (TimerKind::BreakStart, None) => open = Some((e.at, e.seq)),
             (TimerKind::BreakEnd, Some((start, _))) => {
                 out.push((start, Some(e.at)));
@@ -61,6 +69,24 @@ fn break_spans(sorted: &[&TimerEvent]) -> Vec<(Instant, Option<Instant>)> {
     }
     if let Some((start, _)) = open {
         out.push((start, None));
+    }
+    merge(out)
+}
+
+/// Sort spans by start and join overlapping or touching ones; `None` ends run forever.
+fn merge(mut spans: Vec<(Instant, Option<Instant>)>) -> Vec<(Instant, Option<Instant>)> {
+    spans.sort_by_key(|s| s.0.utc);
+    let mut out: Vec<(Instant, Option<Instant>)> = Vec::new();
+    for (s, e) in spans {
+        if let Some(last) = out.last_mut()
+            && last.1.is_none_or(|le| s.utc <= le.utc)
+        {
+            if let Some(le) = last.1 {
+                last.1 = e.filter(|e| e.utc < le.utc).map_or(e, |_| Some(le));
+            }
+            continue;
+        }
+        out.push((s, e));
     }
     out
 }

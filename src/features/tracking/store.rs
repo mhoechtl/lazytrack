@@ -53,6 +53,7 @@ pub fn insert_event(conn: &Connection, at: Instant, kind: TimerKind) -> Result<(
         TimerKind::Stop => ("stop", "{}".to_owned()),
         TimerKind::BreakStart => ("break_start", "{}".to_owned()),
         TimerKind::BreakEnd => ("break_end", "{}".to_owned()),
+        TimerKind::Break { end } => ("break", format!("{{\"end\":{}}}", end.utc.as_millisecond())),
     };
     conn.execute(
         "INSERT OR IGNORE INTO events(ts, utc_offset, source, kind, data_json) \
@@ -71,7 +72,8 @@ pub fn insert_event(conn: &Connection, at: Instant, kind: TimerKind) -> Result<(
 /// Manual timer events, oldest first. Rows with another kind (e.g. `note`) are skipped.
 pub fn events(conn: &Connection) -> Result<Vec<TimerEvent>> {
     let mut st = conn.prepare(
-        "SELECT id, ts, utc_offset, kind, json_extract(data_json, '$.topic') \
+        "SELECT id, ts, utc_offset, kind, json_extract(data_json, '$.topic'), \
+         json_extract(data_json, '$.end') \
          FROM events WHERE source = ?1 ORDER BY ts, id",
     )?;
     let rows = st.query_map([SOURCE], |r| {
@@ -81,16 +83,23 @@ pub fn events(conn: &Connection) -> Result<Vec<TimerEvent>> {
             r.get::<_, i32>(2)?,
             r.get::<_, String>(3)?,
             r.get::<_, Option<i64>>(4)?,
+            r.get::<_, Option<i64>>(5)?,
         ))
     })?;
     let mut out = Vec::new();
     for row in rows {
-        let (seq, ts, off, kind, topic) = row?;
+        let (seq, ts, off, kind, topic, end) = row?;
         let kind = match (kind.as_str(), topic) {
             ("start", Some(t)) => TimerKind::Start(TopicId(t)),
             ("stop", _) => TimerKind::Stop,
             ("break_start", _) => TimerKind::BreakStart,
             ("break_end", _) => TimerKind::BreakEnd,
+            ("break", _) => match end {
+                Some(e) => TimerKind::Break {
+                    end: instant(e, off)?,
+                },
+                None => continue,
+            },
             _ => continue,
         };
         out.push(TimerEvent {

@@ -19,6 +19,11 @@ pub enum TimerKind {
     Stop,
     BreakStart,
     BreakEnd,
+    /// A whole break recorded after the fact (`lt break --for`), as one event so it
+    /// never pairs with other break rows. The event's `at` is its start.
+    Break {
+        end: Instant,
+    },
 }
 
 /// What an interval was spent on.

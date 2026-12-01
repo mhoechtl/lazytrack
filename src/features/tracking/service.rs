@@ -252,8 +252,7 @@ pub fn take_break(
         if end.utc > now.utc {
             return Err(Error::Future);
         }
-        store::insert_event(&tx, start, TimerKind::BreakStart)?;
-        store::insert_event(&tx, end, TimerKind::BreakEnd)?;
+        store::insert_event(&tx, start, TimerKind::Break { end })?;
         Breaked::Recorded { start, end }
     } else if let Some(since) = open {
         let at = at.unwrap_or(now);
@@ -498,6 +497,47 @@ mod tests {
             take_break(&mut ctx, Some(at(50 * min)), Some(len)),
             Err(Error::Future)
         ));
+    }
+
+    #[test]
+    fn retro_break_covers_earlier_break() {
+        let min = 60_000;
+        let mut ctx = ctx_at(0);
+        start(&mut ctx, Some("acme")).unwrap();
+        set_now(&mut ctx, 60 * min);
+        take_break(
+            &mut ctx,
+            Some(at(40 * min)),
+            Some(SignedDuration::from_mins(5)),
+        )
+        .unwrap();
+        take_break(&mut ctx, None, Some(SignedDuration::from_mins(30))).unwrap();
+        let s = slots(&ctx, 60 * min);
+        assert_eq!(s.len(), 3);
+        assert_eq!(s[1], (Slot::Break, 30 * min, Some(60 * min)));
+    }
+
+    #[test]
+    fn retro_break_at_same_start() {
+        let min = 60_000;
+        let mut ctx = ctx_at(0);
+        start(&mut ctx, Some("acme")).unwrap();
+        set_now(&mut ctx, 60 * min);
+        take_break(
+            &mut ctx,
+            Some(at(10 * min)),
+            Some(SignedDuration::from_mins(5)),
+        )
+        .unwrap();
+        take_break(
+            &mut ctx,
+            Some(at(10 * min)),
+            Some(SignedDuration::from_mins(30)),
+        )
+        .unwrap();
+        let s = slots(&ctx, 60 * min);
+        assert_eq!(s[1], (Slot::Break, 10 * min, Some(40 * min)));
+        assert_eq!(s[2].1, 40 * min);
     }
 
     fn event_count(ctx: &Ctx) -> i64 {
