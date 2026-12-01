@@ -15,3 +15,88 @@ Three checks before anything ships:
 3. **Does raw activity stay on the machine?** Raw events never reach an LLM or any service.
 
 Design: [lazy-track-design.md](lazy-track-design.md)
+
+## Status
+
+Early development, version 0.x. The manual timer, breaks, notes, reports, the TUI and the Claude Code hook work. Automatic tracking (window watcher, rules, Toggl sync) is not built yet.
+
+The roadmap, build order and progress are in [docs/tickets/README.md](docs/tickets/README.md).
+
+## Install
+
+lazytrack builds from source. There are no prebuilt binaries yet.
+
+You need Rust at the version set by `rust-version` in [`Cargo.toml`](Cargo.toml), and a C compiler, because SQLite is compiled in.
+
+```sh
+cargo install --locked --git https://github.com/mhoechtl/lazytrack
+```
+
+This puts `lt` in `~/.cargo/bin`. Run the same command again to update.
+
+## Usage
+
+`lt` with no command opens the TUI. `lt --help` lists the commands; the common ones:
+
+```sh
+lt start acme      # start or switch the timer; no topic resumes the last one
+lt break           # start or end a break
+lt note "call"     # attach a note to now
+lt stop
+lt status
+lt report week     # totals per day; --help for formats and ranges
+```
+
+`--db PATH` uses another database file.
+
+## Where your data lives
+
+Everything stays on your machine. Default locations follow the XDG base directories:
+
+- Database: `$XDG_DATA_HOME/lazytrack/lazytrack.db`, usually `~/.local/share/lazytrack/lazytrack.db`.
+- Spool for hook events: `$XDG_DATA_HOME/lazytrack/spool/`.
+- Config (optional): `$XDG_CONFIG_HOME/lazytrack/config.toml`, usually `~/.config/lazytrack/config.toml`.
+
+See `default_path` in [`src/core/db.rs`](src/core/db.rs) and [`src/core/config.rs`](src/core/config.rs).
+
+## Development
+
+You need [mise](https://mise.jdx.dev). It installs the pinned Rust toolchain and the other tools listed in [`mise.toml`](mise.toml).
+
+```sh
+git clone https://github.com/mhoechtl/lazytrack.git
+cd lazytrack
+mise install
+cargo build
+```
+
+The debug binary is `target/debug/lt`; `cargo run -- <args>` runs it. After `mise install`, run once:
+
+```sh
+mise run install-hooks
+```
+
+This makes the pre-commit hook run the check gate.
+
+`mise run check` is the gate. It must pass before every commit, and CI runs it on every push and pull request. `mise tasks` lists all tasks; their definitions are in [`mise.toml`](mise.toml).
+
+Commit and branch conventions are in [docs/dev/version-control.md](docs/dev/version-control.md).
+
+## Docs
+
+| Doc | Covers |
+|---|---|
+| [lazy-track-design.md](lazy-track-design.md) | product design, decisions, data model |
+| [docs/tickets/README.md](docs/tickets/README.md) | roadmap and ticket status |
+| [docs/dev/architecture.md](docs/dev/architecture.md) | repo layout, feature layers, dependency rules |
+| [docs/dev/code-rules.md](docs/dev/code-rules.md) | Rust rules: errors, printing, SQL, privacy |
+| [docs/dev/dependencies.md](docs/dev/dependencies.md) | crate policy and ledger |
+| [docs/dev/toolchain.md](docs/dev/toolchain.md) | mise, lints, CI, graphify |
+| [docs/dev/version-control.md](docs/dev/version-control.md) | commits, branches, SemVer, releases |
+| [docs/dev/workflow.md](docs/dev/workflow.md) | per-ticket workflow: plan, TDD, verify, prune |
+
+AI coding agents read [CLAUDE.md](CLAUDE.md) for their rules.
+
+## License
+
+See [LICENSE](LICENSE).
