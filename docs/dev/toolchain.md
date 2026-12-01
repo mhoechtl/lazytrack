@@ -7,6 +7,7 @@ Tool versions are pinned per repo with mise. Nobody installs Rust, uv or graphif
 - [`mise.toml`](../../mise.toml) pins exact versions. No ranges, no `latest`.
 - `mise.lock` is committed. Create or refresh it with `mise lock`; bump a tool with `mise lock <tool>@<version>` in a commit of its own.
 - No `rust-toolchain.toml`: one source of truth.
+- `rust-version` in `Cargo.toml` must equal the rust pin in `mise.toml`; the `rust-version` task (part of `check`) fails otherwise. Bump both in the same commit.
 - Tasks live in `mise.toml`, not in shell scripts. `mise tasks` lists them. `mise run check` is the gate: the pre-commit hook and CI call it, and it must pass before every commit.
 
 ## Lints

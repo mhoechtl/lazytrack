@@ -18,9 +18,17 @@ run = "cargo clippy --all-targets -- -D warnings"
 description = "Run the test suite"
 run = "cargo test"
 
+[tasks.rust-version]
+description = "Fail if Cargo.toml rust-version differs from the rust pinned here"
+run = '''
+m=$(sed -n 's/^rust = { version = "\([^"]*\)".*/\1/p' mise.toml)
+c=$(sed -n 's/^rust-version = "\([^"]*\)"/\1/p' Cargo.toml)
+[ -n "$m" ] && [ "$m" = "$c" ] || { echo "rust-version mismatch: mise.toml=$m Cargo.toml=$c" >&2; exit 1; }
+'''
+
 [tasks.check]
-description = "Run fmt, lint and test; fails if any fails"
-depends = ["fmt", "lint", "test"]
+description = "Run fmt, lint, test and the rust-version sync check; fails if any fails"
+depends = ["fmt", "lint", "test", "rust-version"]
 
 [tasks.install-hooks]
 description = "Point git at the repo's .githooks directory"
