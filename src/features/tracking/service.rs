@@ -293,6 +293,11 @@ pub fn topics(conn: &Connection) -> Result<Vec<Topic>, Error> {
     Ok(store::all_topics(conn)?)
 }
 
+/// `(id, name, active)` of every topic, for rule matching and the rules file.
+pub fn topic_index(conn: &Connection) -> crate::core::error::Result<Vec<(TopicId, String, bool)>> {
+    store::topic_index(conn)
+}
+
 /// The topic named exactly `name` (any case), created when missing.
 pub fn ensure_topic(ctx: &mut Ctx, name: &str) -> Result<Topic, Error> {
     let name = name.trim();

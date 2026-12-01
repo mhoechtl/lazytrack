@@ -7,7 +7,7 @@ pub mod service;
 mod store;
 pub mod view;
 
-pub use model::{LaneRow, Session, Turn, TurnSource};
+pub use model::{Assignment, LaneRow, Rules, Session, SessionFacts, Turn, TurnSource};
 
 /// Spool and `events.source` name for Claude Code hook events.
 pub const SOURCE: &str = "claude";

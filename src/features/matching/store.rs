@@ -1,0 +1,130 @@
+//! The only code touching `rules`.
+
+use rusqlite::{Connection, Row, params};
+
+use super::model::{Rule, RuleKind};
+use crate::core::error::Result;
+
+const COLS: &str = "id, kind, pattern, topic_id, redact, non_work, confirmed_at";
+
+fn rule_row(r: &Row<'_>) -> rusqlite::Result<Option<Rule>> {
+    let kind: String = r.get(1)?;
+    let Some(kind) = RuleKind::parse(&kind) else {
+        return Ok(None);
+    };
+    Ok(Some(Rule {
+        id: r.get(0)?,
+        kind,
+        pattern: r.get(2)?,
+        topic_id: r.get(3)?,
+        redact: r.get(4)?,
+        non_work: r.get(5)?,
+        confirmed_at: r.get(6)?,
+    }))
+}
+
+fn query(conn: &Connection, filter: &str) -> Result<Vec<Rule>> {
+    let mut st = conn.prepare(&format!("SELECT {COLS} FROM rules {filter} ORDER BY id"))?;
+    let rows = st.query_map([], rule_row)?;
+    Ok(rows
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .flatten()
+        .collect())
+}
+
+/// Every rule, oldest first.
+pub fn all(conn: &Connection) -> Result<Vec<Rule>> {
+    query(conn, "")
+}
+
+/// Redact rules only; the hook needs nothing else.
+pub fn redact_rules(conn: &Connection) -> Result<Vec<Rule>> {
+    query(conn, "WHERE redact = 1")
+}
+
+/// Fields a user sets on a rule.
+pub struct Fields<'a> {
+    pub kind: RuleKind,
+    pub pattern: &'a str,
+    pub topic_id: Option<i64>,
+    pub redact: bool,
+    pub non_work: bool,
+}
+
+pub fn insert(conn: &Connection, f: &Fields<'_>, now_ms: i64) -> Result<i64> {
+    conn.execute(
+        "INSERT INTO rules(kind, pattern, topic_id, redact, non_work, created_at, confirmed_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+        params![
+            f.kind.as_str(),
+            f.pattern,
+            f.topic_id,
+            f.redact,
+            f.non_work,
+            now_ms
+        ],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// Update a rule's fields and mark it confirmed now; `hits` and `last_hit` are kept.
+pub fn update(conn: &Connection, id: i64, f: &Fields<'_>, now_ms: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE rules SET kind = ?2, pattern = ?3, topic_id = ?4, redact = ?5, non_work = ?6,
+         confirmed_at = ?7 WHERE id = ?1",
+        params![
+            id,
+            f.kind.as_str(),
+            f.pattern,
+            f.topic_id,
+            f.redact,
+            f.non_work,
+            now_ms
+        ],
+    )?;
+    Ok(())
+}
+
+/// Move a rule's pattern out of the way so a swap of patterns in one edit does not
+/// hit the `(kind, pattern)` unique index mid-way.
+pub fn park(conn: &Connection, id: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE rules SET pattern = char(0) || id WHERE id = ?1",
+        params![id],
+    )?;
+    Ok(())
+}
+
+pub fn delete(conn: &Connection, id: i64) -> Result<()> {
+    conn.execute("DELETE FROM rules WHERE id = ?1", params![id])?;
+    Ok(())
+}
+
+/// Create a topic rule, or point the existing `(kind, pattern)` rule at `topic_id`.
+/// Either way it counts as confirmed now. Flags of an existing rule are kept.
+pub fn upsert_topic_rule(
+    conn: &Connection,
+    kind: RuleKind,
+    pattern: &str,
+    topic_id: i64,
+    now_ms: i64,
+) -> Result<i64> {
+    Ok(conn.query_row(
+        "INSERT INTO rules(kind, pattern, topic_id, created_at, confirmed_at)
+         VALUES (?1, ?2, ?3, ?4, ?4)
+         ON CONFLICT(kind, pattern) DO UPDATE
+           SET topic_id = excluded.topic_id, confirmed_at = excluded.confirmed_at
+         RETURNING id",
+        params![kind.as_str(), pattern, topic_id, now_ms],
+        |r| r.get(0),
+    )?)
+}
+
+pub fn record_hits(conn: &Connection, ids: &[i64], now_ms: i64) -> Result<()> {
+    let mut st = conn.prepare("UPDATE rules SET hits = hits + 1, last_hit = ?2 WHERE id = ?1")?;
+    for id in ids {
+        st.execute(params![id, now_ms])?;
+    }
+    Ok(())
+}

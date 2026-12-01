@@ -1,6 +1,6 @@
 //! Pure Claude rules: hook input filter, transcript tail parser, turn derivation. No IO, no clock.
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use super::model::{
     HookEvent, HookInput, HookKind, LaneRow, Session, StoredTurn, TranscriptTail, Turn, TurnSource,
@@ -19,6 +19,22 @@ pub const MATCH_SLACK_MS: i64 = 10 * 1000;
 pub fn filter_hook_input(input: &[u8]) -> Option<HookInput> {
     let h: HookInput = serde_json::from_slice(input).ok()?;
     (!h.session_id.is_empty() && !h.hook_event_name.is_empty()).then_some(h)
+}
+
+/// Fields a redacted event keeps: enough for turns and durations, no text.
+const REDACTED_KEEP: &[&str] = &["session_id", "kind", "turn_ts", "turn_ms"];
+
+/// Redacted form of a claude event's `data`: a whitelist (unknown fields are dropped
+/// too) plus the redact rule id. Canonical, like every stored `data_json`.
+#[must_use]
+pub fn redact_data(data: &Map<String, Value>, rule_id: i64) -> String {
+    let mut out: Map<String, Value> = data
+        .iter()
+        .filter(|(k, _)| REDACTED_KEEP.contains(&k.as_str()))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    out.insert("redact_rule".into(), rule_id.into());
+    Value::Object(out).to_string()
 }
 
 fn str_field(v: &Value, key: &str) -> Option<String> {
@@ -212,6 +228,10 @@ pub fn summarize_session(
         ended_at,
         active_seconds: active_ms / 1000,
         title: events.iter().rev().find_map(|e| e.title.clone()),
+        git_remote: None,
+        topic_id: None,
+        rule_id: None,
+        redact_rule_id: events.iter().find_map(|e| e.redact_rule),
     })
 }
 
@@ -255,7 +275,16 @@ pub fn lane_rows(turns: &[StoredTurn], from: jiff::Timestamp, to: jiff::Timestam
             rows.push((
                 t.session_id.clone(),
                 LaneRow {
-                    label: t.title.clone().unwrap_or_else(|| basename(&t.cwd)),
+                    session_id: t.session_id.clone(),
+                    label: if t.private {
+                        "private".to_owned()
+                    } else {
+                        t.title.clone().unwrap_or_else(|| basename(&t.cwd))
+                    },
+                    topic_id: t.topic_id,
+                    topic: None,
+                    by_rule: t.rule_id.is_some(),
+                    private: t.private,
                     branch: t.branch.clone(),
                     spans: vec![span],
                     active_seconds: secs,
@@ -285,6 +314,7 @@ mod tests {
             cwd: "/w/proj".to_owned(),
             turn: None,
             title: None,
+            redact_rule: None,
         }
     }
 
@@ -323,6 +353,20 @@ mod tests {
         assert!(filter_hook_input(br#"{"cwd":"/w","hook_event_name":"Stop"}"#).is_none());
         assert!(filter_hook_input(br#"{"session_id":"","hook_event_name":"Stop"}"#).is_none());
         assert!(filter_hook_input(b"garbage").is_none());
+    }
+
+    #[test]
+    fn redacted_data_is_a_whitelist() {
+        let v: Value = serde_json::from_str(
+            r#"{"session_id":"s","kind":"Stop","cwd":"/p","title":"LTMARKER",
+               "transcript_path":"/t","turn_ts":5,"turn_ms":3,"other":"LTMARKER"}"#,
+        )
+        .unwrap();
+        let out = redact_data(v.as_object().unwrap(), 9);
+        assert_eq!(
+            out,
+            r#"{"kind":"Stop","redact_rule":9,"session_id":"s","turn_ms":3,"turn_ts":5}"#
+        );
     }
 
     #[test]
@@ -544,6 +588,9 @@ mod tests {
                 cwd: "/w/proj/".to_owned(),
                 branch: None,
                 title: None,
+                topic_id: None,
+                rule_id: None,
+                private: false,
                 turn: *t,
             })
             .collect();

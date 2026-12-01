@@ -65,7 +65,7 @@ Make daily time tracking cost almost nothing, and still end each week with accur
 | D6 | **`lt watch` writes SQLite directly. A JSONL spool exists only for short-lived writers** (hooks, notes, third-party sensors) | Proposed, changed by review | v0.2 routed everything through the spool; that could lose data. |
 | D7 | `lt watch` drains the spool every minute; any other `lt` run drains it too | Proposed | No separate timer unit. |
 | D8 | Layers: events → allocations/blocks → entries | Proposed | |
-| D9 | **Private rules run inside the sensor, before write.** A new private rule also scrubs matching past events | Proposed | Scrubbing is the one allowed mutation of events. |
+| D9 | **Private rules run inside the sensor, before write.** A new private rule also scrubs matching past events | Proposed | Scrubbing is the one allowed mutation of events. Built in 09: the Claude hook drops a private session's `cwd` and never reads its transcript; the spool drain redacts again (by `cwd`, `git_remote` or title) before the row is written, see `compose::drain_scrub` in [`src/compose.rs`](src/compose.rs). `secure_delete` (see `finish` in [`src/core/db.rs`](src/core/db.rs)) and a WAL checkpoint after a scrub keep old text out of the file. Known gap: a line already drained stays in its spool file until rotation deletes it. |
 | D10 | Two separate flags: `redact` (drop text) and `non_work` (do not export) | Proposed, from review | A client portal can be billable and redacted. |
 | D11 | Matching = rules engine + label-to-rule suggestions, no LLM | User | |
 | D12 | Target tracker: Toggl first, behind a `Tracker` trait | User | |
@@ -75,7 +75,7 @@ Make daily time tracking cost almost nothing, and still end each week with accur
 | D16 | **Parallel work is split**; the focused window weighs more than a background agent (2 : 1, configurable) | User | §5.4. |
 | D17 | No automatic export | User | |
 | D18 | **No LLM, no git, no Waybar in V1** | User | V1 descriptions are the user's notes, editable at the weekly confirm. |
-| D19 | Rules live in the DB; `lt rules edit` round-trips them as TOML in `$EDITOR` | Proposed | One-key rules from the TUI must persist without rewriting a hand-edited file. |
+| D19 | Rules live in the DB; `lt rules edit` round-trips them as TOML in `$EDITOR` | Proposed | One-key rules from the TUI must persist without rewriting a hand-edited file. A topic name the DB does not know is an error in the file, never a new topic: a typo must not create one. |
 | D20 | Approved days are frozen against rule changes | Proposed, from review | |
 | D21 | One repo, one crate, feature-based modules; name `lazytrack`, binary `lt` | Proposed | Not multi-repo: one binary, one release, one version. See `docs/dev/architecture.md`. |
 | D22 | **Manual tracking comes first:** start/switch/stop a topic and start/stop a break from the TUI with one key | User | The tool is usable before any sensor exists. |

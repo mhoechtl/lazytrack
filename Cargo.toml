@@ -13,12 +13,13 @@ path = "src/main.rs"
 [dependencies]
 rusqlite = { version = "0.43.0", default-features = false, features = ["bundled"] }
 jiff = { version = "1.0.3", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
-toml = { version = "1.2.3", default-features = false, features = ["parse", "serde", "std"] }
+toml = { version = "1.2.3", default-features = false, features = ["display", "parse", "serde", "std"] }
 serde = { version = "1.0.229", default-features = false, features = ["derive", "std"] }
 clap = { version = "4.6.10", default-features = false, features = ["derive", "std", "help", "usage", "error-context"] }
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm_0_29"] }
 crossterm = { version = "0.29.0", default-features = false, features = ["events"] }
 serde_json = { version = "1.0.154", default-features = false, features = ["std"] }
+regex = "1.13.2"
 
 [lints.rust]
 unsafe_code = "forbid"

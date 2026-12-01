@@ -13,14 +13,39 @@ use crate::features::spool;
 const MAX_HOOK_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Append the filtered hook event to the claude spool. Prints nothing; every error is
-/// swallowed so a broken `lt` never blocks Claude Code.
-pub fn event() {
+/// swallowed so a broken `lt` never blocks Claude Code. `redact` gives the redact rule
+/// for a `cwd`, best effort (the drain redacts again before anything is stored).
+pub fn event(redact: &dyn Fn(&str) -> Option<i64>) {
     let Some(input) = spool::cmd::read_stdin(MAX_HOOK_BYTES) else {
         return;
     };
-    let Some(hook) = logic::filter_hook_input(&input) else {
+    let Some(line) = encode(&input, redact, SystemClock.now()) else {
         return;
     };
+    if let Ok(dir) = spool::service::dir() {
+        let _ = spool::service::append(&dir, SOURCE, &line);
+    }
+}
+
+/// The spool line for one hook input. A private session keeps no `cwd`, and its
+/// transcript is never read, so no title reaches the spool.
+fn encode(
+    input: &[u8],
+    redact: &dyn Fn(&str) -> Option<i64>,
+    now: crate::core::time::Instant,
+) -> Option<Vec<u8>> {
+    let hook = logic::filter_hook_input(input)?;
+    let rule = Some(hook.cwd.as_str())
+        .filter(|c| !c.is_empty())
+        .and_then(redact);
+    if let Some(rule) = rule {
+        let mut out = Map::new();
+        out.insert("session_id".into(), Value::String(hook.session_id));
+        out.insert("cwd".into(), Value::String(String::new()));
+        out.insert("kind".into(), Value::String(hook.hook_event_name));
+        out.insert("redact_rule".into(), rule.into());
+        return spool::encode_line(&serde_json::to_vec(&Value::Object(out)).ok()?, now);
+    }
     let kind = super::model::HookKind::from_name(&hook.hook_event_name);
     let mut out = Map::new();
     out.insert("session_id".into(), Value::String(hook.session_id));
@@ -39,13 +64,43 @@ pub fn event() {
         }
         out.insert("transcript_path".into(), Value::String(path));
     }
-    let Ok(json) = serde_json::to_vec(&Value::Object(out)) else {
-        return;
-    };
-    let Some(line) = spool::encode_line(&json, SystemClock.now()) else {
-        return;
-    };
-    if let Ok(dir) = spool::service::dir() {
-        let _ = spool::service::append(&dir, SOURCE, &line);
+    spool::encode_line(&serde_json::to_vec(&Value::Object(out)).ok()?, now)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    fn now() -> crate::core::time::Instant {
+        crate::core::time::Instant {
+            utc: jiff::Timestamp::from_millisecond(1_800_000_000_000).unwrap(),
+            offset: jiff::tz::Offset::UTC,
+        }
+    }
+
+    #[test]
+    fn private_cwd_keeps_no_title_and_skips_the_tail() {
+        let dir = std::env::temp_dir().join(format!("lt-hook-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let t = dir.join("t.jsonl");
+        std::fs::write(
+            &t,
+            "{\"type\":\"ai-title\",\"aiTitle\":\"LTMARKER-title\"}\n",
+        )
+        .unwrap();
+        let input = format!(
+            r#"{{"session_id":"s","cwd":"/p/x","hook_event_name":"Stop","transcript_path":"{}"}}"#,
+            t.display()
+        );
+        let private = |c: &str| c.starts_with("/p").then_some(4);
+        let line = String::from_utf8(encode(input.as_bytes(), &private, now()).unwrap()).unwrap();
+        assert!(!line.contains("LTMARKER"), "{line}");
+        assert!(!line.contains("/p/x"), "{line}");
+        assert!(line.contains(r#""redact_rule":4"#), "{line}");
+        // No rule (e.g. the DB is missing or locked): the line is still written.
+        let line = String::from_utf8(encode(input.as_bytes(), &|_| None, now()).unwrap()).unwrap();
+        assert!(line.contains("LTMARKER-title"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

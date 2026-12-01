@@ -13,6 +13,7 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use crate::core::ctx::Ctx;
 use crate::core::time::day_of;
 use crate::features::claude;
+use crate::features::matching;
 use crate::features::report;
 use crate::features::review;
 use crate::features::tracking::service::{self, Breaked, Started, Status, Stopped, TodayRow};
@@ -78,7 +79,7 @@ pub fn run(ctx: &mut Ctx) -> Result<(), Box<dyn std::error::Error>> {
             app.help = false;
             continue;
         }
-        if !app.today.is_typing() {
+        if !app.today.is_typing() && !app.lane.is_typing() {
             let switch = match key.code {
                 KeyCode::Char('q') => return Ok(()),
                 KeyCode::Char('?') => {
@@ -102,12 +103,81 @@ pub fn run(ctx: &mut Ctx) -> Result<(), Box<dyn std::error::Error>> {
         if app.tab != TODAY {
             continue;
         }
+        if app.lane.focused {
+            let effect = claude::view::update(&mut app.lane, claude::view::Msg::Key(key));
+            if !matches!(
+                effect,
+                claude::view::Effect::None | claude::view::Effect::Blur
+            ) {
+                let msg = run_lane_effect(ctx, effect);
+                claude::view::update(&mut app.lane, msg);
+                reload(ctx, &mut app);
+            }
+            continue;
+        }
+        if at_last_row(&app.today)
+            && !app.today.is_typing()
+            && matches!(key.code, KeyCode::Char('j') | KeyCode::Down)
+            && !app.lane.rows.is_empty()
+        {
+            app.lane.focus();
+            continue;
+        }
         let effect = view::update(&mut app.today, Msg::Key(key));
         if effect != Effect::None {
             let msg = run_effect(ctx, effect);
             view::update(&mut app.today, msg);
             reload(ctx, &mut app);
         }
+    }
+}
+
+/// The timeline cursor is on its last row (or there are no rows).
+fn at_last_row(today: &State) -> bool {
+    let len = today.today.as_ref().map_or(0, |t| t.rows.len());
+    today.selected.is_none_or(|i| i + 1 >= len)
+}
+
+fn lane_effect(ctx: &mut Ctx, effect: claude::view::Effect) -> Result<String, String> {
+    let err = |e: &dyn std::fmt::Display| e.to_string();
+    let now = ctx.clock.now().utc;
+    match effect {
+        claude::view::Effect::AssignSession { session_id, topic } => {
+            let t = service::ensure_topic(ctx, &topic).map_err(|e| err(&e))?;
+            claude::service::assign(ctx.db.conn(), &session_id, t.id.0, now.as_millisecond())
+                .map_err(|e| err(&e))?;
+            Ok(format!("assigned to {} · r: always for this repo", t.name))
+        }
+        claude::view::Effect::RuleForRepo { session_id, topic } => {
+            let t = service::ensure_topic(ctx, &topic).map_err(|e| err(&e))?;
+            let (cwd, remote, private) = claude::service::place(ctx.db.conn(), &session_id)
+                .map_err(|e| err(&e))?
+                .ok_or_else(|| "that session is gone".to_owned())?;
+            if private || cwd.is_empty() {
+                return Err("a private session has no directory for a rule".to_owned());
+            }
+            let home = crate::compose::home();
+            let tx = ctx.db.conn_mut().transaction().map_err(|e| err(&e))?;
+            matching::service::add_repo_rule(
+                &tx,
+                &cwd,
+                remote.as_deref(),
+                t.id.0,
+                now.as_millisecond(),
+            )
+            .map_err(|e| err(&e))?;
+            crate::compose::after_rules_change(&tx, &home, now, false).map_err(|e| err(&e))?;
+            tx.commit().map_err(|e| err(&e))?;
+            Ok(format!("rule saved: this repo → {}", t.name))
+        }
+        _ => Ok(String::new()),
+    }
+}
+
+fn run_lane_effect(ctx: &mut Ctx, effect: claude::view::Effect) -> claude::view::Msg {
+    match lane_effect(ctx, effect) {
+        Ok(m) => claude::view::Msg::Done(m),
+        Err(m) => claude::view::Msg::Failed(m),
     }
 }
 
@@ -140,7 +210,15 @@ fn reload(ctx: &Ctx, app: &mut App) {
         Ok(t) => {
             // The lane is best effort; a failure leaves it empty.
             let day = day_of(t.now, ctx.config.day_cutoff);
-            app.lane.rows = claude::service::day(ctx, day).unwrap_or_default();
+            let names = |id: i64| {
+                t.topics
+                    .iter()
+                    .find(|x| x.id.0 == id)
+                    .map(|x| x.name.clone())
+            };
+            app.lane.rows = claude::service::day(ctx, day, &names).unwrap_or_default();
+            app.lane.topics = t.topics.iter().map(|x| x.name.clone()).collect();
+            app.lane.loaded();
             Msg::Loaded(t)
         }
         Err(e) => Msg::Failed(e),
@@ -349,7 +427,8 @@ fn draw_help(frame: &mut Frame) {
         "S      stop",
         "b      break on / off",
         "n      add a note",
-        "j k    select row (↑ ↓ too)",
+        "j k    select row (↑ ↓ too); j at the end enters lane",
+        "a r    in lane: pick topic, r = always this repo",
         "a      reassign row (Enter on empty = break)",
         "e      edit row times HH:MM-HH:MM",
         "d      delete row",

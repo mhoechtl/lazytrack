@@ -12,6 +12,8 @@ use super::xdg_dir;
 
 /// Wait this long on a locked database before failing.
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
+/// The hook gives up on a locked database quickly; the drain redacts later anyway.
+const READ_ONLY_BUSY_TIMEOUT: Duration = Duration::from_millis(50);
 
 /// An open database. The connection is private so callers go through accessors.
 pub struct Db {
@@ -63,6 +65,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "claude",
         sql: include_str!("../../migrations/005_claude.sql"),
     },
+    Migration {
+        version: 6,
+        name: "rules",
+        sql: include_str!("../../migrations/006_rules.sql"),
+    },
 ];
 
 /// Default database location under `XDG_DATA_HOME`, falling back to `$HOME/.local/share`.
@@ -104,6 +111,17 @@ pub fn open(path: &Path) -> Result<Db> {
     finish(Connection::open(path)?)
 }
 
+/// Open an existing database read-only, without migrating or creating it. For the
+/// hook, which must stay fast and must never block on a writer for long.
+pub fn open_read_only(path: &Path) -> Result<Db> {
+    let conn = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(READ_ONLY_BUSY_TIMEOUT)?;
+    Ok(Db { conn })
+}
+
 /// In-memory database with the same pragmas and migrations as [`open`].
 pub fn open_in_memory() -> Result<Db> {
     finish(Connection::open_in_memory()?)
@@ -113,6 +131,8 @@ fn finish(mut conn: Connection) -> Result<Db> {
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.busy_timeout(BUSY_TIMEOUT)?;
     conn.pragma_update(None, "foreign_keys", true)?;
+    // Zero freed pages so scrubbed titles do not linger in the file.
+    conn.pragma_update(None, "secure_delete", true)?;
     migrate(&mut conn, MIGRATIONS)?;
     Ok(Db { conn })
 }
@@ -273,6 +293,14 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(count(db.conn(), "SELECT count(*) FROM events"), 1);
+    }
+
+    #[test]
+    fn open_read_only_never_creates() {
+        let base = temp_base();
+        let path = base.join("missing.db");
+        assert!(open_read_only(&path).is_err());
+        assert!(!path.exists());
     }
 
     #[test]

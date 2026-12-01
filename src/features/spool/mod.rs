@@ -7,4 +7,4 @@ pub mod service;
 mod store;
 
 pub use logic::encode_line;
-pub use model::DrainStats;
+pub use model::{DrainStats, SpoolLine};

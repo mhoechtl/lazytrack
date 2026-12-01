@@ -48,16 +48,22 @@ pub fn delete_offset(conn: &Connection, file: &str) -> Result<()> {
 }
 
 /// Insert unless the dedup index already holds it. Returns whether a row was added.
-pub fn insert_event(conn: &Connection, source: &str, line: &SpoolLine) -> Result<bool> {
+pub fn insert_event(
+    conn: &Connection,
+    source: &str,
+    line: &SpoolLine,
+    redacted: bool,
+) -> Result<bool> {
     let n = conn.execute(
-        "INSERT OR IGNORE INTO events(ts, utc_offset, source, kind, data_json)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT OR IGNORE INTO events(ts, utc_offset, source, kind, data_json, redacted)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![
             line.ts_ms,
             line.utc_offset,
             source,
             line.kind,
-            line.data_json
+            line.data_json,
+            redacted
         ],
     )?;
     Ok(n > 0)

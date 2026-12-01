@@ -1,20 +1,22 @@
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
 use clap::Parser;
-use lazytrack::cli::{Cli, Command, FormatArg};
+use lazytrack::cli::{Cli, Command, FormatArg, RulesCommand};
+use lazytrack::compose as rules;
 use lazytrack::core::config;
 use lazytrack::core::ctx::Ctx;
 use lazytrack::core::db;
 use lazytrack::core::time::SystemClock;
-use lazytrack::features::{claude, report, spool, tracking};
+use lazytrack::features::{claude, matching, report, spool, tracking};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
-    // Hooks call this; it must not depend on config or the DB.
+    // Hooks call this; it must not depend on config, and only reads the DB.
     if let Some(Command::Event { source }) = &cli.command {
         // Claude hook input carries the prompt; only the claude command may write that source.
         if source == claude::SOURCE {
-            claude::cmd::event();
+            let db = cli.db.clone();
+            claude::cmd::event(&move |cwd| rules::hook_redact(db.as_deref(), cwd));
         } else {
             spool::cmd::event(source);
         }
@@ -27,15 +29,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         clock: Box::new(SystemClock),
         config,
     };
+    let home = rules::home();
     if let Ok(dir) = spool::service::dir() {
         let now = ctx.clock.now().utc;
-        if let Err(e) = spool::service::drain(ctx.db.conn_mut(), &dir, now) {
-            eprintln!("lt: spool drain failed: {e}");
-        }
-        match claude::service::ingest(ctx.db.conn_mut(), now) {
-            Ok(s) if s.corrupt > 0 => eprintln!("lt: skipped {} bad claude events", s.corrupt),
-            Ok(_) => {}
-            Err(e) => eprintln!("lt: claude ingest failed: {e}"),
+        match matching::service::load(ctx.db.conn(), &home) {
+            // Without rules a drain could store a private title: skip it this run.
+            Err(e) => eprintln!("lt: rules unreadable, spool not drained: {e}"),
+            Ok((m, skipped)) => {
+                if skipped > 0 {
+                    eprintln!("lt: skipped {skipped} rules that do not compile");
+                }
+                let r = rules::of(&m);
+                let scrub = rules::drain_scrub(&r);
+                if let Err(e) = spool::service::drain(ctx.db.conn_mut(), &dir, now, &scrub) {
+                    eprintln!("lt: spool drain failed: {e}");
+                }
+                match claude::service::ingest(ctx.db.conn_mut(), now, &r) {
+                    Ok(s) => {
+                        if s.corrupt > 0 {
+                            eprintln!("lt: skipped {} bad claude events", s.corrupt);
+                        }
+                        let ms = now.as_millisecond();
+                        if let Err(e) =
+                            matching::service::record_hits(ctx.db.conn(), &s.hit_rules, ms)
+                        {
+                            eprintln!("lt: rule hits not recorded: {e}");
+                        }
+                    }
+                    Err(e) => eprintln!("lt: claude ingest failed: {e}"),
+                }
+            }
         }
     }
     let Some(command) = cli.command else {
@@ -60,6 +83,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 FormatArg::Csv => report::Format::Csv,
             };
             report::cmd::report(&ctx, range.as_deref(), format)?;
+        }
+        Command::Rules {
+            command: RulesCommand::Edit,
+        } => {
+            let now = ctx.clock.now().utc;
+            matching::cmd::edit(&mut ctx, &|conn, scrub| {
+                rules::after_rules_change(conn, &home, now, scrub)
+            })?;
         }
         Command::Event { .. } => {}
     }

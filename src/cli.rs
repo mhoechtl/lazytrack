@@ -49,11 +49,22 @@ pub enum Command {
         #[arg(long, value_enum, default_value = "md")]
         format: FormatArg,
     },
+    /// Rules that map sessions to topics and mark private work.
+    Rules {
+        #[command(subcommand)]
+        command: RulesCommand,
+    },
     /// Append stdin JSON to the spool (for hooks). Silent, always exits 0.
     Event {
         /// Spool name: letters, digits, `_` or `-`.
         source: String,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RulesCommand {
+    /// Edit all rules as TOML in `$EDITOR`; shows the changes before saving.
+    Edit,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]

@@ -32,6 +32,13 @@ pub fn all_topics(conn: &Connection) -> Result<Vec<Topic>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// `(id, name, active)` of every topic, oldest first.
+pub fn topic_index(conn: &Connection) -> Result<Vec<(TopicId, String, bool)>> {
+    let mut st = conn.prepare("SELECT id, project, active FROM topics ORDER BY id")?;
+    let rows = st.query_map([], |r| Ok((TopicId(r.get(0)?), r.get(1)?, r.get(2)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 pub fn topic(conn: &Connection, id: TopicId) -> Result<Option<Topic>> {
     Ok(conn
         .query_row(

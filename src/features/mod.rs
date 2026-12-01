@@ -1,5 +1,6 @@
 //! Feature slices. Each ticket adds its own folder.
 pub mod claude;
+pub mod matching;
 pub mod report;
 pub mod review;
 pub mod spool;
