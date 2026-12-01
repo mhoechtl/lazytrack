@@ -75,6 +75,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "attribution",
         sql: include_str!("../../migrations/007_attribution.sql"),
     },
+    Migration {
+        version: 8,
+        name: "rule_ids",
+        sql: include_str!("../../migrations/008_rule_ids.sql"),
+    },
 ];
 
 /// Default database location under `XDG_DATA_HOME`, falling back to `$HOME/.local/share`.
@@ -340,5 +345,24 @@ mod tests {
              VALUES (1, 0, 2, 0, 'drop_agent', 78)",
         )
         .unwrap();
+    }
+
+    #[test]
+    fn deleted_rule_id_is_never_reused() {
+        let mut c = Connection::open_in_memory().unwrap();
+        migrate(&mut c, &MIGRATIONS[..7]).unwrap();
+        c.execute_batch(
+            "INSERT INTO rules(id, kind, pattern, redact, created_at, confirmed_at) \
+             VALUES (3, 'title_regex', 'x', 1, 1, 1)",
+        )
+        .unwrap();
+        migrate(&mut c, MIGRATIONS).unwrap();
+        assert_eq!(count(&c, "SELECT redact FROM rules WHERE id = 3"), 1);
+        c.execute_batch(
+            "DELETE FROM rules WHERE id = 3; \
+             INSERT INTO rules(kind, pattern, created_at, confirmed_at) VALUES ('cwd', 'y', 2, 2)",
+        )
+        .unwrap();
+        assert_eq!(count(&c, "SELECT id FROM rules"), 4);
     }
 }

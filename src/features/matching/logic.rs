@@ -147,12 +147,13 @@ impl Matcher {
         self.matching(s).filter(|r| r.redact).map(|r| r.id).min()
     }
 
-    /// Active topic of one rule.
+    /// Active topic of one redact rule; `None` for any other rule, so a stale id
+    /// never pulls a private session onto an unrelated topic.
     #[must_use]
     pub fn topic_of(&self, rule_id: i64) -> Option<i64> {
         self.rules
             .iter()
-            .find(|(r, _)| r.id == rule_id)
+            .find(|(r, _)| r.id == rule_id && r.redact)
             .and_then(|(r, _)| r.topic_id)
             .filter(|t| self.active.contains(t))
     }
@@ -480,6 +481,15 @@ mod tests {
             ..Subject::default()
         };
         assert_eq!(m.privacy(&s), Some(3));
+    }
+
+    #[test]
+    fn topic_of_only_answers_for_redact_rules() {
+        let mut red = rule(9, RuleKind::Cwd, "~/p", Some(1));
+        red.redact = true;
+        let m = matcher(vec![red, rule(3, RuleKind::Cwd, "~/q", Some(1))], &[1]);
+        assert_eq!(m.topic_of(9), Some(1));
+        assert_eq!(m.topic_of(3), None);
     }
 
     fn doc(id: Option<i64>, kind: &str, pattern: &str) -> RuleDoc {
