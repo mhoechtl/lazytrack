@@ -10,18 +10,21 @@ const MAX_INPUT_BYTES: u64 = 1024 * 1024;
 
 /// Append stdin JSON to the spool. Every error is swallowed: hooks must never break.
 pub fn event(source: &str) {
-    let mut input = Vec::new();
-    if std::io::stdin()
-        .take(MAX_INPUT_BYTES)
-        .read_to_end(&mut input)
-        .is_err()
-    {
+    let Some(input) = read_stdin(MAX_INPUT_BYTES) else {
         return;
-    }
+    };
     let Some(line) = logic::encode_line(&input, SystemClock.now()) else {
         return;
     };
     if let Ok(dir) = service::dir() {
         let _ = service::append(&dir, source, &line);
     }
+}
+
+/// Stdin up to `limit` bytes; `None` on a read error.
+#[must_use]
+pub fn read_stdin(limit: u64) -> Option<Vec<u8>> {
+    let mut input = Vec::new();
+    std::io::stdin().take(limit).read_to_end(&mut input).ok()?;
+    Some(input)
 }

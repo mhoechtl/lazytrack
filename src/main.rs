@@ -6,13 +6,18 @@ use lazytrack::core::config;
 use lazytrack::core::ctx::Ctx;
 use lazytrack::core::db;
 use lazytrack::core::time::SystemClock;
-use lazytrack::features::{report, spool, tracking};
+use lazytrack::features::{claude, report, spool, tracking};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     // Hooks call this; it must not depend on config or the DB.
     if let Some(Command::Event { source }) = &cli.command {
-        spool::cmd::event(source);
+        // Claude hook input carries the prompt; only the claude command may write that source.
+        if source == claude::SOURCE {
+            claude::cmd::event();
+        } else {
+            spool::cmd::event(source);
+        }
         return Ok(());
     }
     // Read-only: a missing config file yields defaults and creates nothing.
@@ -26,6 +31,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let now = ctx.clock.now().utc;
         if let Err(e) = spool::service::drain(ctx.db.conn_mut(), &dir, now) {
             eprintln!("lt: spool drain failed: {e}");
+        }
+        match claude::service::ingest(ctx.db.conn_mut(), now) {
+            Ok(s) if s.corrupt > 0 => eprintln!("lt: skipped {} bad claude events", s.corrupt),
+            Ok(_) => {}
+            Err(e) => eprintln!("lt: claude ingest failed: {e}"),
         }
     }
     let Some(command) = cli.command else {

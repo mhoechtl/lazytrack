@@ -58,6 +58,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "spool_offsets",
         sql: include_str!("../../migrations/004_spool_offsets.sql"),
     },
+    Migration {
+        version: 5,
+        name: "claude",
+        sql: include_str!("../../migrations/005_claude.sql"),
+    },
 ];
 
 /// Default database location under `XDG_DATA_HOME`, falling back to `$HOME/.local/share`.

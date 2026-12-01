@@ -22,7 +22,7 @@ Sizes: S = up to half a day, M = about a day, L = two to three days. Split an L 
 ## P2 Claude hook
 
 - [x] [07 Spool: append and offset-tracked reader](07-spool.md) · M
-- [ ] [08 Claude hook: turns, sessions, titles](08-claude-hook.md) · M
+- [x] [08 Claude hook: turns, sessions, titles](08-claude-hook.md) · M
 - [ ] [09 Rules v1: cwd rules and privacy flags](09-rules-cwd-privacy.md) · M
 - [ ] [10 Attribution: timeline and weighted split](10-attribution.md) · L
 

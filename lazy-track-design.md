@@ -364,7 +364,7 @@ Kept against the review's advice: Claude session titles stay in V1, because the 
 5. **Event retention:** keep events forever, or compact after N days?
 6. **Project:** open source from the start, licence, AUR and/or `cargo install`?
 
-**To verify in the P3 spike (hook items in P2):** live socket2 formats and title escaping; `hyprland_lock_notifier_v1` availability; `--app` class format; whether `Stop` fires on interrupt and whether `turn_duration` is written before the `Stop` hook runs; Toggl bulk-create and overlapping-entry behaviour.
+**To verify in the P3 spike (hook items in P2):** live socket2 formats and title escaping; `hyprland_lock_notifier_v1` availability; `--app` class format; whether `Stop` fires on interrupt and whether `turn_duration` is written before the `Stop` hook runs (still open: ticket 08 matches each `turn_duration` to its turn by timestamp from any later tail, so either answer works; local transcripts confirm the `turn_duration` keys `durationMs` (number) and `timestamp` (RFC 3339) and the `ai-title` key `aiTitle`; `custom-title`/`customTitle` is assumed, no sample yet); Toggl bulk-create and overlapping-entry behaviour.
 
 ---
 

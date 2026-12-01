@@ -1,0 +1,558 @@
+//! Pure Claude rules: hook input filter, transcript tail parser, turn derivation. No IO, no clock.
+
+use serde_json::Value;
+
+use super::model::{
+    HookEvent, HookInput, HookKind, LaneRow, Session, StoredTurn, TranscriptTail, Turn, TurnSource,
+};
+use crate::core::time::Instant;
+
+/// A turn without a `Stop` ends this long after its prompt at the latest. Long agent
+/// turns rarely run past an hour; anything longer is more likely a lost `Stop`.
+pub const TURN_CAP_MS: i64 = 60 * 60 * 1000;
+/// A `turn_duration` line may be written a little after the `Stop` hook fires.
+pub const MATCH_SLACK_MS: i64 = 10 * 1000;
+
+/// Keep only the whitelisted hook fields. `None` when the input is not a hook object
+/// or lacks `session_id` or `hook_event_name`.
+#[must_use]
+pub fn filter_hook_input(input: &[u8]) -> Option<HookInput> {
+    let h: HookInput = serde_json::from_slice(input).ok()?;
+    (!h.session_id.is_empty() && !h.hook_event_name.is_empty()).then_some(h)
+}
+
+fn str_field(v: &Value, key: &str) -> Option<String> {
+    v.get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// Read the last `turn_duration` and the title from a transcript tail. The first line
+/// is dropped unless the tail starts at file offset 0, since it may be cut off.
+/// Lines that fail to parse or have unknown types are ignored.
+#[must_use]
+pub fn parse_transcript_tail(bytes: &[u8], from_start: bool) -> TranscriptTail {
+    let body = if from_start {
+        bytes
+    } else {
+        match bytes.iter().position(|&b| b == b'\n') {
+            Some(i) => &bytes[i + 1..],
+            None => &[],
+        }
+    };
+    let mut tail = TranscriptTail::default();
+    let (mut custom, mut ai) = (None, None);
+    for line in body.split(|&b| b == b'\n') {
+        let Ok(v) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        match v.get("type").and_then(Value::as_str) {
+            Some("system") if v.get("subtype").and_then(Value::as_str) == Some("turn_duration") => {
+                let ms = v.get("durationMs").and_then(Value::as_i64);
+                let ts = v
+                    .get("timestamp")
+                    .and_then(Value::as_str)
+                    .and_then(|t| t.parse::<jiff::Timestamp>().ok());
+                if let (Some(ms), Some(ts)) = (ms, ts) {
+                    tail.last_turn = Some((ts.as_millisecond(), ms));
+                }
+            }
+            Some("custom-title") => custom = str_field(&v, "customTitle").or(custom),
+            Some("ai-title") => ai = str_field(&v, "aiTitle").or(ai),
+            _ => {}
+        }
+    }
+    tail.title = custom.or(ai);
+    tail
+}
+
+fn at(ms: i64, offset: jiff::tz::Offset) -> Option<Instant> {
+    Some(Instant {
+        utc: jiff::Timestamp::from_millisecond(ms).ok()?,
+        offset,
+    })
+}
+
+fn ms(i: Instant) -> i64 {
+    i.utc.as_millisecond()
+}
+
+/// A `turn_duration` seen in some tail, deduplicated by its timestamp.
+struct Duration {
+    ts: i64,
+    ms: i64,
+    offset: jiff::tz::Offset,
+    used: bool,
+}
+
+/// Turn for an open window `[start, close]`: transcript times when an unused
+/// `turn_duration` ends inside the window (plus slack), else hook times.
+fn close(start: Instant, close: Instant, durations: &mut [Duration]) -> Option<Turn> {
+    let (lo, hi) = (ms(start), ms(close) + MATCH_SLACK_MS);
+    if let Some(d) = durations
+        .iter_mut()
+        .find(|d| !d.used && d.ts >= lo && d.ts <= hi)
+    {
+        d.used = true;
+        return Some(Turn {
+            start: at(d.ts - d.ms, d.offset)?,
+            end: at(d.ts, d.offset)?,
+            source: TurnSource::Transcript,
+        });
+    }
+    Some(Turn {
+        start,
+        end: close,
+        source: TurnSource::Hook,
+    })
+}
+
+fn capped(start: Instant, next: Instant) -> Instant {
+    let cap = ms(start) + TURN_CAP_MS;
+    if ms(next) <= cap {
+        next
+    } else {
+        at(cap, start.offset).unwrap_or(next)
+    }
+}
+
+/// Turns of one session from its events (sorted by `ts`). A turn opens at a prompt and
+/// closes at the next `Stop` or `SessionEnd`; `SubagentStop` does not close it. A turn
+/// with no `Stop` ends at the next prompt or `SessionStart`, capped at `TURN_CAP_MS`; if
+/// nothing follows and the cap has not passed by `now`, it is still open and not returned.
+#[must_use]
+pub fn derive_turns(events: &[HookEvent], now: jiff::Timestamp) -> Vec<Turn> {
+    let mut durations: Vec<Duration> = Vec::new();
+    for e in events {
+        if let Some((ts, d)) = e.turn
+            && d >= 0
+            && !durations.iter().any(|x| x.ts == ts)
+        {
+            durations.push(Duration {
+                ts,
+                ms: d,
+                offset: e.ts.offset,
+                used: false,
+            });
+        }
+    }
+    let mut turns = Vec::new();
+    let mut open: Option<Instant> = None;
+    for e in events {
+        match (e.kind, open) {
+            (HookKind::Prompt, None) => open = Some(e.ts),
+            (HookKind::Prompt | HookKind::SessionStart, Some(s))
+                if ms(e.ts) - ms(s) > TURN_CAP_MS || e.kind == HookKind::SessionStart =>
+            {
+                // Lost `Stop`: close the old turn and (for a prompt) open a new one.
+                turns.extend(close(s, capped(s, e.ts), &mut durations));
+                open = (e.kind == HookKind::Prompt).then_some(e.ts);
+            }
+            (HookKind::Stop | HookKind::SessionEnd, Some(s)) => {
+                turns.extend(close(s, e.ts, &mut durations));
+                open = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(s) = open
+        && now.as_millisecond() - ms(s) >= TURN_CAP_MS
+    {
+        let end = at(ms(s) + TURN_CAP_MS, s.offset);
+        turns.extend(end.and_then(|end| close(s, end, &mut durations)));
+    }
+    // A `Stop` without a prompt still yields its unused transcript turn, unless it
+    // overlaps a turn already counted.
+    for d in durations.iter().filter(|d| !d.used) {
+        let overlaps = turns
+            .iter()
+            .any(|t| ms(t.start) < d.ts && d.ts - d.ms < ms(t.end));
+        if !overlaps
+            && let (Some(start), Some(end)) = (at(d.ts - d.ms, d.offset), at(d.ts, d.offset))
+        {
+            turns.push(Turn {
+                start,
+                end,
+                source: TurnSource::Transcript,
+            });
+        }
+    }
+    turns.sort_by_key(|t| ms(t.start));
+    turns
+}
+
+/// Session row from its sorted events and derived turns. `None` without events.
+#[must_use]
+pub fn summarize_session(
+    session_id: &str,
+    events: &[HookEvent],
+    turns: &[Turn],
+    branch: Option<String>,
+) -> Option<Session> {
+    let first = events.first()?;
+    let last = events.last()?;
+    let ended_at = events
+        .iter()
+        .rev()
+        .find(|e| e.kind == HookKind::SessionEnd)
+        .unwrap_or(last)
+        .ts;
+    let cwd = events
+        .iter()
+        .rev()
+        .find(|e| !e.cwd.is_empty())
+        .map_or_else(String::new, |e| e.cwd.clone());
+    let active_ms: i64 = turns.iter().map(|t| ms(t.end) - ms(t.start)).sum();
+    Some(Session {
+        session_id: session_id.to_owned(),
+        cwd,
+        branch,
+        started_at: first.ts,
+        ended_at,
+        active_seconds: active_ms / 1000,
+        title: events.iter().rev().find_map(|e| e.title.clone()),
+    })
+}
+
+fn basename(cwd: &str) -> String {
+    cwd.trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(cwd)
+        .to_owned()
+}
+
+/// Lane rows for the window `[from, to)`: turns clipped to it, grouped by session in
+/// order of first turn.
+#[must_use]
+pub fn lane_rows(turns: &[StoredTurn], from: jiff::Timestamp, to: jiff::Timestamp) -> Vec<LaneRow> {
+    let mut rows: Vec<(String, LaneRow)> = Vec::new();
+    let mut sorted: Vec<&StoredTurn> = turns.iter().collect();
+    sorted.sort_by_key(|t| ms(t.turn.start));
+    for t in sorted {
+        let start = t.turn.start.utc.max(from);
+        let end = t.turn.end.utc.min(to);
+        if end <= start {
+            continue;
+        }
+        let span = (
+            Instant {
+                utc: start,
+                offset: t.turn.start.offset,
+            },
+            Instant {
+                utc: end,
+                offset: t.turn.end.offset,
+            },
+        );
+        let secs = (end.as_millisecond() - start.as_millisecond()) / 1000;
+        if let Some((_, row)) = rows.iter_mut().find(|(id, _)| *id == t.session_id) {
+            row.spans.push(span);
+            row.active_seconds += secs;
+        } else {
+            rows.push((
+                t.session_id.clone(),
+                LaneRow {
+                    label: t.title.clone().unwrap_or_else(|| basename(&t.cwd)),
+                    branch: t.branch.clone(),
+                    spans: vec![span],
+                    active_seconds: secs,
+                },
+            ));
+        }
+    }
+    rows.into_iter().map(|(_, r)| r).collect()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    const MIN: i64 = 60 * 1000;
+    const T0: i64 = 1_800_000_000_000;
+
+    fn i(ms: i64) -> Instant {
+        at(ms, jiff::tz::Offset::UTC).unwrap()
+    }
+
+    fn ev(ms: i64, kind: HookKind) -> HookEvent {
+        HookEvent {
+            ts: i(ms),
+            kind,
+            cwd: "/w/proj".to_owned(),
+            turn: None,
+            title: None,
+        }
+    }
+
+    fn with_turn(mut e: HookEvent, ts: i64, d: i64) -> HookEvent {
+        e.turn = Some((ts, d));
+        e
+    }
+
+    fn span(t: &Turn) -> (i64, i64, TurnSource) {
+        (ms(t.start) - T0, ms(t.end) - T0, t.source)
+    }
+
+    fn ts(ms: i64) -> jiff::Timestamp {
+        jiff::Timestamp::from_millisecond(ms).unwrap()
+    }
+
+    fn line(v: &str) -> String {
+        format!("{v}\n")
+    }
+
+    #[test]
+    fn hook_filter_drops_prompt_and_unknown_fields() {
+        let input = br#"{"session_id":"s1","cwd":"/w","hook_event_name":"UserPromptSubmit",
+            "prompt":"LTMARKER secret","transcript_path":"/t.jsonl","extra":{"a":1}}"#;
+        let h = filter_hook_input(input).unwrap();
+        assert_eq!(
+            h,
+            HookInput {
+                session_id: "s1".to_owned(),
+                cwd: "/w".to_owned(),
+                hook_event_name: "UserPromptSubmit".to_owned(),
+                transcript_path: Some("/t.jsonl".to_owned()),
+            }
+        );
+        assert!(!format!("{h:?}").contains("LTMARKER"));
+        assert!(filter_hook_input(br#"{"cwd":"/w","hook_event_name":"Stop"}"#).is_none());
+        assert!(filter_hook_input(br#"{"session_id":"","hook_event_name":"Stop"}"#).is_none());
+        assert!(filter_hook_input(b"garbage").is_none());
+    }
+
+    #[test]
+    fn tail_last_ai_title_wins() {
+        let t = [
+            line(r#"{"type":"ai-title","aiTitle":"first"}"#),
+            line(r#"{"type":"ai-title","aiTitle":"second"}"#),
+        ]
+        .concat();
+        assert_eq!(
+            parse_transcript_tail(t.as_bytes(), true).title.as_deref(),
+            Some("second")
+        );
+    }
+
+    #[test]
+    fn tail_custom_title_beats_later_ai_title() {
+        let t = [
+            line(r#"{"type":"custom-title","customTitle":"mine"}"#),
+            line(r#"{"type":"ai-title","aiTitle":"model"}"#),
+        ]
+        .concat();
+        assert_eq!(
+            parse_transcript_tail(t.as_bytes(), true).title.as_deref(),
+            Some("mine")
+        );
+    }
+
+    #[test]
+    fn tail_without_title_and_with_unknown_lines() {
+        let t = [
+            line(r#"{"type":"user","message":"x"}"#),
+            line("not json"),
+            line(r#"{"type":"system","subtype":"turn_duration","durationMs":4200,"timestamp":"2027-01-15T08:00:05Z"}"#),
+            line(r#"{"type":"system","subtype":"other","durationMs":1}"#),
+        ]
+        .concat();
+        let tail = parse_transcript_tail(t.as_bytes(), true);
+        assert_eq!(tail.title, None);
+        let want = "2027-01-15T08:00:05Z"
+            .parse::<jiff::Timestamp>()
+            .unwrap()
+            .as_millisecond();
+        assert_eq!(tail.last_turn, Some((want, 4200)));
+    }
+
+    #[test]
+    fn tail_drops_truncated_first_line() {
+        let t = [
+            r#"tle","aiTitle":"cut"}"#.to_owned() + "\n",
+            line(r#"{"type":"ai-title","aiTitle":"whole"}"#),
+        ]
+        .concat();
+        assert_eq!(
+            parse_transcript_tail(t.as_bytes(), false).title.as_deref(),
+            Some("whole")
+        );
+        // A truncated first line that happens to parse is still dropped.
+        let t = line(r#"{"type":"ai-title","aiTitle":"maybe cut"}"#);
+        assert_eq!(parse_transcript_tail(t.as_bytes(), false).title, None);
+        assert_eq!(
+            parse_transcript_tail(t.as_bytes(), true).title.as_deref(),
+            Some("maybe cut")
+        );
+    }
+
+    #[test]
+    fn transcript_duration_preferred_over_hook_times() {
+        let evs = [
+            ev(T0, HookKind::Prompt),
+            with_turn(
+                ev(T0 + 5 * MIN, HookKind::Stop),
+                T0 + 5 * MIN - 1000,
+                3 * MIN,
+            ),
+        ];
+        let turns = derive_turns(&evs, ts(T0 + 10 * MIN));
+        assert_eq!(
+            turns.iter().map(span).collect::<Vec<_>>(),
+            [(2 * MIN - 1000, 5 * MIN - 1000, TurnSource::Transcript)]
+        );
+    }
+
+    #[test]
+    fn duration_from_a_later_tail_matches_by_timestamp() {
+        // `turn_duration` written after the `Stop` hook ran: the next tail carries it.
+        let evs = [
+            ev(T0, HookKind::Prompt),
+            ev(T0 + 5 * MIN, HookKind::Stop),
+            ev(T0 + 20 * MIN, HookKind::Prompt),
+            with_turn(
+                ev(T0 + 22 * MIN, HookKind::Stop),
+                T0 + 5 * MIN + 500,
+                4 * MIN,
+            ),
+        ];
+        let got: Vec<_> = derive_turns(&evs, ts(T0 + 30 * MIN))
+            .iter()
+            .map(span)
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (MIN + 500, 5 * MIN + 500, TurnSource::Transcript),
+                (20 * MIN, 22 * MIN, TurnSource::Hook),
+            ]
+        );
+    }
+
+    #[test]
+    fn two_prompts_before_one_stop_is_one_turn() {
+        let evs = [
+            ev(T0, HookKind::Prompt),
+            ev(T0 + MIN, HookKind::Prompt),
+            ev(T0 + 2 * MIN, HookKind::SubagentStop),
+            ev(T0 + 3 * MIN, HookKind::Stop),
+        ];
+        let got: Vec<_> = derive_turns(&evs, ts(T0 + 4 * MIN))
+            .iter()
+            .map(span)
+            .collect();
+        assert_eq!(got, [(0, 3 * MIN, TurnSource::Hook)]);
+    }
+
+    #[test]
+    fn missing_stop_under_and_over_cap() {
+        let open = [ev(T0, HookKind::Prompt)];
+        assert_eq!(derive_turns(&open, ts(T0 + TURN_CAP_MS - 1)), []);
+        let got: Vec<_> = derive_turns(&open, ts(T0 + TURN_CAP_MS + MIN))
+            .iter()
+            .map(span)
+            .collect();
+        assert_eq!(got, [(0, TURN_CAP_MS, TurnSource::Hook)]);
+
+        // Next event inside the cap ends the turn there; past the cap, the cap wins.
+        let evs = [
+            ev(T0, HookKind::Prompt),
+            ev(T0 + 10 * MIN, HookKind::SessionStart),
+            ev(T0 + 20 * MIN, HookKind::Prompt),
+            ev(T0 + 20 * MIN + TURN_CAP_MS + MIN, HookKind::Prompt),
+            ev(T0 + 30 * MIN + TURN_CAP_MS, HookKind::Stop),
+        ];
+        let got: Vec<_> = derive_turns(&evs, ts(T0 + 3 * TURN_CAP_MS))
+            .iter()
+            .map(span)
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (0, 10 * MIN, TurnSource::Hook),
+                (20 * MIN, 20 * MIN + TURN_CAP_MS, TurnSource::Hook),
+                (
+                    20 * MIN + TURN_CAP_MS + MIN,
+                    30 * MIN + TURN_CAP_MS,
+                    TurnSource::Hook
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn stop_without_prompt_uses_unused_transcript_turn() {
+        let evs = [
+            ev(T0, HookKind::SessionStart),
+            with_turn(ev(T0 + 5 * MIN, HookKind::Stop), T0 + 5 * MIN, 2 * MIN),
+            ev(T0 + 6 * MIN, HookKind::Stop),
+        ];
+        let got: Vec<_> = derive_turns(&evs, ts(T0 + 9 * MIN))
+            .iter()
+            .map(span)
+            .collect();
+        assert_eq!(got, [(3 * MIN, 5 * MIN, TurnSource::Transcript)]);
+    }
+
+    #[test]
+    fn unmatched_duration_overlapping_a_hook_turn_is_not_counted_twice() {
+        let evs = [
+            ev(T0, HookKind::Prompt),
+            with_turn(ev(T0 + 5 * MIN, HookKind::Stop), T0 + 6 * MIN, 3 * MIN),
+        ];
+        let got: Vec<_> = derive_turns(&evs, ts(T0 + 9 * MIN))
+            .iter()
+            .map(span)
+            .collect();
+        assert_eq!(got, [(0, 5 * MIN, TurnSource::Hook)]);
+    }
+
+    #[test]
+    fn idle_hour_adds_nothing_to_active_seconds() {
+        let evs = [
+            ev(T0, HookKind::SessionStart),
+            ev(T0 + MIN, HookKind::Prompt),
+            ev(T0 + 2 * MIN, HookKind::Stop),
+            ev(T0 + 62 * MIN, HookKind::Prompt),
+            ev(T0 + 63 * MIN, HookKind::Stop),
+            ev(T0 + 64 * MIN, HookKind::SessionEnd),
+        ];
+        let turns = derive_turns(&evs, ts(T0 + 70 * MIN));
+        let s = summarize_session("s", &evs, &turns, None).unwrap();
+        assert_eq!(s.active_seconds, 120);
+        assert_eq!(ms(s.started_at), T0);
+        assert_eq!(ms(s.ended_at), T0 + 64 * MIN);
+    }
+
+    #[test]
+    fn session_crossing_midnight_shows_on_both_days() {
+        let midnight: jiff::Timestamp = "2027-01-16T00:00:00Z".parse().unwrap();
+        let m = midnight.as_millisecond();
+        let evs = [
+            ev(m - 10 * MIN, HookKind::Prompt),
+            ev(m + 20 * MIN, HookKind::Stop),
+        ];
+        let turns = derive_turns(&evs, ts(m + 30 * MIN));
+        assert_eq!(turns.len(), 1);
+        let stored: Vec<StoredTurn> = turns
+            .iter()
+            .map(|t| StoredTurn {
+                session_id: "s".to_owned(),
+                cwd: "/w/proj/".to_owned(),
+                branch: None,
+                title: None,
+                turn: *t,
+            })
+            .collect();
+        let day = 24 * 60 * MIN;
+        let first = lane_rows(&stored, ts(m - day), midnight);
+        let second = lane_rows(&stored, midnight, ts(m + day));
+        assert_eq!(first[0].active_seconds, 600);
+        assert_eq!(second[0].active_seconds, 1200);
+        assert_eq!(first[0].label, "proj");
+        assert_eq!(ms(second[0].spans[0].0), m);
+    }
+}

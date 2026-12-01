@@ -12,6 +12,7 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
 use crate::core::ctx::Ctx;
 use crate::core::time::day_of;
+use crate::features::claude;
 use crate::features::report;
 use crate::features::review;
 use crate::features::tracking::service::{self, Breaked, Started, Status, Stopped, TodayRow};
@@ -38,6 +39,7 @@ impl Drop for Restore {
 struct App {
     tab: usize,
     today: State,
+    lane: claude::view::State,
     week: report::view::State,
     help: bool,
 }
@@ -50,6 +52,7 @@ pub fn run(ctx: &mut Ctx) -> Result<(), Box<dyn std::error::Error>> {
     let mut app = App {
         tab: TODAY,
         today: State::new(),
+        lane: claude::view::State::default(),
         week: report::view::State::default(),
         help: false,
     };
@@ -134,7 +137,12 @@ fn reload(ctx: &Ctx, app: &mut App) {
         return;
     }
     let msg = match load_today(ctx) {
-        Ok(t) => Msg::Loaded(t),
+        Ok(t) => {
+            // The lane is best effort; a failure leaves it empty.
+            let day = day_of(t.now, ctx.config.day_cutoff);
+            app.lane.rows = claude::service::day(ctx, day).unwrap_or_default();
+            Msg::Loaded(t)
+        }
         Err(e) => Msg::Failed(e),
     };
     view::update(&mut app.today, msg);
@@ -321,7 +329,11 @@ fn draw(frame: &mut Frame, app: &App) {
         report::view::draw(&app.week, frame, body);
         report::view::HINTS
     } else {
-        view::draw(&app.today, frame, body);
+        let lane_h = app.lane.height().min(body.height / 2);
+        let [rows, lane] =
+            Layout::vertical([Constraint::Min(0), Constraint::Length(lane_h)]).areas(body);
+        view::draw(&app.today, frame, rows);
+        claude::view::draw(&app.lane, frame, lane);
         HINTS
     };
     let all: Vec<(&str, &str)> = view_hints.iter().chain(GLOBAL_HINTS).copied().collect();
