@@ -65,7 +65,7 @@ Make daily time tracking cost almost nothing, and still end each week with accur
 | D6 | **`lt watch` writes SQLite directly. A JSONL spool exists only for short-lived writers** (hooks, notes, third-party sensors) | Proposed, changed by review | v0.2 routed everything through the spool; that could lose data. |
 | D7 | `lt watch` drains the spool every minute; any other `lt` run drains it too | Proposed | No separate timer unit. |
 | D8 | Layers: events → allocations/blocks → entries | Proposed | |
-| D9 | **Private rules run inside the sensor, before write.** A new private rule also scrubs matching past events | Proposed | Scrubbing is the one allowed mutation of events. Built in 09: the Claude hook drops a private session's `cwd` and never reads its transcript; the spool drain redacts again (by `cwd`, `git_remote` or title) before the row is written, see `compose::drain_scrub` in [`src/compose.rs`](src/compose.rs). `secure_delete` (see `finish` in [`src/core/db.rs`](src/core/db.rs)) and a WAL checkpoint after a scrub keep old text out of the file. Known gap: a line already drained stays in its spool file until rotation deletes it. |
+| D9 | **Private rules run inside the sensor, before write.** A new private rule also scrubs matching past events | Proposed | Scrubbing is the one allowed mutation of events. Built in 09: the Claude hook drops a private session's `cwd` and never reads its transcript; the spool drain redacts again (by `cwd`, `git_remote` or title) before the row is written, see `compose::drain_scrub` in [`src/compose.rs`](src/compose.rs). `secure_delete` (see `finish` in [`src/core/db.rs`](src/core/db.rs)) and a WAL checkpoint after a scrub keep old text out of the file. A drained spool file is rotated at once and deleted after a short grace, see `ROTATE_BYTES` in [`src/features/spool/service.rs`](src/features/spool/service.rs). |
 | D10 | Two separate flags: `redact` (drop text) and `non_work` (do not export) | Proposed, from review | A client portal can be billable and redacted. |
 | D11 | Matching = rules engine + label-to-rule suggestions, no LLM | User | |
 | D12 | Target tracker: Toggl first, behind a `Tracker` trait | User | |
@@ -121,7 +121,7 @@ Make daily time tracking cost almost nothing, and still end each week with accur
 
 - **`lt watch` → DB:** direct SQLite writes (WAL, `busy_timeout`). It is the same binary, so no intermediate format.
 - **Short-lived writers → spool:** one JSON object per line appended to `~/.local/share/lazytrack/spool/<source>.jsonl`, directory mode 0700. No lock and no running `lt` needed, so a hook costs a few milliseconds.
-- **Spool → DB:** the reader never truncates. It stores a byte offset per file **in the same transaction** as the events it inserted, keeps an unterminated last line for the next pass, and relies on a unique index on the event columns so a crash cannot duplicate. Files rotate by size once fully consumed.
+- **Spool → DB:** the reader never truncates. It stores a byte offset per file **in the same transaction** as the events it inserted, keeps an unterminated last line for the next pass, and relies on a unique index on the event columns so a crash cannot duplicate. Files rotate once fully consumed (see `ROTATE_BYTES` in [`src/features/spool/service.rs`](src/features/spool/service.rs)).
 - **`lt` ↔ tracker:** HTTPS to Toggl on `lt topics sync` and on confirmed export only.
 
 ### Sensor health

@@ -13,8 +13,10 @@ use super::{logic, store};
 use crate::core::error::Result;
 use crate::core::xdg_dir;
 
-/// A fully consumed `.jsonl` larger than this is rotated to `.rot`.
-pub const ROTATE_BYTES: u64 = 1024 * 1024;
+/// A fully consumed `.jsonl` larger than this is rotated to `.rot`. Zero, so consumed
+/// lines (raw text a later redact rule may have to hide) leave the disk once the
+/// `.rot` passes `ROT_GRACE`, instead of waiting for the file to grow.
+pub const ROTATE_BYTES: u64 = 0;
 /// A drained `.rot` file is deleted only once untouched this long, so late writers that
 /// opened it before the rename still get drained.
 pub const ROT_GRACE: Duration = Duration::from_secs(60);
@@ -226,6 +228,21 @@ mod tests {
     }
 
     #[test]
+    fn consumed_lines_do_not_linger_in_the_spool() {
+        let d = temp("linger");
+        append(&d, "test", &line(1)).unwrap();
+        let mut db = db::open_in_memory().unwrap();
+        let now = t0();
+        drain(db.conn_mut(), &d, now, NO_SCRUB).unwrap();
+        assert!(!d.join("test.jsonl").exists());
+        let later = now + jiff::SignedDuration::from_secs(3600);
+        drain(db.conn_mut(), &d, later, NO_SCRUB).unwrap();
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 0);
+        assert_eq!(count(db.conn()), 1);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
     fn drain_twice_inserts_once() {
         let d = temp("twice");
         append(&d, "test", &line(1)).unwrap();
@@ -297,6 +314,11 @@ mod tests {
     #[test]
     fn replaced_or_truncated_file_rereads_from_start() {
         let d = temp("replace");
+        let keep = DrainOpts {
+            rotate_bytes: u64::MAX,
+            rot_grace: ROT_GRACE,
+        };
+        let drain = |c: &mut Connection, d: &Path, now, s| drain_with(c, d, now, s, &keep);
         for n in 1..=3 {
             append(&d, "test", &line(n)).unwrap();
         }
