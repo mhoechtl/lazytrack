@@ -1,12 +1,12 @@
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
 use clap::Parser;
-use lazytrack::cli::{Cli, Command};
+use lazytrack::cli::{Cli, Command, FormatArg};
 use lazytrack::core::config;
 use lazytrack::core::ctx::Ctx;
 use lazytrack::core::db;
 use lazytrack::core::time::SystemClock;
-use lazytrack::features::tracking;
+use lazytrack::features::{report, tracking};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
@@ -32,6 +32,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Command::Note { at, text } => {
             tracking::cmd::note(&mut ctx, at.as_deref(), &text.join(" "))?;
+        }
+        Command::Report { range, format } => {
+            let format = match format {
+                FormatArg::Md => report::Format::Md,
+                FormatArg::Csv => report::Format::Csv,
+            };
+            report::cmd::report(&ctx, range.as_deref(), format)?;
         }
     }
     Ok(())

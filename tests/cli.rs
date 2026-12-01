@@ -107,3 +107,39 @@ fn break_toggle_splits_timer() {
     assert_eq!(what, [false, true, false]);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn report_csv_one_row_per_topic() {
+    use lazytrack::core::time::{Clock, DEFAULT_DAY_CUTOFF, SystemClock, day_of};
+    let dir = fresh_dir("report");
+    let cfg = dir.join("config").join("lazytrack");
+    std::fs::create_dir_all(&cfg).unwrap();
+    std::fs::write(cfg.join("config.toml"), "round_minutes = 0\n").unwrap();
+    let db = db_arg(&dir);
+    for args in [&["start", "acme"][..], &["start", "beta"], &["stop"]] {
+        let mut a = vec!["--db", db.as_str()];
+        a.extend_from_slice(args);
+        assert!(run(&dir, &a).status.success());
+    }
+    let out = run(&dir, &["--db", &db, "report", "--format", "csv"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let csv = String::from_utf8_lossy(&out.stdout);
+    let today = day_of(SystemClock.now(), DEFAULT_DAY_CUTOFF).0.to_string();
+    assert!(
+        csv.starts_with("day,topic,minutes,hours,description\n"),
+        "{csv}"
+    );
+    for topic in ["acme", "beta"] {
+        let prefix = format!("{today},{topic},");
+        assert_eq!(
+            csv.lines().filter(|l| l.starts_with(&prefix)).count(),
+            1,
+            "{csv}"
+        );
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

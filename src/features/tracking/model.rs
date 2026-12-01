@@ -28,7 +28,8 @@ pub enum Slot {
     Break,
 }
 
-/// A free-text remark attached to a moment (`kind = "note"`). Never printed or sent anywhere.
+/// A free-text remark attached to a moment (`kind = "note"`).
+/// Printed only by `lt report`; never logged or sent anywhere.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Note {
     pub seq: i64,
@@ -82,6 +83,12 @@ pub enum Error {
     AlreadyOnBreak,
     /// `lt note` with no text.
     EmptyNote,
+    /// Ending the timer at a time after now.
+    FutureEnd,
+    /// Ending the timer at or before its start.
+    BeforeStart,
+    /// Ending the timer while none runs.
+    NotRunning,
 }
 
 impl fmt::Display for Error {
@@ -105,6 +112,9 @@ impl fmt::Display for Error {
                 write!(f, "already on break; run `lt break` to end it")
             }
             Self::EmptyNote => write!(f, "note text is empty: `lt note fixed login bug`"),
+            Self::FutureEnd => write!(f, "the timer cannot end in the future"),
+            Self::BeforeStart => write!(f, "the timer cannot end before it started"),
+            Self::NotRunning => write!(f, "no timer running"),
         }
     }
 }

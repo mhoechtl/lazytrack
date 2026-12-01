@@ -10,12 +10,25 @@ use super::time::{Cutoff, DEFAULT_DAY_CUTOFF};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub day_cutoff: Cutoff,
+    /// Report rounding unit in minutes; 0 = no rounding.
+    pub round_minutes: u32,
+    /// Report drops topics shorter than this per day; 0 = keep all.
+    pub min_minutes: u32,
 }
+
+/// Default report rounding unit (design §14.4).
+pub const DEFAULT_ROUND_MINUTES: u32 = 15;
+/// Default minimum topic time per day in reports; 0 = off.
+pub const DEFAULT_MIN_MINUTES: u32 = 0;
+/// Largest accepted value for the minute keys.
+const MAX_MINUTES: i64 = 240;
 
 impl Default for Config {
     fn default() -> Self {
         Self {
             day_cutoff: DEFAULT_DAY_CUTOFF,
+            round_minutes: DEFAULT_ROUND_MINUTES,
+            min_minutes: DEFAULT_MIN_MINUTES,
         }
     }
 }
@@ -24,6 +37,19 @@ impl Default for Config {
 #[serde(deny_unknown_fields)]
 struct Raw {
     day_cutoff: Option<String>,
+    round_minutes: Option<i64>,
+    min_minutes: Option<i64>,
+}
+
+fn minutes(key: &str, v: i64) -> Result<u32> {
+    if (0..=MAX_MINUTES).contains(&v) {
+        u32::try_from(v)
+            .map_err(|_| Error::ConfigParse(format!("{key}: expected 0..={MAX_MINUTES} minutes")))
+    } else {
+        Err(Error::ConfigParse(format!(
+            "{key}: expected 0..={MAX_MINUTES} minutes"
+        )))
+    }
 }
 
 /// Parse config text. Errors never carry file content: unknown keys name the
@@ -52,6 +78,12 @@ pub fn parse(text: &str) -> Result<Config> {
             .map_err(|_| Error::ConfigParse("day_cutoff: expected HH:MM".to_owned()))?;
         config.day_cutoff = Cutoff(t);
     }
+    if let Some(v) = raw.round_minutes {
+        config.round_minutes = minutes("round_minutes", v)?;
+    }
+    if let Some(v) = raw.min_minutes {
+        config.min_minutes = minutes("min_minutes", v)?;
+    }
     Ok(config)
 }
 
@@ -78,6 +110,26 @@ pub fn default_path() -> Result<PathBuf> {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rounding_defaults() {
+        let c = Config::default();
+        assert_eq!((c.round_minutes, c.min_minutes), (15, 0));
+    }
+
+    #[test]
+    fn rounding_keys_parsed() {
+        let c = parse("round_minutes = 6\nmin_minutes = 2").unwrap();
+        assert_eq!((c.round_minutes, c.min_minutes), (6, 2));
+    }
+
+    #[test]
+    fn round_out_of_range_rejected() {
+        assert!(matches!(
+            parse("round_minutes = 999"),
+            Err(Error::ConfigParse(_))
+        ));
+    }
 
     #[test]
     fn unknown_key_named() {

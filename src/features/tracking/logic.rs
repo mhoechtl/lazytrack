@@ -2,7 +2,7 @@
 
 use jiff::SignedDuration;
 
-use super::model::{Error, Slot, TimerEvent, TimerInterval, TimerKind, Topic, TopicId};
+use super::model::{Error, Note, Slot, TimerEvent, TimerInterval, TimerKind, Topic, TopicId};
 use crate::core::time::Instant;
 
 /// Topic intervals from start/stop only (breaks not applied).
@@ -153,7 +153,7 @@ pub fn note_slot(intervals: &[TimerInterval], at: Instant, now: Instant) -> Opti
 }
 
 /// `HH:MM` or `H:MM` as the most recent past occurrence in `now`'s offset.
-pub fn parse_clock(text: &str, now: Instant) -> Result<Instant, Error> {
+fn parse_hm(text: &str) -> Result<jiff::civil::Time, Error> {
     let bad = || Error::BadTime(text.to_owned());
     let (h, m) = text.trim().split_once(':').ok_or_else(bad)?;
     if m.len() != 2 || h.is_empty() || h.len() > 2 {
@@ -161,7 +161,11 @@ pub fn parse_clock(text: &str, now: Instant) -> Result<Instant, Error> {
     }
     let h: i8 = h.parse().map_err(|_| bad())?;
     let m: i8 = m.parse().map_err(|_| bad())?;
-    let time = jiff::civil::Time::new(h, m, 0, 0).map_err(|_| bad())?;
+    jiff::civil::Time::new(h, m, 0, 0).map_err(|_| bad())
+}
+
+pub fn parse_clock(text: &str, now: Instant) -> Result<Instant, Error> {
+    let time = parse_hm(text)?;
     let date = now.offset.to_datetime(now.utc).date();
     let mut utc = now.offset.to_timestamp(date.to_datetime(time))?;
     if utc > now.utc {
@@ -171,6 +175,35 @@ pub fn parse_clock(text: &str, now: Instant) -> Result<Instant, Error> {
         utc,
         offset: now.offset,
     })
+}
+
+/// First occurrence of `HH:MM` strictly after `after` (in `after`'s offset).
+/// [`Error::FutureEnd`] when that is later than `now`.
+pub fn parse_clock_after(text: &str, after: Instant, now: Instant) -> Result<Instant, Error> {
+    let time = parse_hm(text)?;
+    let date = after.offset.to_datetime(after.utc).date();
+    let mut utc = after.offset.to_timestamp(date.to_datetime(time))?;
+    if utc <= after.utc {
+        utc = utc.checked_add(SignedDuration::from_hours(24))?;
+    }
+    if utc > now.utc {
+        return Err(Error::FutureEnd);
+    }
+    Ok(Instant {
+        utc,
+        offset: after.offset,
+    })
+}
+
+/// Latest manual event or note strictly after `since`.
+#[must_use]
+pub fn last_activity(events: &[TimerEvent], notes: &[Note], since: Instant) -> Option<Instant> {
+    events
+        .iter()
+        .map(|e| e.at)
+        .chain(notes.iter().map(|n| n.at))
+        .filter(|a| a.utc > since.utc)
+        .max_by_key(|a| a.utc)
 }
 
 /// A break length like `30m` or `1h15m`: more than zero, at most 24h.
@@ -251,6 +284,28 @@ pub fn rank_topics<'a>(query: &str, topics: &'a [Topic], recent: &[TopicId]) -> 
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clock_after_crosses_midnight() {
+        let utc = |t: &str| Instant {
+            utc: t.parse().unwrap(),
+            offset: jiff::tz::Offset::UTC,
+        };
+        let start = utc("2026-03-09T17:00:00Z");
+        let now = utc("2026-03-10T09:00:00Z");
+        assert_eq!(
+            parse_clock_after("18:30", start, now).unwrap(),
+            utc("2026-03-09T18:30:00Z")
+        );
+        assert_eq!(
+            parse_clock_after("08:00", start, now).unwrap(),
+            utc("2026-03-10T08:00:00Z")
+        );
+        assert!(matches!(
+            parse_clock_after("09:30", start, now),
+            Err(Error::FutureEnd)
+        ));
+    }
 
     fn at(ms: i64) -> Instant {
         Instant {

@@ -10,22 +10,59 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragra
 
 use super::logic::{format_elapsed, rank_topics};
 use super::model::Topic;
-use super::service::{Status, Today};
+use super::service::{Status, Today, TodayRow};
 use crate::core::time::Instant;
 
 /// Keys this view handles in normal mode, for the hint bar.
-pub const HINTS: &[(&str, &str)] = &[("s", "start"), ("S", "stop"), ("b", "break"), ("n", "note")];
+pub const HINTS: &[(&str, &str)] = &[
+    ("s", "start"),
+    ("S", "stop"),
+    ("b", "break"),
+    ("n", "note"),
+    ("a", "reassign"),
+    ("e", "edit"),
+    ("d", "delete"),
+    ("m", "merge"),
+    ("c", "cut"),
+    ("u", "undo"),
+    ("E", "end at"),
+];
 
 pub enum Mode {
     Normal,
-    Picker { input: String, selected: usize },
-    Note { input: String },
+    Picker {
+        input: String,
+        selected: usize,
+    },
+    Note {
+        input: String,
+    },
+    /// Pick a new topic for the selected row; Enter on empty = break.
+    Reassign {
+        input: String,
+        selected: usize,
+    },
+    /// `HH:MM-HH:MM` for the selected row.
+    EditTime {
+        input: String,
+    },
+    /// `HH:MM` to split the selected row at.
+    Cut {
+        input: String,
+    },
+    /// End the running timer: Enter on empty uses `hint`.
+    EndAt {
+        input: String,
+        hint: Option<Instant>,
+    },
 }
 
 pub struct State {
     pub today: Option<Today>,
     pub mode: Mode,
     pub message: Option<String>,
+    /// Selected timeline row; follows the newest row while it is selected.
+    pub selected: Option<usize>,
 }
 
 pub enum Msg {
@@ -43,6 +80,28 @@ pub enum Effect {
     Stop,
     ToggleBreak,
     Note(String),
+    /// Rows are identified by their start. `topic: None` = break.
+    Reassign {
+        start: Instant,
+        topic: Option<String>,
+    },
+    Delete {
+        start: Instant,
+    },
+    MergeNext {
+        start: Instant,
+    },
+    Cut {
+        start: Instant,
+        at: String,
+    },
+    Edit {
+        start: Instant,
+        text: String,
+    },
+    /// End the running timer at a typed `HH:MM`; `None` = at the hint.
+    EndAt(Option<String>),
+    Undo,
 }
 
 impl Default for State {
@@ -58,7 +117,12 @@ impl State {
             today: None,
             mode: Mode::Normal,
             message: None,
+            selected: None,
         }
+    }
+
+    fn selected_row(&self) -> Option<&TodayRow> {
+        self.today.as_ref()?.rows.get(self.selected?)
     }
 
     /// True while a text input has focus, so global letter keys must not fire.
@@ -94,6 +158,16 @@ pub fn update(state: &mut State, msg: Msg) -> Effect {
     match msg {
         Msg::Key(key) => on_key(state, key),
         Msg::Loaded(today) => {
+            let old = state.today.as_ref().map_or(0, |t| t.rows.len());
+            let len = today.rows.len();
+            let follow = state.selected.is_none_or(|i| i + 1 >= old || i >= len);
+            state.selected = if len == 0 {
+                None
+            } else if follow {
+                Some(len - 1)
+            } else {
+                state.selected
+            };
             state.today = Some(today);
             Effect::None
         }
@@ -123,8 +197,128 @@ fn on_key(state: &mut State, key: KeyEvent) -> Effect {
                 };
                 Effect::None
             }
+            KeyCode::Char('j') | KeyCode::Down => {
+                let len = state.today.as_ref().map_or(0, |t| t.rows.len());
+                state.selected = state.selected.map(|i| (i + 1).min(len.saturating_sub(1)));
+                Effect::None
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                state.selected = state.selected.map(|i| i.saturating_sub(1));
+                Effect::None
+            }
+            KeyCode::Char('u') => Effect::Undo,
+            KeyCode::Char('E') => end_at_mode(state),
+            KeyCode::Char(c @ ('a' | 'e' | 'd' | 'm' | 'c')) => row_key(state, c),
             _ => Effect::None,
         },
+        Mode::Note { mut input } => {
+            match key.code {
+                KeyCode::Esc => return Effect::None,
+                KeyCode::Enter => {
+                    let text = input.trim();
+                    return if text.is_empty() {
+                        Effect::None
+                    } else {
+                        Effect::Note(text.to_owned())
+                    };
+                }
+                KeyCode::Char(c) => input.push(c),
+                KeyCode::Backspace => {
+                    input.pop();
+                }
+                _ => {}
+            }
+            state.mode = Mode::Note { input };
+            Effect::None
+        }
+        other => edit_key(state, other, key),
+    }
+}
+
+fn reassign_key(
+    state: &mut State,
+    mut input: String,
+    mut selected: usize,
+    key: KeyEvent,
+) -> Effect {
+    match key.code {
+        KeyCode::Esc => return Effect::None,
+        KeyCode::Enter => {
+            let Some(start) = state.selected_row().map(|r| r.start) else {
+                return Effect::None;
+            };
+            let topic = match pick(state.today.as_ref(), &input, selected) {
+                Effect::Start(t) => t,
+                _ => None,
+            };
+            return Effect::Reassign { start, topic };
+        }
+        KeyCode::Char(c) => {
+            input.push(c);
+            selected = 0;
+        }
+        KeyCode::Backspace => {
+            input.pop();
+            selected = 0;
+        }
+        KeyCode::Up => selected = selected.saturating_sub(1),
+        KeyCode::Down => {
+            let len = picker_rows(state.today.as_ref(), &input).len();
+            selected = (selected + 1).min(len.saturating_sub(1));
+        }
+        _ => {}
+    }
+    state.mode = Mode::Reassign { input, selected };
+    Effect::None
+}
+
+/// Keys for the row-edit and end-at inputs.
+fn edit_key(state: &mut State, mode: Mode, key: KeyEvent) -> Effect {
+    match mode {
+        Mode::Reassign { input, selected } => reassign_key(state, input, selected, key),
+        Mode::EditTime { mut input } => match text_key(&mut input, key) {
+            Some(text) => match state.selected_row() {
+                Some(r) => Effect::Edit {
+                    start: r.start,
+                    text,
+                },
+                None => Effect::None,
+            },
+            None if key.code == KeyCode::Esc => Effect::None,
+            None => {
+                state.mode = Mode::EditTime { input };
+                Effect::None
+            }
+        },
+        Mode::Cut { mut input } => match text_key(&mut input, key) {
+            Some(at) => match state.selected_row() {
+                Some(r) => Effect::Cut { start: r.start, at },
+                None => Effect::None,
+            },
+            None if key.code == KeyCode::Esc => Effect::None,
+            None => {
+                state.mode = Mode::Cut { input };
+                Effect::None
+            }
+        },
+        Mode::EndAt { mut input, hint } => {
+            if key.code == KeyCode::Enter && input.trim().is_empty() {
+                if hint.is_some() {
+                    return Effect::EndAt(None);
+                }
+                state.message = Some("type the end time, e.g. 18:30".to_owned());
+                state.mode = Mode::EndAt { input, hint };
+                return Effect::None;
+            }
+            match text_key(&mut input, key) {
+                Some(text) => Effect::EndAt(Some(text)),
+                None if key.code == KeyCode::Esc => Effect::None,
+                None => {
+                    state.mode = Mode::EndAt { input, hint };
+                    Effect::None
+                }
+            }
+        }
         Mode::Picker {
             mut input,
             mut selected,
@@ -150,26 +344,86 @@ fn on_key(state: &mut State, key: KeyEvent) -> Effect {
             state.mode = Mode::Picker { input, selected };
             Effect::None
         }
-        Mode::Note { mut input } => {
-            match key.code {
-                KeyCode::Esc => return Effect::None,
-                KeyCode::Enter => {
-                    let text = input.trim();
-                    return if text.is_empty() {
-                        Effect::None
-                    } else {
-                        Effect::Note(text.to_owned())
-                    };
-                }
-                KeyCode::Char(c) => input.push(c),
-                KeyCode::Backspace => {
-                    input.pop();
-                }
-                _ => {}
-            }
-            state.mode = Mode::Note { input };
+        other => {
+            state.mode = other;
             Effect::None
         }
+    }
+}
+
+/// Edit a one-line input. Returns the trimmed text on Enter (if non-empty).
+fn text_key(input: &mut String, key: KeyEvent) -> Option<String> {
+    match key.code {
+        KeyCode::Enter => {
+            let t = input.trim();
+            (!t.is_empty()).then(|| t.to_owned())
+        }
+        KeyCode::Char(c) => {
+            input.push(c);
+            None
+        }
+        KeyCode::Backspace => {
+            input.pop();
+            None
+        }
+        _ => None,
+    }
+}
+
+fn end_at_mode(state: &mut State) -> Effect {
+    let running = matches!(
+        state.today.as_ref().and_then(|t| t.status.as_ref()),
+        Some(Status::Running { .. })
+    );
+    if running {
+        state.mode = Mode::EndAt {
+            input: String::new(),
+            hint: state.today.as_ref().and_then(|t| t.end_hint),
+        };
+    } else {
+        state.message = Some("no timer running".to_owned());
+    }
+    Effect::None
+}
+
+/// Keys acting on the selected row.
+fn row_key(state: &mut State, key: char) -> Effect {
+    let Some(row) = state.selected_row() else {
+        state.message = Some("no row selected".to_owned());
+        return Effect::None;
+    };
+    let start = row.start;
+    let now = state.today.as_ref().map_or(row.start, |t| t.now);
+    let prefill = format!("{}-{}", hhmm(row.start), hhmm(row.end.unwrap_or(now)));
+    let is_last = state
+        .today
+        .as_ref()
+        .is_none_or(|t| state.selected.is_none_or(|i| i + 1 >= t.rows.len()));
+    match key {
+        'a' => {
+            state.mode = Mode::Reassign {
+                input: String::new(),
+                selected: 0,
+            };
+            Effect::None
+        }
+        'e' => {
+            state.mode = Mode::EditTime { input: prefill };
+            Effect::None
+        }
+        'c' => {
+            state.mode = Mode::Cut {
+                input: String::new(),
+            };
+            Effect::None
+        }
+        'd' => Effect::Delete { start },
+        'm' if is_last => {
+            state.message = Some("no next row to merge".to_owned());
+            Effect::None
+        }
+        'm' => Effect::MergeNext { start },
+        _ => Effect::None,
     }
 }
 
@@ -252,36 +506,73 @@ pub fn draw(state: &State, frame: &mut Frame, area: Rect) {
     if let Some(t) = &state.today {
         let items = timeline(t);
         let mut list = ListState::default();
-        if !items.is_empty() {
-            // Selecting the last row keeps the newest entry in view.
-            list.select(Some(items.len() - 1));
-        }
-        frame.render_stateful_widget(List::new(items), body, &mut list);
+        list.select(state.selected.filter(|i| *i < items.len()));
+        frame.render_stateful_widget(
+            List::new(items).highlight_style(Style::default().add_modifier(Modifier::REVERSED)),
+            body,
+            &mut list,
+        );
     }
     if let Some(m) = &state.message {
         frame.render_widget(Paragraph::new(m.as_str()), foot);
     }
     match &state.mode {
         Mode::Normal => {}
-        Mode::Picker { input, selected } => draw_picker(state, frame, area, input, *selected),
-        Mode::Note { input } => {
-            let r = centred(area, 60, 3);
-            frame.render_widget(Clear, r);
-            frame.render_widget(
-                Paragraph::new(format!("{input}▏"))
-                    .block(Block::default().borders(Borders::ALL).title(" Note ")),
-                r,
-            );
+        Mode::Picker { input, selected } => draw_picker(
+            state,
+            frame,
+            area,
+            input,
+            *selected,
+            " Start (Enter on empty = last topic) ",
+        ),
+        Mode::Reassign { input, selected } => draw_picker(
+            state,
+            frame,
+            area,
+            input,
+            *selected,
+            " Reassign (Enter on empty = break) ",
+        ),
+        Mode::Note { input } => draw_input(frame, area, input, " Note "),
+        Mode::EditTime { input } => draw_input(frame, area, input, " Edit HH:MM-HH:MM "),
+        Mode::Cut { input } => draw_input(frame, area, input, " Cut at HH:MM "),
+        Mode::EndAt { input, hint } => {
+            let title = match hint {
+                Some(h) => format!(" End at HH:MM (Enter = {}) ", hhmm(*h)),
+                None => " End at HH:MM ".to_owned(),
+            };
+            draw_input(frame, area, input, &title);
         }
     }
 }
 
-fn draw_picker(state: &State, frame: &mut Frame, area: Rect, input: &str, selected: usize) {
+fn draw_input(frame: &mut Frame, area: Rect, input: &str, title: &str) {
+    let r = centred(area, 60, 3);
+    frame.render_widget(Clear, r);
+    frame.render_widget(
+        Paragraph::new(format!("{input}▏")).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(title.to_owned()),
+        ),
+        r,
+    );
+}
+
+fn draw_picker(
+    state: &State,
+    frame: &mut Frame,
+    area: Rect,
+    input: &str,
+    selected: usize,
+    title: &str,
+) {
     let r = centred(area, 50, 14);
     frame.render_widget(Clear, r);
     let block = Block::default()
         .borders(Borders::ALL)
-        .title(" Start (Enter on empty = last topic) ");
+        .title(title.to_owned());
     let inner = block.inner(r);
     frame.render_widget(block, r);
     let [line, rest] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inner);
@@ -302,4 +593,81 @@ fn draw_picker(state: &State, frame: &mut Frame, area: Rect, input: &str, select
         rest,
         &mut list,
     );
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crossterm::event::KeyModifiers;
+
+    fn at(ms: i64) -> Instant {
+        Instant {
+            utc: jiff::Timestamp::from_millisecond(ms).unwrap(),
+            offset: jiff::tz::Offset::UTC,
+        }
+    }
+
+    fn key(c: KeyCode) -> Msg {
+        Msg::Key(KeyEvent::new(c, KeyModifiers::NONE))
+    }
+
+    fn loaded(rows: usize, status: Option<Status>, hint: Option<Instant>) -> State {
+        let mut s = State::new();
+        let rows = (0..rows)
+            .map(|i| {
+                let i = i64::try_from(i).unwrap();
+                TodayRow {
+                    what: None,
+                    start: at(i * 1000),
+                    end: Some(at(i * 1000 + 500)),
+                }
+            })
+            .collect();
+        update(
+            &mut s,
+            Msg::Loaded(Today {
+                rows,
+                status,
+                topics: vec![],
+                recent: vec![],
+                now: at(100_000),
+                end_hint: hint,
+            }),
+        );
+        s
+    }
+
+    #[test]
+    fn d_emits_delete_for_selected() {
+        let mut s = loaded(3, None, None);
+        update(&mut s, key(KeyCode::Char('k')));
+        assert_eq!(
+            update(&mut s, key(KeyCode::Char('d'))),
+            Effect::Delete { start: at(1000) }
+        );
+    }
+
+    #[test]
+    fn m_on_last_row_is_noop() {
+        let mut s = loaded(2, None, None);
+        assert_eq!(update(&mut s, key(KeyCode::Char('m'))), Effect::None);
+        assert!(s.message.is_some());
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn E_enter_uses_hint() {
+        let status = Status::Running {
+            topic: Topic {
+                id: super::super::model::TopicId(1),
+                name: "a".to_owned(),
+            },
+            since: at(0),
+            elapsed: jiff::SignedDuration::ZERO,
+        };
+        let mut s = loaded(1, Some(status), Some(at(500)));
+        update(&mut s, key(KeyCode::Char('E')));
+        assert_eq!(update(&mut s, key(KeyCode::Enter)), Effect::EndAt(None));
+    }
 }

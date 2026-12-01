@@ -148,6 +148,39 @@ pub fn stop(ctx: &mut Ctx) -> Result<Stopped, Error> {
     })
 }
 
+/// End the running timer at `at` (a past moment), as a backdated `Stop` event.
+pub fn stop_at(ctx: &mut Ctx, at: Instant) -> Result<Stopped, Error> {
+    let now = ctx.clock.now();
+    if at.utc > now.utc {
+        return Err(Error::FutureEnd);
+    }
+    let tx = ctx.db.conn_mut().transaction()?;
+    let Some((id, since)) = logic::running_topic(&store::events(&tx)?, now) else {
+        return Err(Error::NotRunning);
+    };
+    if at.utc <= since.utc {
+        return Err(Error::BeforeStart);
+    }
+    store::insert_event(&tx, at, TimerKind::Stop)?;
+    let topic = load(&tx, id)?;
+    tx.commit()?;
+    Ok(Stopped::Stopped {
+        topic,
+        elapsed: since.utc.duration_until(at.utc),
+    })
+}
+
+/// Suggested end for a timer left running: the last manual event or note after its start.
+pub fn overnight_hint(ctx: &Ctx) -> Result<Option<Instant>, Error> {
+    let now = ctx.clock.now();
+    let conn = ctx.db.conn();
+    let events = store::events(conn)?;
+    let Some((_, since)) = logic::running_topic(&events, now) else {
+        return Ok(None);
+    };
+    Ok(logic::last_activity(&events, &store::notes(conn)?, since))
+}
+
 /// The running timer or open break, if any. Overnight timers stay running.
 pub fn status(ctx: &Ctx) -> Result<Option<Status>, Error> {
     let now = ctx.clock.now();
@@ -256,6 +289,28 @@ pub fn note(ctx: &mut Ctx, at: Option<Instant>, text: &str) -> Result<Instant, E
     Ok(at)
 }
 
+/// Every topic (including inactive and tracker ones), oldest first, for name lookup.
+pub fn topics(conn: &Connection) -> Result<Vec<Topic>, Error> {
+    Ok(store::all_topics(conn)?)
+}
+
+/// The topic named exactly `name` (any case), created when missing.
+pub fn ensure_topic(ctx: &mut Ctx, name: &str) -> Result<Topic, Error> {
+    let name = name.trim();
+    let conn = ctx.db.conn();
+    let topics = store::topics(conn)?;
+    if let Some(t) = topics
+        .iter()
+        .find(|t| t.name.to_lowercase() == name.to_lowercase())
+    {
+        return Ok(t.clone());
+    }
+    Ok(Topic {
+        id: store::insert_topic(conn, name)?,
+        name: name.to_owned(),
+    })
+}
+
 /// All notes, oldest first.
 pub fn notes(conn: &Connection) -> Result<Vec<Note>, Error> {
     Ok(store::notes(conn)?)
@@ -278,6 +333,8 @@ pub struct Today {
     /// Distinct topics from history, most recent first.
     pub recent: Vec<TopicId>,
     pub now: Instant,
+    /// Suggested end for a running timer (see [`overnight_hint`]).
+    pub end_hint: Option<Instant>,
 }
 
 /// Read model for the TUI Today view.
@@ -324,6 +381,7 @@ pub fn today(ctx: &Ctx) -> Result<Today, Error> {
         topics,
         recent,
         now,
+        end_hint: overnight_hint(ctx)?,
     })
 }
 
@@ -382,6 +440,17 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn stop_at_backdates() {
+        let h = 3_600_000;
+        let mut ctx = ctx_at(17 * h);
+        start(&mut ctx, Some("a")).unwrap();
+        set_now(&mut ctx, 33 * h);
+        stop_at(&mut ctx, at(18 * h + h / 2)).unwrap();
+        assert_eq!(slots(&ctx, 33 * h)[0].2, Some(18 * h + h / 2));
+        assert!(status(&ctx).unwrap().is_none());
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 
 #[derive(Debug, Parser)]
 #[command(name = "lt", version)]
@@ -42,4 +42,17 @@ pub enum Command {
         /// Note text; several words are joined with spaces.
         text: Vec<String>,
     },
+    /// Print topic totals per day: today (default), yesterday, week or YYYY-MM-DD.
+    Report {
+        /// today, yesterday, week or a date like 2026-03-09.
+        range: Option<String>,
+        #[arg(long, value_enum, default_value = "md")]
+        format: FormatArg,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum FormatArg {
+    Md,
+    Csv,
 }

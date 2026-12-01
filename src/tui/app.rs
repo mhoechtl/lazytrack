@@ -1,5 +1,5 @@
 //! Terminal setup, event loop, tabs, hint bar and help overlay.
-//! Every effect commits through `tracking::service`; the TUI keeps no unsaved state.
+//! Every effect commits through a feature service; the TUI keeps no unsaved state.
 
 use std::time::Duration;
 
@@ -11,12 +11,19 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
 use crate::core::ctx::Ctx;
-use crate::features::tracking::service::{self, Breaked, Started, Stopped};
+use crate::core::time::day_of;
+use crate::features::report;
+use crate::features::review;
+use crate::features::tracking::service::{self, Breaked, Started, Status, Stopped, TodayRow};
 use crate::features::tracking::view::{self, Effect, HINTS, Msg, State};
+use crate::features::tracking::{Slot, Topic, logic};
 
 const TABS: &[&str] = &["Inbox", "Today", "Week", "Rules"];
-const ACTIVE_TAB: usize = 1;
-const GLOBAL_HINTS: &[(&str, &str)] = &[("q", "quit"), ("?", "help")];
+const TODAY: usize = 1;
+const WEEK: usize = 2;
+/// Tabs that have a view; the others are placeholders and are skipped.
+const LIVE_TABS: &[usize] = &[TODAY, WEEK];
+const GLOBAL_HINTS: &[(&str, &str)] = &[("Tab", "switch"), ("q", "quit"), ("?", "help")];
 const TICK: Duration = Duration::from_secs(1);
 
 /// Restores the terminal on every exit path, including `?` errors.
@@ -28,19 +35,30 @@ impl Drop for Restore {
     }
 }
 
+struct App {
+    tab: usize,
+    today: State,
+    week: report::view::State,
+    help: bool,
+}
+
 /// Open the TUI and run until quit. `ratatui::init` also installs a panic hook
 /// that restores the terminal.
 pub fn run(ctx: &mut Ctx) -> Result<(), Box<dyn std::error::Error>> {
     let mut terminal = ratatui::init();
     let _restore = Restore;
-    let mut state = State::new();
-    let mut help = false;
-    reload(ctx, &mut state);
+    let mut app = App {
+        tab: TODAY,
+        today: State::new(),
+        week: report::view::State::default(),
+        help: false,
+    };
+    reload(ctx, &mut app);
     loop {
-        terminal.draw(|f| draw(f, &state, help))?;
+        terminal.draw(|f| draw(f, &app))?;
         if !event::poll(TICK)? {
             // Reload so CLI changes from other terminals and day rollover show up.
-            reload(ctx, &mut state);
+            reload(ctx, &mut app);
             continue;
         }
         let Event::Key(key) = event::read()? else {
@@ -52,36 +70,187 @@ pub fn run(ctx: &mut Ctx) -> Result<(), Box<dyn std::error::Error>> {
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             return Ok(());
         }
-        if help {
+        if app.help {
             // Any key closes help; it never leaks through to the view.
-            help = false;
+            app.help = false;
             continue;
         }
-        if !state.is_typing() {
-            match key.code {
+        if !app.today.is_typing() {
+            let switch = match key.code {
                 KeyCode::Char('q') => return Ok(()),
                 KeyCode::Char('?') => {
-                    help = !help;
+                    app.help = true;
                     continue;
                 }
-                _ => {}
+                KeyCode::Tab => Some(step(app.tab, true)),
+                KeyCode::BackTab => Some(step(app.tab, false)),
+                KeyCode::Char(c @ '1'..='4') => {
+                    let i = (c as usize) - ('1' as usize);
+                    LIVE_TABS.contains(&i).then_some(i)
+                }
+                _ => None,
+            };
+            if let Some(tab) = switch {
+                app.tab = tab;
+                reload(ctx, &mut app);
+                continue;
             }
         }
-        let effect = view::update(&mut state, Msg::Key(key));
+        if app.tab != TODAY {
+            continue;
+        }
+        let effect = view::update(&mut app.today, Msg::Key(key));
         if effect != Effect::None {
             let msg = run_effect(ctx, effect);
-            view::update(&mut state, msg);
-            reload(ctx, &mut state);
+            view::update(&mut app.today, msg);
+            reload(ctx, &mut app);
         }
     }
 }
 
-fn reload(ctx: &Ctx, state: &mut State) {
-    let msg = match service::today(ctx) {
-        Ok(t) => Msg::Loaded(t),
-        Err(e) => Msg::Failed(e.to_string()),
+/// Next (or previous) live tab.
+fn step(tab: usize, forward: bool) -> usize {
+    let i = LIVE_TABS.iter().position(|t| *t == tab).unwrap_or(0);
+    let n = LIVE_TABS.len();
+    let j = if forward {
+        (i + 1) % n
+    } else {
+        (i + n - 1) % n
     };
-    view::update(state, msg);
+    LIVE_TABS.get(j).copied().unwrap_or(TODAY)
+}
+
+/// Reload the active tab only.
+fn reload(ctx: &Ctx, app: &mut App) {
+    if app.tab == WEEK {
+        let today = day_of(ctx.clock.now(), ctx.config.day_cutoff);
+        let msg = match report::logic::parse_range(Some("week"), today)
+            .and_then(|r| report::service::report(ctx, r))
+        {
+            Ok(r) => report::view::Msg::Loaded(r),
+            Err(e) => report::view::Msg::Failed(e.to_string()),
+        };
+        report::view::update(&mut app.week, msg);
+        return;
+    }
+    let msg = match load_today(ctx) {
+        Ok(t) => Msg::Loaded(t),
+        Err(e) => Msg::Failed(e),
+    };
+    view::update(&mut app.today, msg);
+}
+
+/// Today's read model with rows taken from the effective (overridden) spans.
+fn load_today(ctx: &Ctx) -> Result<service::Today, String> {
+    let mut today = service::today(ctx).map_err(|e| e.to_string())?;
+    let spans = review::service::spans(ctx).map_err(|e| e.to_string())?;
+    let cutoff = ctx.config.day_cutoff;
+    let day = day_of(today.now, cutoff);
+    let running = today.status.is_some();
+    let name = |slot: Slot| match slot {
+        Slot::Topic(id) => Some(today.topics.iter().find(|t| t.id == id).cloned().unwrap_or(
+            Topic {
+                id,
+                name: format!("#{}", id.0),
+            },
+        )),
+        Slot::Break => None,
+    };
+    let mut rows: Vec<TodayRow> = spans
+        .iter()
+        .filter(|s| day_of(s.end, cutoff) == day)
+        .map(|s| TodayRow {
+            what: name(s.what),
+            start: s.start,
+            end: Some(s.end),
+        })
+        .collect();
+    if running
+        && let Some(last) = rows.last_mut()
+        && last.end.is_some_and(|e| e.utc == today.now.utc)
+    {
+        last.end = None;
+    }
+    today.rows = rows;
+    Ok(today)
+}
+
+fn span_at(
+    ctx: &Ctx,
+    start: crate::core::time::Instant,
+) -> Result<(review::Span, Option<review::Span>), String> {
+    let spans = review::service::spans(ctx).map_err(|e| e.to_string())?;
+    let i = spans
+        .iter()
+        .position(|s| s.start.utc == start.utc)
+        .ok_or_else(|| "that row changed; try again".to_owned())?;
+    Ok((spans[i], spans.get(i + 1).copied()))
+}
+
+fn edit_effect(ctx: &mut Ctx, effect: Effect) -> Result<String, String> {
+    let now = ctx.clock.now();
+    let err = |e: &dyn std::fmt::Display| e.to_string();
+    match effect {
+        Effect::Undo => Ok(if review::service::undo(ctx).map_err(|e| err(&e))? {
+            "undone".to_owned()
+        } else {
+            "nothing to undo".to_owned()
+        }),
+        Effect::Reassign { start, topic } => {
+            let (span, _) = span_at(ctx, start)?;
+            let slot = match topic {
+                Some(n) => Slot::Topic(service::ensure_topic(ctx, &n).map_err(|e| err(&e))?.id),
+                None => Slot::Break,
+            };
+            review::service::set_slot(ctx, span.start, span.end, slot).map_err(|e| err(&e))?;
+            Ok("reassigned".to_owned())
+        }
+        Effect::Delete { start } => {
+            let (span, _) = span_at(ctx, start)?;
+            review::service::delete(ctx, &span).map_err(|e| err(&e))?;
+            Ok("deleted (u to undo)".to_owned())
+        }
+        Effect::MergeNext { start } => {
+            let (span, next) = span_at(ctx, start)?;
+            let next = next.ok_or_else(|| "no next row to merge".to_owned())?;
+            review::service::merge_next(ctx, &span, &next).map_err(|e| err(&e))?;
+            Ok("merged".to_owned())
+        }
+        Effect::Cut { start, at } => {
+            let (span, _) = span_at(ctx, start)?;
+            let at = logic::parse_clock_after(&at, span.start, now).map_err(|e| err(&e))?;
+            review::service::cut(ctx, &span, at).map_err(|e| err(&e))?;
+            Ok("cut".to_owned())
+        }
+        Effect::Edit { start, text } => {
+            let (span, _) = span_at(ctx, start)?;
+            let (s, e) = text
+                .split_once('-')
+                .ok_or_else(|| format!("`{text}` is not HH:MM-HH:MM"))?;
+            let s = logic::parse_clock(s, now).map_err(|e| err(&e))?;
+            let e = logic::parse_clock_after(e, s, now).map_err(|e| err(&e))?;
+            review::service::edit(ctx, &span, s, e).map_err(|e| err(&e))?;
+            Ok("edited".to_owned())
+        }
+        Effect::EndAt(text) => {
+            let Some(Status::Running { since, .. }) = service::status(ctx).map_err(|e| err(&e))?
+            else {
+                return Err("no timer running".to_owned());
+            };
+            let at = match text {
+                Some(t) => logic::parse_clock_after(&t, since, now).map_err(|e| err(&e))?,
+                None => service::overnight_hint(ctx)
+                    .map_err(|e| err(&e))?
+                    .ok_or_else(|| "type the end time, e.g. 18:30".to_owned())?,
+            };
+            service::stop_at(ctx, at).map_err(|e| err(&e))?;
+            Ok(format!(
+                "ended at {}",
+                at.offset.to_datetime(at.utc).strftime("%H:%M")
+            ))
+        }
+        _ => Ok(String::new()),
+    }
 }
 
 fn run_effect(ctx: &mut Ctx, effect: Effect) -> Msg {
@@ -103,6 +272,12 @@ fn run_effect(ctx: &mut Ctx, effect: Effect) -> Msg {
             Breaked::Recorded { .. } => "break recorded".to_owned(),
         }),
         Effect::Note(t) => service::note(ctx, None, &t).map(|_| "note saved".to_owned()),
+        other => {
+            return match edit_effect(ctx, other) {
+                Ok(m) => Msg::Done(m),
+                Err(m) => Msg::Failed(m),
+            };
+        }
     };
     match done {
         Ok(m) => Msg::Done(m),
@@ -122,7 +297,7 @@ fn hint_line(hints: &[(&str, &str)]) -> Line<'static> {
     Line::from(spans)
 }
 
-fn draw(frame: &mut Frame, state: &State, help: bool) {
+fn draw(frame: &mut Frame, app: &App) {
     let [tabs, body, hints] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(0),
@@ -134,7 +309,7 @@ fn draw(frame: &mut Frame, state: &State, help: bool) {
         if i > 0 {
             spans.push(Span::raw(" · "));
         }
-        let style = if i == ACTIVE_TAB {
+        let style = if i == app.tab {
             Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
         } else {
             Style::default().add_modifier(Modifier::DIM)
@@ -142,10 +317,16 @@ fn draw(frame: &mut Frame, state: &State, help: bool) {
         spans.push(Span::styled(*name, style));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), tabs);
-    view::draw(state, frame, body);
-    let all: Vec<(&str, &str)> = HINTS.iter().chain(GLOBAL_HINTS).copied().collect();
+    let view_hints = if app.tab == WEEK {
+        report::view::draw(&app.week, frame, body);
+        report::view::HINTS
+    } else {
+        view::draw(&app.today, frame, body);
+        HINTS
+    };
+    let all: Vec<(&str, &str)> = view_hints.iter().chain(GLOBAL_HINTS).copied().collect();
     frame.render_widget(Paragraph::new(hint_line(&all)), hints);
-    if help {
+    if app.help {
         draw_help(frame);
     }
 }
@@ -156,14 +337,22 @@ fn draw_help(frame: &mut Frame) {
         "S      stop",
         "b      break on / off",
         "n      add a note",
-        "↑ ↓    move in picker",
+        "j k    select row (↑ ↓ too)",
+        "a      reassign row (Enter on empty = break)",
+        "e      edit row times HH:MM-HH:MM",
+        "d      delete row",
+        "m      merge row with the next",
+        "c      cut row at HH:MM",
+        "u      undo last edit",
+        "E      end running timer at last activity or HH:MM",
+        "Tab    switch Today / Week (or 2, 3)",
         "Esc    cancel input",
         "q      quit (timer keeps running)",
         "Ctrl-C quit",
         "?      toggle this help",
     ];
     let area = frame.area();
-    let w = 56.min(area.width);
+    let w = 60.min(area.width);
     let h = (u16::try_from(lines.len()).unwrap_or(u16::MAX) + 2).min(area.height);
     let r = ratatui::layout::Rect {
         x: area.x + area.width.saturating_sub(w) / 2,

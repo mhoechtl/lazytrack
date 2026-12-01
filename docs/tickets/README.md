@@ -17,7 +17,7 @@ Sizes: S = up to half a day, M = about a day, L = two to three days. Split an L 
 - [x] [03 Topics and manual timer](03-manual-timer.md) · M
 - [x] [04 Breaks and notes](04-breaks-notes.md) · S
 - [x] [05 TUI shell and Today view](05-tui-shell.md) · L
-- [ ] [06 Reports and time-range edits](06-report-overrides.md) · M
+- [x] [06 Reports and time-range edits](06-report-overrides.md) · M
 
 ## P2 Claude hook
 
