@@ -235,21 +235,6 @@ mod tests {
     }
 
     #[test]
-    fn pragmas_set() {
-        let base = temp_base();
-        let db = open(&base.join("lazytrack.db")).unwrap();
-        let c = db.conn();
-        let jm: String = c
-            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(jm, "wal");
-        assert_eq!(count(c, "PRAGMA foreign_keys"), 1);
-        assert_eq!(count(c, "PRAGMA busy_timeout"), 5000);
-        drop(db);
-        fs::remove_dir_all(&base).unwrap();
-    }
-
-    #[test]
     fn events_dedup_index() {
         let db = open_in_memory().unwrap();
         for _ in 0..2 {

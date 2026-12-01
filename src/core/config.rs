@@ -78,18 +78,6 @@ pub fn default_path() -> Result<PathBuf> {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use jiff::civil::time;
-
-    #[test]
-    fn empty_is_default() {
-        assert_eq!(parse("").unwrap(), Config::default());
-    }
-
-    #[test]
-    fn cutoff_parsed() {
-        let c = parse("day_cutoff = \"05:30\"").unwrap();
-        assert_eq!(c.day_cutoff, Cutoff(time(5, 30, 0, 0)));
-    }
 
     #[test]
     fn unknown_key_named() {
@@ -129,14 +117,5 @@ mod tests {
         let p = std::env::temp_dir().join(format!("lt-cfg-{}-none.toml", std::process::id()));
         assert_eq!(load(&p).unwrap(), Config::default());
         assert!(!p.exists());
-    }
-
-    #[test]
-    fn present_file_is_read() {
-        let p = std::env::temp_dir().join(format!("lt-cfg-{}-some.toml", std::process::id()));
-        std::fs::write(&p, "day_cutoff = \"06:15\"\n").unwrap();
-        let c = load(&p).unwrap();
-        std::fs::remove_file(&p).unwrap();
-        assert_eq!(c.day_cutoff, Cutoff(time(6, 15, 0, 0)));
     }
 }

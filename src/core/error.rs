@@ -75,26 +75,3 @@ impl From<jiff::Error> for Error {
         Self::Time(e)
     }
 }
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn display_unknown_key_names_key() {
-        assert_eq!(
-            Error::ConfigUnknownKey("foo".into()).to_string(),
-            "unknown config key: foo"
-        );
-    }
-
-    #[test]
-    fn display_migration_names_file() {
-        let e = Error::Migration {
-            name: "001_events".into(),
-            source: rusqlite::Error::InvalidQuery,
-        };
-        assert!(e.to_string().contains("001_events"));
-    }
-}

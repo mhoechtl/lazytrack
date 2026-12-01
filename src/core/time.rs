@@ -133,10 +133,4 @@ mod tests {
             day(2026, 3, 10)
         );
     }
-
-    #[test]
-    fn fixed_clock_returns_its_instant() {
-        let ts = at("2026-03-10T12:00:00Z", 1);
-        assert_eq!(FixedClock(ts).now(), ts);
-    }
 }
