@@ -9,3 +9,4 @@ pub mod view;
 
 pub use logic::{intervals, note_slot};
 pub use model::{Error, Note, Slot, TimerEvent, TimerInterval, Topic, TopicId};
+pub use store::SOURCE;

@@ -21,10 +21,14 @@ struct Envelope {
     data: Map<String, Value>,
 }
 
-/// Source names are `[A-Za-z0-9_-]{1,64}`: no path separators, no dots.
+/// Sources lazytrack writes itself; external spool writers must not forge them.
+const RESERVED_SOURCES: &[&str] = &[crate::features::tracking::SOURCE];
+
+/// Source names are `[A-Za-z0-9_-]{1,64}`: no path separators, no dots, not reserved.
 #[must_use]
 pub fn valid_source(source: &str) -> bool {
-    !source.is_empty()
+    !RESERVED_SOURCES.contains(&source)
+        && !source.is_empty()
         && source.len() <= MAX_SOURCE_LEN
         && source
             .bytes()
@@ -189,6 +193,12 @@ mod tests {
         for bad in ["", "../x", "a.b", &"a".repeat(65)] {
             assert!(!valid_source(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn valid_source_rejects_reserved_timer_source() {
+        assert!(!valid_source(crate::features::tracking::SOURCE));
+        assert_eq!(source_of("manual.jsonl"), None);
     }
 
     #[test]
