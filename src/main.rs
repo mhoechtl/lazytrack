@@ -1,18 +1,16 @@
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
-use std::ffi::OsStr;
-use std::io::Write;
-use std::process::ExitCode;
+use clap::Parser;
+use lazytrack::cli::Cli;
+use lazytrack::core::config;
 
-fn main() -> ExitCode {
-    let arg = std::env::args_os().nth(1);
-    let is_version = arg
-        .as_deref()
-        .is_some_and(|a| a == OsStr::new("--version") || a == OsStr::new("-V"));
-    let result = if is_version {
-        writeln!(std::io::stdout(), "lt {}", env!("CARGO_PKG_VERSION")).map(|()| ExitCode::SUCCESS)
-    } else {
-        writeln!(std::io::stderr(), "usage: lt [--version]").map(|()| ExitCode::from(2))
-    };
-    result.unwrap_or(ExitCode::FAILURE)
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let cli = Cli::parse();
+    // Read-only: a missing config file yields defaults and creates nothing.
+    let _config = config::load(&config::default_path()?)?;
+    match cli.command {
+        // Later: open the TUI.
+        None => {}
+    }
+    Ok(())
 }

@@ -33,7 +33,3 @@ print_stdout = "deny"
 print_stderr = "deny"
 module_name_repetitions = "allow"
 missing_errors_doc = "allow"
-
-[lints.cargo]
-# Remove once clap, serde and toml are used (tickets 02 tasks 4-5); restores dead-dependency detection.
-unused_dependencies = "allow"
