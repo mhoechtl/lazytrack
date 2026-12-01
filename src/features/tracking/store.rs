@@ -69,7 +69,8 @@ pub fn insert_event(conn: &Connection, at: Instant, kind: TimerKind) -> Result<(
     Ok(())
 }
 
-/// Manual timer events, oldest first. Rows with another kind (e.g. `note`) are skipped.
+/// Manual timer events, oldest first. Rows with another kind (e.g. `note`) or an
+/// out-of-range time are skipped, so one bad row never locks out every command.
 pub fn events(conn: &Connection) -> Result<Vec<TimerEvent>> {
     let mut st = conn.prepare(
         "SELECT id, ts, utc_offset, kind, json_extract(data_json, '$.topic'), \
@@ -94,19 +95,14 @@ pub fn events(conn: &Connection) -> Result<Vec<TimerEvent>> {
             ("stop", _) => TimerKind::Stop,
             ("break_start", _) => TimerKind::BreakStart,
             ("break_end", _) => TimerKind::BreakEnd,
-            ("break", _) => match end {
-                Some(e) => TimerKind::Break {
-                    end: instant(e, off)?,
-                },
+            ("break", _) => match end.and_then(|e| instant(e, off).ok()) {
+                Some(end) => TimerKind::Break { end },
                 None => continue,
             },
             _ => continue,
         };
-        out.push(TimerEvent {
-            seq,
-            at: instant(ts, off)?,
-            kind,
-        });
+        let Ok(at) = instant(ts, off) else { continue };
+        out.push(TimerEvent { seq, at, kind });
     }
     Ok(out)
 }
@@ -152,4 +148,24 @@ pub fn notes(conn: &Connection) -> Result<Vec<Note>> {
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::core::db::open_in_memory;
+
+    #[test]
+    fn unreadable_row_is_skipped_not_fatal() {
+        let db = open_in_memory().unwrap();
+        let conn = db.conn();
+        conn.execute(
+            "INSERT INTO events(ts, utc_offset, source, kind, data_json) \
+             VALUES (5, 999999999, ?1, 'start', '{\"topic\":1}')",
+            [SOURCE],
+        )
+        .unwrap();
+        assert_eq!(events(conn).unwrap(), []);
+    }
 }

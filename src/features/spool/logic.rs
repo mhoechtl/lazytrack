@@ -55,6 +55,9 @@ pub fn encode_line(input: &[u8], now: Instant) -> Option<Vec<u8>> {
 
 fn parse_line(line: &[u8]) -> Option<SpoolLine> {
     let env: Envelope = serde_json::from_slice(line).ok()?;
+    // Rows that cannot become an `Instant` would poison every later read.
+    jiff::Timestamp::from_millisecond(env.ts).ok()?;
+    jiff::tz::Offset::from_seconds(env.utc_offset).ok()?;
     Some(SpoolLine {
         ts_ms: env.ts,
         utc_offset: env.utc_offset,
@@ -144,6 +147,15 @@ mod tests {
         assert_eq!(c.consumed, b.len());
         assert_eq!(c.lines[1].kind, "x");
         assert_eq!(c.lines[0].kind, DEFAULT_KIND);
+    }
+
+    #[test]
+    fn out_of_range_time_is_corrupt() {
+        let b = b"{\"ts\":5,\"utc_offset\":999999999,\"kind\":\"k\",\"data\":{}}\n\
+{\"ts\":9223372036854775807,\"utc_offset\":0,\"kind\":\"k\",\"data\":{}}\n";
+        let c = parse_chunk(b);
+        assert_eq!(c.lines, []);
+        assert_eq!(c.corrupt, 2);
     }
 
     #[test]
