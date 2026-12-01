@@ -6,10 +6,15 @@ use lazytrack::core::config;
 use lazytrack::core::ctx::Ctx;
 use lazytrack::core::db;
 use lazytrack::core::time::SystemClock;
-use lazytrack::features::{report, tracking};
+use lazytrack::features::{report, spool, tracking};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
+    // Hooks call this; it must not depend on config or the DB.
+    if let Some(Command::Event { source }) = &cli.command {
+        spool::cmd::event(source);
+        return Ok(());
+    }
     // Read-only: a missing config file yields defaults and creates nothing.
     let config = config::load(&config::default_path()?)?;
     let mut ctx = Ctx {
@@ -17,6 +22,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         clock: Box::new(SystemClock),
         config,
     };
+    if let Ok(dir) = spool::service::dir() {
+        let now = ctx.clock.now().utc;
+        if let Err(e) = spool::service::drain(ctx.db.conn_mut(), &dir, now) {
+            eprintln!("lt: spool drain failed: {e}");
+        }
+    }
     let Some(command) = cli.command else {
         return lazytrack::tui::run(&mut ctx);
     };
@@ -40,6 +51,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             report::cmd::report(&ctx, range.as_deref(), format)?;
         }
+        Command::Event { .. } => {}
     }
     Ok(())
 }

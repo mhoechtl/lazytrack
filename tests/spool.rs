@@ -1,0 +1,107 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+
+fn fresh_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("lt-spool-it-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn spawn_event(dir: &Path, data: &Path, input: &[u8]) -> Child {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_lt"))
+        .args(["event", "test"])
+        .env("HOME", dir)
+        .env("XDG_DATA_HOME", data)
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c.stdin.take().unwrap().write_all(input).unwrap();
+    c
+}
+
+fn event(dir: &Path, data: &Path, input: &[u8]) -> Output {
+    spawn_event(dir, data, input).wait_with_output().unwrap()
+}
+
+fn assert_silent_ok(out: &Output) {
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+}
+
+fn status(dir: &Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_lt"))
+        .args(["--db", dir.join("t.db").to_str().unwrap(), "status"])
+        .env("HOME", dir)
+        .env("XDG_DATA_HOME", dir.join("data"))
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .output()
+        .unwrap()
+}
+
+fn db_count(dir: &Path) -> i64 {
+    let c = rusqlite::Connection::open(dir.join("t.db")).unwrap();
+    c.query_row("SELECT count(*) FROM events WHERE source='test'", [], |r| {
+        r.get(0)
+    })
+    .unwrap()
+}
+
+#[test]
+fn thousand_concurrent_writers_drain_exactly_once() {
+    let dir = fresh_dir("thousand");
+    let data = dir.join("data");
+    let mut children = Vec::new();
+    for batch in 0..10 {
+        for i in 0..100 {
+            let n = batch * 100 + i;
+            children.push(spawn_event(
+                &dir,
+                &data,
+                format!(r#"{{"kind":"t","n":{n}}}"#).as_bytes(),
+            ));
+        }
+        // Keep fds bounded while still overlapping many writers.
+        if children.len() >= 200 {
+            for c in children.drain(..100) {
+                assert_silent_ok(&c.wait_with_output().unwrap());
+            }
+        }
+    }
+    for c in children {
+        assert_silent_ok(&c.wait_with_output().unwrap());
+    }
+    let spool = std::fs::read_to_string(data.join("lazytrack/spool/test.jsonl")).unwrap();
+    assert_eq!(spool.lines().count(), 1000);
+    assert!(status(&dir).status.success());
+    assert_eq!(db_count(&dir), 1000);
+    assert!(status(&dir).status.success());
+    assert_eq!(db_count(&dir), 1000);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn event_is_silent_and_never_fails() {
+    let dir = fresh_dir("silent");
+    let data = dir.join("data");
+    assert_silent_ok(&event(&dir, &data, b"not json"));
+
+    std::fs::write(dir.join("file"), b"").unwrap();
+    assert_silent_ok(&event(&dir, &dir.join("file/data"), b"{}"));
+
+    assert_silent_ok(&event(&dir, &data, br#"{"a":1}"#));
+    let spool = data.join("lazytrack/spool");
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&spool), 0o700);
+    assert_eq!(mode(&spool.join("test.jsonl")), 0o600);
+    assert!(!data.join("lazytrack/lazytrack.db").exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
