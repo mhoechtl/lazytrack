@@ -14,6 +14,7 @@ usage() {
 
 line=
 IFS= read -r line
+line=${line%"$(printf '\r')"}
 cat >/dev/null 2>/dev/null
 set -f
 # shellcheck disable=SC2086 # field splitting is the point; globbing is off.
@@ -36,6 +37,8 @@ break)
     for a; do
         if [ $((n % 2)) -eq 0 ]; then
             case $a in --for | --at) ;; *) usage ;; esac
+        else
+            case $a in -*) usage ;; esac
         fi
         n=$((n + 1))
     done
@@ -44,6 +47,7 @@ break)
     ;;
 note)
     if [ "${1:-}" = --at ] && [ $# -ge 2 ]; then
+        case $2 in -*) usage ;; esac
         at=$2
         shift 2
         set -- note --at "$at" -- "$@"

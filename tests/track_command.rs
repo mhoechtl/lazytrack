@@ -125,6 +125,7 @@ fn allowlist_and_flag_passing() {
         ("note --at 9:30 hi -x", "[note][--at][9:30][--][hi][-x]"),
         ("note --at", "[note][--][--at]"),
         ("note hi", "[note][--][hi]"),
+        ("stop\r", "[stop]"),
     ] {
         assert_eq!(text(&track(&home, Some(&bin), args)), "ok\n", "{args}");
         assert_eq!(calls(&home), format!("{want}\n"), "{args}");
@@ -138,6 +139,8 @@ fn allowlist_and_flag_passing() {
         "break --db /x",
         "break --for",
         "break 30m",
+        "break --for --db",
+        "note --at --db=/x hi",
     ] {
         let out = text(&track(&home, Some(&bin), args));
         assert!(out.starts_with("usage: /track"), "{args}: {out}");

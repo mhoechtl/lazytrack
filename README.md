@@ -36,7 +36,7 @@ This puts `lazytrack` in `~/.cargo/bin`. Run the same command again to update.
 
 The Claude Code plugin finds the binary even when Claude Code was started without `~/.cargo/bin` or `~/.local/bin` on its `PATH` (lookup order in [`claude-plugin/bin/lazytrack-find.sh`](claude-plugin/bin/lazytrack-find.sh)). For any other location, set `LAZYTRACK_BIN` to the binary's path. If the hook cannot find or run `lazytrack`, Claude Code shows a notice at most once a day and `lazytrack status` says so.
 
-Inside Claude Code, `/lazytrack:track start <topic>` (also `stop`, `status`, `break`, `note`) runs `lazytrack` with what you typed, taken literally: quotes and shell syntax become part of the topic. It shows the one-line reply. See [`claude-plugin/commands/track.md`](claude-plugin/commands/track.md).
+Inside Claude Code, `/lazytrack:track start <topic>` (also `stop`, `status`, `break`, `note`) runs `lazytrack` with what you typed, taken literally: quotes and shell syntax become part of the topic. It shows the short reply. See [`claude-plugin/commands/track.md`](claude-plugin/commands/track.md).
 
 Upgrading from a build named `lt`: `cargo install` does not remove `~/.cargo/bin/lt`. Until the installer offers the `lt` alias (ticket 30), that old file keeps running old code, and an old Claude plugin hook keeps calling it. Delete it with `rm ~/.cargo/bin/lt` and update or reinstall the lazytrack plugin from Claude Code's `/plugin` menu so its hooks call `lazytrack`.
 
