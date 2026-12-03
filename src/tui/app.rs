@@ -50,6 +50,12 @@ struct App {
 /// Open the TUI and run until quit. `ratatui::init` also installs a panic hook
 /// that restores the terminal.
 pub fn run(ctx: &mut Ctx) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::IsTerminal;
+    if !std::io::stdout().is_terminal() || !std::io::stdin().is_terminal() {
+        return Err(
+            "the TUI needs a terminal; run a command instead (see lazytrack --help)".into(),
+        );
+    }
     let mut terminal = ratatui::init();
     let _restore = Restore;
     let mut app = App {

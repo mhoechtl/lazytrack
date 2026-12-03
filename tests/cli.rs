@@ -32,6 +32,15 @@ fn version_creates_nothing() {
 }
 
 #[test]
+fn no_terminal_is_an_error_not_a_panic() {
+    let dir = fresh_dir("notty");
+    let out = run(&dir, &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("needs a terminal"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn help_names_lazytrack() {
     let dir = fresh_dir("help");
     let out = run(&dir, &["--help"]);
