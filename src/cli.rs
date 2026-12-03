@@ -5,7 +5,12 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand, ValueEnum};
 
 #[derive(Debug, Parser)]
-#[command(name = "lazytrack", version)]
+// Installed users have no repo checkout, so `--help` links the doc on GitHub.
+#[command(
+    name = "lazytrack",
+    version,
+    after_help = "Privacy: what lazytrack reads and stores:\nhttps://github.com/mhoechtl/lazytrack/blob/main/docs/privacy.md"
+)]
 pub struct Cli {
     /// Use this database file instead of the default location.
     #[arg(long, global = true)]

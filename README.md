@@ -67,6 +67,8 @@ Everything stays on your machine. Default locations follow the XDG base director
 
 See `default_path` in [`src/core/db.rs`](src/core/db.rs) and [`src/core/config.rs`](src/core/config.rs).
 
+What each source reads, stores and never touches, and how to delete it: [docs/privacy.md](docs/privacy.md).
+
 ## Development
 
 You need [mise](https://mise.jdx.dev). It installs the pinned Rust toolchain and the other tools listed in [`mise.toml`](mise.toml).
@@ -95,6 +97,7 @@ Commit and branch conventions are in [docs/dev/version-control.md](docs/dev/vers
 | Doc | Covers |
 |---|---|
 | [lazy-track-design.md](lazy-track-design.md) | product design, decisions, data model |
+| [docs/privacy.md](docs/privacy.md) | what lazytrack reads and stores, how to delete it |
 | [docs/tickets/README.md](docs/tickets/README.md) | roadmap and ticket status |
 | [docs/dev/architecture.md](docs/dev/architecture.md) | repo layout, feature layers, dependency rules |
 | [docs/dev/code-rules.md](docs/dev/code-rules.md) | Rust rules: errors, printing, SQL, privacy |
