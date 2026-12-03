@@ -26,11 +26,13 @@ The roadmap, build order and progress are in [docs/tickets/README.md](docs/ticke
 
 ### 1. The binary
 
+Upgrading from a build named `lt` in `~/.cargo/bin`: that old file keeps running old code, and an old plugin hook keeps calling it. Delete it with `rm ~/.cargo/bin/lt` before installing, so the installer can offer `lt` again, and update the plugin from Claude Code's `/plugin` menu.
+
 ```sh
 curl -fsSL https://github.com/mhoechtl/lazytrack/releases/latest/download/install.sh | sh
 ```
 
-This installs `~/.local/bin/lazytrack` for x86_64 or aarch64 Linux after checking it against the release's `SHA256SUMS`. It needs no `sudo`. On a first install it offers the short command `lt` (Enter for yes); an existing `lt` is never touched. Run the same line again to upgrade; your database and config stay as they are.
+This installs `~/.local/bin/lazytrack` for x86_64 or aarch64 Linux after an integrity check against the release's `SHA256SUMS`. It needs no `sudo`. On a first install it offers the short command `lt` (Enter for yes); an existing `lt` is never touched. Run the same line again to upgrade; your database and config stay as they are.
 
 Without the script: download `lazytrack-<arch>-unknown-linux-musl.tar.gz` and `SHA256SUMS` from the [latest release](https://github.com/mhoechtl/lazytrack/releases/latest), run `sha256sum -c --ignore-missing SHA256SUMS`, and unpack `lazytrack` into a directory on your `PATH`.
 
@@ -43,7 +45,7 @@ Inside Claude Code:
 /plugin install lazytrack@lazytrack
 ```
 
-The hook records when a Claude Code session starts, when you send a prompt and when Claude stops, plus the session's directory; lazytrack later adds its git branch and remote. It never reads your prompts or Claude's answers. Details and how to delete what it stored: [docs/privacy.md](docs/privacy.md).
+The hook records when a Claude Code session starts, when you send a prompt and when Claude stops, plus the session's directory and title; lazytrack later adds its git branch and remote. It never stores your prompts or Claude's replies. Details and how to delete what it stored: [docs/privacy.md](docs/privacy.md).
 
 Check it works: send one prompt, then run `lazytrack status`; it shows the Claude session. Remove it with `/plugin uninstall lazytrack@lazytrack`.
 
@@ -57,8 +59,6 @@ Inside Claude Code, `/lazytrack:track start <topic>` (also `stop`, `status`, `br
 lazytrack start acme      # start a timer on topic "acme"
 lazytrack                 # open the TUI
 ```
-
-Upgrading from a build named `lt` in `~/.cargo/bin`: that old file keeps running old code, and an old plugin hook keeps calling it. Delete it with `rm ~/.cargo/bin/lt`, then update the plugin from Claude Code's `/plugin` menu.
 
 ## Usage
 

@@ -59,12 +59,14 @@ main() {
     first=yes
     [ -e "$dest" ] && first=no
     mkdir -p "$bindir"
-    cp "$tmp/lazytrack" "$bindir/.lazytrack.new.$$"
-    chmod 755 "$bindir/.lazytrack.new.$$"
-    mv -f "$bindir/.lazytrack.new.$$" "$dest"
+    chmod 755 "$tmp/lazytrack"
+    new="$bindir/.lazytrack.new.$$"
+    trap 'rm -rf "$tmp" "$new"' EXIT
+    cp "$tmp/lazytrack" "$new"
+    mv -f "$new" "$dest"
     echo "installed $("$dest" --version 2>/dev/null || echo lazytrack) to $dest"
 
-    [ "$first" = yes ] && alias_lt
+    if [ "$first" = yes ]; then alias_lt; fi
 
     case ":${PATH:-}:" in
         *":$bindir:"*) ;;
@@ -85,6 +87,8 @@ alias_lt() {
     other=$(command -v lt 2>/dev/null || true)
     if [ -n "$other" ]; then
         echo "lt already exists at $other, left alone"
+        [ "$other" = "$HOME/.cargo/bin/lt" ] &&
+            echo "if that is an old lazytrack build, remove it and run this installer again for the lt alias"
         return 0
     fi
     tty=${LAZYTRACK_TTY:-/dev/tty}

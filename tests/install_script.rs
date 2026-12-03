@@ -12,6 +12,12 @@ struct Env {
     root: PathBuf,
 }
 
+impl Drop for Env {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
 impl Env {
     /// Fresh account plus a fake release with one tarball per arch. The fake binary
     /// prints `lazytrack <version>-<arch>`.

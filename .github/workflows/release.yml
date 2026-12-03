@@ -39,6 +39,7 @@ jobs:
         run: |
           rust=$(sed -n 's/^rust = { version = "\([^"]*\)".*/\1/p' mise.toml)
           mise exec -- rustup target add --toolchain "$rust" "$TARGET"
+          mise exec -- rustup target list --installed --toolchain "$rust" | grep -qx "$TARGET"
           env "CC_$(echo "$TARGET" | tr - _)=musl-gcc" \
             mise exec -- cargo build --release --locked --target "$TARGET"
           "target/$TARGET/release/lazytrack" --version
