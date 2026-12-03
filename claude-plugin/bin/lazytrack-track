@@ -8,7 +8,7 @@
 PATH="${PATH:+$PATH:}/usr/bin:/bin"
 
 usage() {
-    printf '%s\n' 'usage: /lazytrack:track start <topic> | stop | status | break [--for 30m] [--at 12:15] | note [--at 9:30] <text>'
+    printf '%s\n' 'usage: /lazytrack:track start [--at 9:30] [<topic>] | stop | status | break [--for 30m] [--at 12:15] | note [--at 9:30] <text>'
     exit 0
 }
 
@@ -24,8 +24,29 @@ sub=$1
 shift
 case $sub in
 start)
-    # `--`: a word like `-rf` stays part of the topic.
-    set -- start -- "$@"
+    # One `--at <v>` pair, at any position, is lifted out. `--`: any other word
+    # like `-rf` stays part of the topic.
+    at=
+    n=$#
+    while [ "$n" -gt 0 ]; do
+        a=$1
+        shift
+        n=$((n - 1))
+        if [ "$a" = --at ]; then
+            [ -z "$at" ] && [ "$n" -gt 0 ] || usage
+            case $1 in -*) usage ;; esac
+            at=$1
+            shift
+            n=$((n - 1))
+        else
+            set -- "$@" "$a"
+        fi
+    done
+    if [ -n "$at" ]; then
+        set -- start --at "$at" -- "$@"
+    else
+        set -- start -- "$@"
+    fi
     ;;
 stop | status)
     [ $# -eq 0 ] || usage

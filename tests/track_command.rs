@@ -97,6 +97,21 @@ fn shell_syntax_in_arguments_is_stored_as_topic_text() {
 }
 
 #[test]
+fn start_backdates_and_resumes_through_the_real_binary() {
+    let home = fresh_dir("start-at");
+    let out = text(&track(&home, Some(real()), "start beta --at 0:01"));
+    assert_eq!(out, "beta since 00:01 (new topic)\n");
+    assert!(!out.contains("--at"), "{out}");
+    assert_eq!(text(&track(&home, Some(real()), "stop")).lines().count(), 1);
+    let out = text(&track(&home, Some(real()), "start"));
+    assert!(out.contains("beta"), "no topic resumes the last one: {out}");
+    text(&track(&home, Some(real()), "stop"));
+    let out = text(&track(&home, Some(real()), "start --at 0:02"));
+    assert!(out.contains("beta"), "backdated resume: {out}");
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
 fn block_uses_only_the_whole_argument_string() {
     let b = block();
     assert!(!b.contains("$ARGUMENTS["), "indexed args are not quoted");
@@ -115,6 +130,12 @@ fn allowlist_and_flag_passing() {
             "[start][--][Lazytrack][dev][Issue][52]",
         ),
         ("start", "[start][--]"),
+        ("start beta --at 9:30", "[start][--at][9:30][--][beta]"),
+        ("start --at 9:30 beta", "[start][--at][9:30][--][beta]"),
+        ("start a --at 9:30 b", "[start][--at][9:30][--][a][b]"),
+        ("start --at 9:30", "[start][--at][9:30][--]"),
+        ("start foo -rf", "[start][--][foo][-rf]"),
+        ("start foo; rm -rf ~", "[start][--][foo;][rm][-rf][~]"),
         ("stop", "[stop]"),
         ("status", "[status]"),
         ("break", "[break]"),
@@ -141,6 +162,10 @@ fn allowlist_and_flag_passing() {
         "break 30m",
         "break --for --db",
         "note --at --db=/x hi",
+        "start beta --at",
+        "start --at",
+        "start --at -1:00 beta",
+        "start --at 9:30 beta --at 10:00",
     ] {
         let out = text(&track(&home, Some(&bin), args));
         assert!(out.starts_with("usage: /lazytrack:track"), "{args}: {out}");

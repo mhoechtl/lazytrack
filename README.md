@@ -51,7 +51,7 @@ Check it works: send one prompt, then run `lazytrack status`; it shows the Claud
 
 The hook finds the binary even when Claude Code was started without `~/.local/bin` on its `PATH` (lookup order in [`claude-plugin/bin/lazytrack-find.sh`](claude-plugin/bin/lazytrack-find.sh)). For any other location, set `LAZYTRACK_BIN` to the binary's path. If the hook cannot find `lazytrack`, Claude Code shows a notice at most once a day. If it cannot find or run it, `lazytrack status` says so.
 
-Inside Claude Code, `/lazytrack:track start <topic>` (also `stop`, `status`, `break`, `note`) runs `lazytrack` with what you typed, taken literally: quotes and shell syntax become part of the topic. It shows the short reply. See [`claude-plugin/commands/track.md`](claude-plugin/commands/track.md).
+Inside Claude Code, `/lazytrack:track start <topic>` (also `stop`, `status`, `break`, `note`; `start` and `note` take `--at` like the CLI) runs `lazytrack` with what you typed, taken literally: quotes and shell syntax become part of the topic. It shows the short reply. See [`claude-plugin/commands/track.md`](claude-plugin/commands/track.md).
 
 ### 3. First use
 
