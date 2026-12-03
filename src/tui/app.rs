@@ -326,7 +326,8 @@ fn edit_effect(ctx: &mut Ctx, effect: Effect) -> Result<String, String> {
             Ok("reassigned".to_owned())
         }
         Effect::Insert(text) => {
-            let (s, e, name) = logic::parse_insert(&text, now).map_err(|e| err(&e))?;
+            let (s, e, name) =
+                logic::parse_insert(&text, now, ctx.config.day_cutoff).map_err(|e| err(&e))?;
             review::service::insert(ctx, s, e, name).map_err(|e| err(&e))?;
             Ok("inserted (u to undo)".to_owned())
         }

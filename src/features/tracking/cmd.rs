@@ -94,13 +94,13 @@ pub fn status(ctx: &Ctx, status: Option<Status>) {
 
 pub fn take_break(ctx: &mut Ctx, at: Option<&str>, length: Option<&str>) -> Result<(), Error> {
     let at = at
-        .map(|t| logic::parse_clock(t, ctx.clock.now()))
+        .map(|t| logic::parse_past(t, ctx.clock.now(), ctx.config.day_cutoff))
         .transpose()?;
     let length = length.map(logic::parse_duration).transpose()?;
     match service::take_break(ctx, at, length)? {
         Breaked::Started { at, paused } => match paused {
-            Some(t) => println!("break since {} ({} paused)", hhmm(at), t.name),
-            None => println!("break since {}", hhmm(at)),
+            Some(t) => println!("break since {} ({} paused)", when(ctx, at), t.name),
+            None => println!("break since {}", when(ctx, at)),
         },
         Breaked::Ended {
             resumed, length, ..
@@ -109,7 +109,7 @@ pub fn take_break(ctx: &mut Ctx, at: Option<&str>, length: Option<&str>) -> Resu
             None => println!("break ended after {}", format_elapsed(length)),
         },
         Breaked::Recorded { start, end } => {
-            println!("break {}-{} recorded", hhmm(start), hhmm(end));
+            println!("break {}-{} recorded", when(ctx, start), hhmm(end));
         }
     }
     Ok(())
@@ -118,10 +118,10 @@ pub fn take_break(ctx: &mut Ctx, at: Option<&str>, length: Option<&str>) -> Resu
 /// Prints only the time: note text is never echoed.
 pub fn note(ctx: &mut Ctx, at: Option<&str>, text: &str) -> Result<(), Error> {
     let at = at
-        .map(|t| logic::parse_clock(t, ctx.clock.now()))
+        .map(|t| logic::parse_past(t, ctx.clock.now(), ctx.config.day_cutoff))
         .transpose()?;
     let at = service::note(ctx, at, text)?;
-    println!("noted {}", hhmm(at));
+    println!("noted {}", when(ctx, at));
     Ok(())
 }
 

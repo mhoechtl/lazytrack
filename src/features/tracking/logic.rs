@@ -209,6 +209,16 @@ pub fn parse_clock(text: &str, now: Instant) -> Result<Instant, Error> {
 /// [`parse_clock`], which silently wraps 24 hours. Like `parse_clock` it uses `now`'s
 /// fixed offset, so on a DST switch night a time across the switch is off by the shift.
 pub fn parse_start_at(text: &str, now: Instant, cutoff: Cutoff) -> Result<Instant, Error> {
+    parse_past(text, now, cutoff).map_err(|e| match e {
+        Error::TimeFuture => Error::StartFuture,
+        e => e,
+    })
+}
+
+/// `HH:MM` in the past, by the [`parse_start_at`] rule: later than now is yesterday
+/// only before the day cutoff, else [`Error::TimeFuture`]; before the previous
+/// tracking day began is [`Error::StartTooEarly`].
+pub fn parse_past(text: &str, now: Instant, cutoff: Cutoff) -> Result<Instant, Error> {
     let time = parse_hm(text)?;
     let local = now.offset.to_datetime(now.utc);
     let mut utc = now.offset.to_timestamp(local.date().to_datetime(time))?;
@@ -219,7 +229,10 @@ pub fn parse_start_at(text: &str, now: Instant, cutoff: Cutoff) -> Result<Instan
         utc,
         offset: now.offset,
     };
-    check_start_at(at, now, cutoff)?;
+    check_start_at(at, now, cutoff).map_err(|e| match e {
+        Error::StartFuture => Error::TimeFuture,
+        e => e,
+    })?;
     Ok(at)
 }
 
@@ -238,9 +251,13 @@ pub fn check_start_at(at: Instant, now: Instant, cutoff: Cutoff) -> Result<(), E
     Ok(())
 }
 
-/// `HH:MM-HH:MM topic` for an inserted past entry: the range (start as [`parse_clock`],
+/// `HH:MM-HH:MM topic` for an inserted past entry: the range (start as [`parse_past`],
 /// end as [`parse_clock_after`]) and the trimmed topic name.
-pub fn parse_insert(text: &str, now: Instant) -> Result<(Instant, Instant, &str), Error> {
+pub fn parse_insert(
+    text: &str,
+    now: Instant,
+    cutoff: Cutoff,
+) -> Result<(Instant, Instant, &str), Error> {
     let bad = || Error::BadInsert(text.to_owned());
     let (range, name) = text
         .trim()
@@ -251,7 +268,7 @@ pub fn parse_insert(text: &str, now: Instant) -> Result<(Instant, Instant, &str)
     if name.is_empty() {
         return Err(bad());
     }
-    let start = parse_clock(a, now)?;
+    let start = parse_past(a, now, cutoff)?;
     Ok((start, parse_clock_after(b, start, now)?, name))
 }
 
@@ -609,10 +626,32 @@ mod tests {
         ));
     }
 
+    const CUT: Cutoff = crate::core::time::DEFAULT_DAY_CUTOFF;
+
+    #[test]
+    fn past_rejects_a_later_clock_time_after_the_cutoff() {
+        // 10:30 local: 23:00 is not silently yesterday.
+        let now = local("2026-03-10T09:30:00Z");
+        assert!(matches!(
+            parse_past("23:00", now, CUT),
+            Err(Error::TimeFuture)
+        ));
+        assert!(matches!(
+            parse_insert("23:00-23:30 x", now, CUT),
+            Err(Error::TimeFuture)
+        ));
+        // 00:30 local, still yesterday's tracking day: 23:00 is yesterday.
+        let now = local("2026-03-09T23:30:00Z");
+        assert_eq!(
+            parse_past("23:00", now, CUT).unwrap(),
+            local("2026-03-09T22:00:00Z")
+        );
+    }
+
     #[test]
     fn insert_parses_range_and_name() {
         let now = local("2026-03-10T12:00:00Z");
-        let (s, e, n) = parse_insert(" 10:00-11:30  acme web ", now).unwrap();
+        let (s, e, n) = parse_insert(" 10:00-11:30  acme web ", now, CUT).unwrap();
         assert_eq!(
             (s, e, n),
             (
@@ -623,12 +662,12 @@ mod tests {
         );
         for t in ["10:00-11:00", "10:00 acme", "acme"] {
             assert!(
-                matches!(parse_insert(t, now), Err(Error::BadInsert(_))),
+                matches!(parse_insert(t, now, CUT), Err(Error::BadInsert(_))),
                 "{t}"
             );
         }
         assert!(matches!(
-            parse_insert("12:30-14:00 x", local("2026-03-10T12:00:00Z")),
+            parse_insert("12:30-14:00 x", local("2026-03-10T12:00:00Z"), CUT),
             Err(Error::FutureEnd)
         ));
     }
