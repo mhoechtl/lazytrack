@@ -245,6 +245,26 @@ pub fn blocks(allocs: &[Allocation]) -> Vec<Block> {
     out
 }
 
+/// Index of the block that owns a note at `at`: the densest block covering it
+/// (`share_seconds` per wall-clock second), so the timer's block wins over a shared
+/// agent block. Ties go to the earliest index. `None` when no block covers `at`.
+#[must_use]
+pub fn note_owner<'a>(
+    blocks: impl IntoIterator<Item = &'a Block>,
+    at: jiff::Timestamp,
+) -> Option<usize> {
+    let density = |b: &Block| {
+        let len = b.start.utc.duration_until(b.end.utc).as_millis().max(1);
+        i128::from(b.share_seconds) * 1_000_000 / len
+    };
+    blocks
+        .into_iter()
+        .enumerate()
+        .filter(|(_, b)| b.start.utc <= at && at < b.end.utc)
+        .max_by_key(|(i, b)| (density(b), std::cmp::Reverse(*i)))
+        .map(|(i, _)| i)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -653,5 +673,27 @@ mod tests {
             let total: i64 = got.iter().map(|a| a.share_seconds).sum();
             assert_eq!(total, i64::try_from(claimed).unwrap(), "case {case}");
         }
+    }
+
+    fn blk(s: i64, e: i64, share: i64, agent_only: bool) -> Block {
+        Block {
+            day: day_of(i(s), DEFAULT_DAY_CUTOFF),
+            start: i(s),
+            end: i(e),
+            topic: Some(A),
+            share_seconds: share,
+            agent_only,
+        }
+    }
+
+    #[test]
+    fn note_owner_is_densest_covering_block_first_on_tie() {
+        // A shared hour: timer block got 2/3, agent block 1/3.
+        let b = [blk(T, T + H, H / 3, true), blk(T, T + H, 2 * H / 3, false)];
+        assert_eq!(note_owner(&b, i(T + 30 * MIN).utc), Some(1));
+        let tie = [blk(T, T + H, H, false), blk(T, T + H, H, false)];
+        assert_eq!(note_owner(&tie, i(T).utc), Some(0));
+        // End is exclusive; outside every block is None.
+        assert_eq!(note_owner(&b, i(T + H).utc), None);
     }
 }

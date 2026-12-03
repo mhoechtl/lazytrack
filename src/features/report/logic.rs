@@ -7,6 +7,7 @@ use jiff::ToSpan;
 use super::model::{DayReport, Error, Format, Range, TopicTotal};
 use crate::core::time::{Cutoff, Day, day_of};
 use crate::features::attribution::Block;
+use crate::features::attribution::logic::note_owner;
 use crate::features::review::Span;
 use crate::features::tracking::{Note, Slot, Topic};
 
@@ -70,19 +71,10 @@ pub fn day_report(
     };
     let today: Vec<&Block> = blocks.iter().filter(|b| b.day == day).collect();
     // Each note goes to one block: the densest covering it (the timer's, when shared).
-    let density = |b: &Block| {
-        let len = b.start.utc.duration_until(b.end.utc).as_millis().max(1);
-        i128::from(b.share_seconds) * 1_000_000 / len
-    };
-    let owner = |note: &Note| {
-        today
-            .iter()
-            .enumerate()
-            .filter(|(_, b)| b.start.utc <= note.at.utc && note.at.utc < b.end.utc)
-            .max_by_key(|(i, b)| (density(b), std::cmp::Reverse(*i)))
-            .map(|(i, _)| i)
-    };
-    let owners: Vec<Option<usize>> = notes.iter().map(owner).collect();
+    let owners: Vec<Option<usize>> = notes
+        .iter()
+        .map(|n| note_owner(today.iter().copied(), n.at.utc))
+        .collect();
     let mut totals: Vec<(TopicTotal, Vec<&Note>)> = Vec::new();
     let mut agent_only_seconds = 0;
     for (i, b) in today.iter().enumerate() {
