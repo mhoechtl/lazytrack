@@ -274,6 +274,15 @@ fn run_with_stdin(dir: &std::path::Path, args: &[&str], stdin: &str) -> Output {
 #[test]
 fn topic_rename_and_merge_on_yes() {
     let dir = fresh_dir("rename");
+    std::fs::create_dir_all(dir.join("config/lazytrack")).unwrap();
+    // A cutoff ~12h away keeps the test off the day boundary.
+    let ts = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(12);
+    let t = jiff::tz::TimeZone::system().to_offset(ts).to_datetime(ts);
+    std::fs::write(
+        dir.join("config/lazytrack/config.toml"),
+        format!("day_cutoff = \"{:02}:{:02}\"\n", t.hour(), t.minute()),
+    )
+    .unwrap();
     // Blocks need whole seconds to show up in a report.
     let wait = || std::thread::sleep(std::time::Duration::from_millis(1100));
     run(&dir, &["start", "acme"]);

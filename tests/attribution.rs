@@ -27,6 +27,14 @@ fn lazytrack(dir: &Path, args: &[&str], input: &[u8]) -> Output {
     c.wait_with_output().unwrap()
 }
 
+/// A `day_cutoff` line about 12 hours from now, so a test never straddles the day
+/// boundary (the default cutoff falls in the small hours).
+fn far_cutoff() -> String {
+    let ts = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(12);
+    let t = jiff::tz::TimeZone::system().to_offset(ts).to_datetime(ts);
+    format!("day_cutoff = \"{:02}:{:02}\"\n", t.hour(), t.minute())
+}
+
 /// A finished two-minute Claude turn with no topic shows in the report as
 /// unsorted agent-only time, with no manual step.
 #[test]
@@ -35,7 +43,7 @@ fn report_counts_agent_only_turn() {
     std::fs::create_dir_all(dir.join("config/lazytrack")).unwrap();
     std::fs::write(
         dir.join("config/lazytrack/config.toml"),
-        "round_minutes = 0\n",
+        format!("round_minutes = 0\n{}", far_cutoff()),
     )
     .unwrap();
     let transcript = dir.join("t.jsonl");
