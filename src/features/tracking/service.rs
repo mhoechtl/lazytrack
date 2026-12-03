@@ -467,6 +467,8 @@ pub struct TodayRow {
     pub agent: bool,
     pub start: Instant,
     pub end: Option<Instant>,
+    /// Texts of the notes this row owns, oldest first (see `compose::attach_notes`).
+    pub notes: Vec<String>,
 }
 
 /// Everything the Today view shows, read in one go.
@@ -520,6 +522,7 @@ pub fn today(ctx: &Ctx) -> Result<Today, Error> {
             agent: false,
             start: i.start,
             end: i.end,
+            notes: Vec::new(),
         })
         .collect();
     Ok(Today {

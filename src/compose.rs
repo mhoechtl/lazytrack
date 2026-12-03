@@ -9,12 +9,13 @@ use rusqlite::Connection;
 use crate::core::ctx::Ctx;
 use crate::core::db;
 use crate::core::error::Result;
-use crate::core::time::{Day, Instant, day_of};
+use crate::core::time::{Cutoff, Day, Instant, day_of};
 use crate::features::agent::{self, Assignment, Rules, SessionFacts};
 use crate::features::claude;
 use crate::features::matching::{self, Matcher, Subject};
 use crate::features::spool::{self, SpoolLine};
-use crate::features::tracking::Slot;
+use crate::features::tracking::service::TodayRow;
+use crate::features::tracking::{Note, Slot};
 use crate::features::{attribution, report, review};
 
 /// `$HOME`, or empty (then `~` rules match nothing).
@@ -244,6 +245,41 @@ pub fn report(
     report::service::report(ctx, range)
 }
 
+/// Put each note on exactly one Today row. The owner is the report's rule
+/// ([`attribution::logic::note_owner`]) over `day`'s blocks: an agent-only owner sends the
+/// note to its agent row; anything else goes to the non-agent row covering the note
+/// (blocks merge same-topic neighbours, so a block can span several rows). A row covers
+/// `[start, end)`, an open row up to `now`. Notes of other days or covered by no row are
+/// not shown.
+pub fn attach_notes(
+    rows: &mut [TodayRow],
+    blocks: &[attribution::Block],
+    notes: &[Note],
+    day: Day,
+    cutoff: Cutoff,
+    now: Instant,
+) {
+    let blocks: Vec<&attribution::Block> = blocks.iter().filter(|b| b.day == day).collect();
+    let mut sorted: Vec<&Note> = notes
+        .iter()
+        .filter(|n| day_of(n.at, cutoff) == day)
+        .collect();
+    sorted.sort_by_key(|n| (n.at.utc, n.seq));
+    for n in sorted {
+        let at = n.at.utc;
+        let owner = attribution::logic::note_owner(blocks.iter().copied(), at)
+            .and_then(|i| blocks.get(i))
+            .filter(|b| b.agent_only);
+        let row = rows.iter_mut().find(|r| match owner {
+            Some(b) => r.agent && r.start.utc == b.start.utc,
+            None => !r.agent && r.start.utc <= at && at < r.end.unwrap_or(now).utc,
+        });
+        if let Some(r) = row {
+            r.notes.push(n.text.clone());
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -451,5 +487,94 @@ mod tests {
         assert_eq!(totals.len(), 1);
         assert_eq!(totals[0].0, "Acme");
         assert_eq!(rep[0].tracked_seconds, 60 * 60);
+    }
+
+    fn row(s: i64, e: Option<i64>, agent: bool) -> TodayRow {
+        TodayRow {
+            what: None,
+            agent,
+            start: at(s),
+            end: e.map(at),
+            notes: vec![],
+        }
+    }
+
+    fn blk(s: i64, e: i64, share_min: i64, agent_only: bool) -> attribution::Block {
+        attribution::Block {
+            day: day_of(at(s), Config::default().day_cutoff),
+            start: at(s),
+            end: at(e),
+            topic: Some(1),
+            share_seconds: share_min * 60,
+            agent_only,
+        }
+    }
+
+    fn note(seq: i64, ms: i64, text: &str) -> Note {
+        Note {
+            seq,
+            at: at(ms),
+            text: text.to_owned(),
+        }
+    }
+
+    fn attach(rows: &mut [TodayRow], blocks: &[attribution::Block], notes: &[Note], now: i64) {
+        let cutoff = Config::default().day_cutoff;
+        attach_notes(rows, blocks, notes, day_of(at(T), cutoff), cutoff, at(now));
+    }
+
+    fn got(rows: &[TodayRow]) -> Vec<Vec<&str>> {
+        rows.iter()
+            .map(|r| r.notes.iter().map(String::as_str).collect())
+            .collect()
+    }
+
+    /// Acceptance: a note lands on the row covering it and nowhere else, also when one
+    /// same-topic block spans two rows.
+    #[test]
+    fn note_lands_on_the_one_covering_row() {
+        let mut rows = [
+            row(T, Some(T + 60 * MIN), false),
+            row(T + 60 * MIN, Some(T + 120 * MIN), false),
+        ];
+        let blocks = [blk(T, T + 120 * MIN, 120, false)];
+        let notes = [note(2, T + 90 * MIN, "b"), note(1, T + 30 * MIN, "a")];
+        attach(&mut rows, &blocks, &notes, T + 200 * MIN);
+        assert_eq!(got(&rows), vec![vec!["a"], vec!["b"]]);
+    }
+
+    /// Overlap: an agent-only block during a break owns the note; with a timer present the
+    /// denser timer block wins, like the report.
+    #[test]
+    fn overlapping_agent_row_gets_the_note_only_when_it_owns_it() {
+        // 10:00-11:00 break row, agent-only block 10:00-11:00; then timer 11:00-12:00 shared.
+        let mut rows = [
+            row(T, Some(T + 60 * MIN), false),
+            row(T, Some(T + 60 * MIN), true),
+            row(T + 60 * MIN, Some(T + 120 * MIN), false),
+        ];
+        let blocks = [
+            blk(T, T + 60 * MIN, 60, true),
+            blk(T + 60 * MIN, T + 120 * MIN, 40, false),
+            blk(T + 60 * MIN, T + 120 * MIN, 20, false),
+        ];
+        let notes = [
+            note(1, T + 30 * MIN, "agent"),
+            note(2, T + 90 * MIN, "timer"),
+        ];
+        attach(&mut rows, &blocks, &notes, T + 200 * MIN);
+        assert_eq!(got(&rows), vec![vec![], vec!["agent"], vec!["timer"]]);
+    }
+
+    #[test]
+    fn running_tail_counts_and_other_days_do_not() {
+        let mut rows = [row(T, None, false)];
+        // No block yet for the running tail; a note a day earlier is dropped.
+        let notes = [
+            note(1, T + 10 * MIN, "now"),
+            note(2, T - 24 * 60 * MIN, "old"),
+        ];
+        attach(&mut rows, &[], &notes, T + 20 * MIN);
+        assert_eq!(got(&rows), vec![vec!["now"]]);
     }
 }

@@ -831,6 +831,7 @@ mod tests {
                     agent: false,
                     start: at(i * 1000),
                     end: Some(at(i * 1000 + 500)),
+                    notes: vec![],
                 }
             })
             .collect();

@@ -267,6 +267,7 @@ fn load_today(ctx: &Ctx) -> Result<service::Today, String> {
             agent: false,
             start: s.start,
             end: Some(s.end),
+            notes: Vec::new(),
         })
         .collect();
     // Agent-only blocks sit next to the breaks they overlap.
@@ -277,6 +278,7 @@ fn load_today(ctx: &Ctx) -> Result<service::Today, String> {
         agent: true,
         start: b.start,
         end: Some(b.end),
+        notes: Vec::new(),
     }));
     rows.sort_by_key(|r| (r.start.utc, r.agent));
     if running
@@ -285,6 +287,8 @@ fn load_today(ctx: &Ctx) -> Result<service::Today, String> {
     {
         last.end = None;
     }
+    let notes = service::notes(ctx.db.conn()).map_err(|e| e.to_string())?;
+    compose::attach_notes(&mut rows, &blocks, &notes, day, cutoff, today.now);
     today.rows = rows;
     Ok(today)
 }
