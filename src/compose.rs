@@ -69,13 +69,24 @@ pub fn drain_scrub<'a>(r: &'a Rules<'a>) -> impl Fn(&str, &mut SpoolLine) -> Opt
     }
 }
 
-/// Hook step: the redact rule for `cwd`, from a read-only DB. Any failure is `None`;
-/// the drain redacts again before anything is stored.
+/// Redact rule id the hook writes when it cannot read the rules of an existing DB.
+pub const UNKNOWN_RULE: i64 = 0;
+
+/// Hook step: the redact rule for `cwd`, from a read-only DB. No DB file yet means no
+/// rules (`None`). A DB that exists but cannot be read (refused schema, unreadable
+/// rules) fails closed: the event is spooled redacted under [`UNKNOWN_RULE`].
 #[must_use]
 pub fn hook_redact(cli_db: Option<&Path>, cwd: &str) -> Option<i64> {
     let path = db::resolve_path(cli_db).ok()?;
-    let d = db::open_read_only(&path).ok()?;
-    let m = matching::service::load_redact(d.conn(), &home()).ok()?;
+    if !path.exists() {
+        return None;
+    }
+    let Ok(d) = db::open_read_only(&path) else {
+        return Some(UNKNOWN_RULE);
+    };
+    let Ok(m) = matching::service::load_redact(d.conn(), &home()) else {
+        return Some(UNKNOWN_RULE);
+    };
     m.privacy(&Subject {
         cwd,
         ..Subject::default()
@@ -294,6 +305,20 @@ mod tests {
     use crate::core::db::open_in_memory;
     use crate::core::time::FixedClock;
     use crate::features::tracking;
+
+    #[test]
+    fn hook_redact_fails_closed_on_a_refused_db() {
+        let dir = std::env::temp_dir().join(format!("lt-redact-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("lazytrack.db");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("CREATE TABLE events(id INTEGER)")
+            .unwrap();
+        assert_eq!(hook_redact(Some(&path), "/work"), Some(UNKNOWN_RULE));
+        assert_eq!(hook_redact(Some(&dir.join("missing.db")), "/work"), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// 2026-03-10 10:00 UTC, in ms.
     const T: i64 = 1_773_136_800_000;
