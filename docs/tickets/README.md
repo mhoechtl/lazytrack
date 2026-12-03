@@ -52,7 +52,7 @@ Sizes: S = up to half a day, M = about a day, L = two to three days. Split an L 
 ## P7 Polish
 
 - [x] [24 `/track` slash command](24-track-command.md) · S
-- [ ] [25 Start at a past time and insert a past entry](25-start-at-insert.md) · M
+- [x] [25 Start at a past time and insert a past entry](25-start-at-insert.md) · M
 - [x] [26 Rename a topic](26-rename-topic.md) · S
 - [x] [27 Notes shown inline in Today](27-inline-notes.md) · S
 - [ ] [31 Agent report and cleanup: `/track-report`, `lazytrack propose`](31-agent-report.md) · L
