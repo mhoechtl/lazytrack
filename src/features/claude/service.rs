@@ -299,7 +299,7 @@ fn rebuild(
             if e.redact_rule.is_none()
                 && let Ok(Value::Object(m)) = serde_json::from_str::<Value>(&row.data_json)
             {
-                store::rewrite_redacted(conn, AGENT, row.id, &logic::redact_data(&m), rule)?;
+                store::rewrite_redacted(conn, row.id, &logic::redact_data(&m), rule)?;
             }
         }
         s.cwd = String::new();
@@ -342,7 +342,7 @@ pub fn scrub(conn: &Connection, rules: &Rules<'_>) -> Result<usize> {
     let mut sessions = BTreeSet::new();
     for row in store::unredacted_events(conn, AGENT)? {
         if let Some((json, rule)) = redact_event(&row.data_json, rules, &remote_of) {
-            store::rewrite_redacted(conn, AGENT, row.id, &json, rule)?;
+            store::rewrite_redacted(conn, row.id, &json, rule)?;
             if let Some((id, _)) = parse(&row) {
                 sessions.insert(id);
             }

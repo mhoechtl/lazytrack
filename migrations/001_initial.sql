@@ -18,7 +18,7 @@ CREATE TABLE events (
   stream         TEXT,                         -- sub-stream of a source, e.g. agent session id
   data_json      TEXT NOT NULL DEFAULT '{}',   -- raw activity: never exported
   text_state     INTEGER NOT NULL DEFAULT 0 CHECK (text_state IN (0, 1, 2)),  -- 0 as captured, 1 redacted, 2 expired
-  redact_rule_id INTEGER,
+  redact_rule_id INTEGER,                      -- no FK: kept after the rule is deleted
   dedup          INTEGER NOT NULL              -- hash of source, kind, data_json (src/core/hash.rs)
 ) STRICT;
 CREATE UNIQUE INDEX events_dedup ON events(source, ts, kind, dedup);
@@ -113,6 +113,8 @@ CREATE INDEX agent_turns_start ON agent_turns(start_ts);
 CREATE INDEX agent_turns_session ON agent_turns(agent, session_id);
 
 -- Derived per session; title, cwd, branch and git_remote are raw activity: never exported.
+-- topic_id, rule_id and redact_rule_id have no FK: rebuilt on every ingest, and a rule
+-- or topic may be gone by then (a redacted session keeps its rule id forever).
 CREATE TABLE agent_sessions (
   agent          TEXT NOT NULL,
   session_id     TEXT NOT NULL,

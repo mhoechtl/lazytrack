@@ -41,7 +41,7 @@ pub struct RangeOverride {
     pub start: Instant,
     pub end: Instant,
     pub action: OverrideAction,
-    /// `(created_at ms, id)`: lower applies first, so later edits win.
+    /// `(batch id, id)`: lower applies first, so later edits win.
     pub order: (i64, i64),
 }
 

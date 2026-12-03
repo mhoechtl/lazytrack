@@ -1,4 +1,5 @@
-//! `lazytrack event <source>`: silent, never fails, never touches the DB.
+//! `lazytrack event <source>`: silent for known sources, never fails, never touches the DB.
+#![allow(clippy::print_stdout, clippy::print_stderr)]
 
 use std::io::Read;
 
@@ -10,9 +11,11 @@ use crate::core::time::{Clock, SystemClock};
 const MAX_INPUT_BYTES: u64 = 1024 * 1024;
 
 /// Append stdin JSON to the spool. Every error is swallowed: hooks must never break.
-/// An unregistered source writes nothing and still exits 0.
+/// An unregistered source writes nothing, says so in one stderr line (the source
+/// name only), and still exits 0.
 pub fn event(source: &str, sources: &[Source]) {
     if logic::registered(sources, source).is_none() {
+        eprintln!("lazytrack: unknown event source `{source}`; nothing recorded");
         return;
     }
     let Some(input) = read_stdin(MAX_INPUT_BYTES) else {

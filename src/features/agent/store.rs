@@ -83,17 +83,15 @@ pub fn unredacted_events(conn: &Connection, agent: Agent) -> Result<Vec<EventRow
 
 /// Replace one event's data with its redacted form. When an identical redacted row
 /// already exists (the dedup index), this row is deleted instead: both said the same.
-pub fn rewrite_redacted(
-    conn: &Connection,
-    agent: Agent,
-    id: i64,
-    data_json: &str,
-    rule_id: i64,
-) -> Result<()> {
-    let kind: Option<String> = conn
-        .query_row("SELECT kind FROM events WHERE id = ?1", [id], |r| r.get(0))
+pub fn rewrite_redacted(conn: &Connection, id: i64, data_json: &str, rule_id: i64) -> Result<()> {
+    let row: Option<(String, String)> = conn
+        .query_row("SELECT source, kind FROM events WHERE id = ?1", [id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
         .optional()?;
-    let Some(kind) = kind else { return Ok(()) };
+    let Some((source, kind)) = row else {
+        return Ok(());
+    };
     // A hash of a short title can be confirmed by guessing: rehash the redacted form.
     let r = conn.execute(
         "UPDATE events SET data_json = ?2, text_state = 1, dedup = ?3, redact_rule_id = ?4
@@ -101,14 +99,14 @@ pub fn rewrite_redacted(
         params![
             id,
             data_json,
-            event_dedup(agent.as_str(), &kind, data_json),
+            event_dedup(&source, &kind, data_json),
             rule_id
         ],
     );
     match r {
         Ok(_) => Ok(()),
         Err(rusqlite::Error::SqliteFailure(e, _))
-            if e.code == rusqlite::ErrorCode::ConstraintViolation =>
+            if e.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE =>
         {
             conn.execute("DELETE FROM events WHERE id = ?1", params![id])?;
             Ok(())
@@ -424,7 +422,7 @@ mod tests {
         };
         let a = put(r#"{"title":"secret a"}"#);
         let b = put(r#"{"title":"secret b"}"#);
-        rewrite_redacted(c, Agent::Claude, a, "{}", 9).unwrap();
+        rewrite_redacted(c, a, "{}", 9).unwrap();
         let row: (i64, i64, Option<i64>) = c
             .query_row(
                 "SELECT dedup, text_state, redact_rule_id FROM events WHERE id = ?1",
@@ -433,7 +431,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(row, (event_dedup("claude", "Stop", "{}"), 1, Some(9)));
-        rewrite_redacted(c, Agent::Claude, b, "{}", 9).unwrap();
+        rewrite_redacted(c, b, "{}", 9).unwrap();
         let n: i64 = c
             .query_row("SELECT count(*) FROM events", [], |r| r.get(0))
             .unwrap();

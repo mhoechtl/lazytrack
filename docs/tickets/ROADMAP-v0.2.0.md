@@ -125,7 +125,7 @@ Gotchas:
 - **Status today shows only the timer** (`src/features/tracking/cmd.rs:47-66`). Status already drains the spool first (`src/main.rs:33-67`), so the last Claude event time is fresh.
 - **Hot path test:** the read-only open has a short busy timeout (`READ_ONLY_BUSY_TIMEOUT` in `src/core/db.rs`). Time a cold start with a missing DB and a locked DB as the ticket says.
 - **Manifest version:** `claude-plugin/.claude-plugin/plugin.json` has no `version` field yet. Add it and the check task in `mise.toml`, next to the existing `rust-version` task.
-- **Unknown sources are dropped silently** (ticket 23): `lazytrack event <unknown>` writes nothing and exits 0. A newer plugin sending a source an older binary does not register loses events without a trace, so the hook-version check must cover a newer plugin against an older binary.
+- **Unknown sources are dropped** (ticket 23, D18): `lazytrack event <unknown>` writes nothing, prints one stderr line and exits 0. A newer plugin sending a source an older binary does not register loses those events, so the hook-version check must cover a newer plugin against an older binary.
 - No `shellcheck` on this machine. If the plan wants it, pin it via mise (toolchain.md) and log the decision; otherwise keep the wrapper small and test it from `cargo test`.
 
 ### 4.4 Ticket 24: `/track` slash command
@@ -283,6 +283,7 @@ Entries D1–D9 were made while writing this roadmap. The workflow agent appends
 | D15 | 2026-12-03 | 23 | `UNIQUE(agent, session_id, start_ts)` on turns | Options: add / plain index. Chosen: plain index | Turns are replaced per session in one call; the constraint could only abort ingest on an unverified hook/transcript collision. Addable later as an index | mediator |
 | D16 | 2026-12-03 | 23 | `cwd` nullability; cwd/branch on turns | Options: nullable vs `''` sentinel; keep vs drop on turns. Chosen: `agent_sessions.cwd` nullable; drop `cwd`, `branch` from `agent_turns` | NOT NULL→nullable is a copy later; turn copies duplicate raw text with no extra information (rule 2). Read via the session join | mediator |
 | D17 | 2026-12-03 | 23 | `notes.origin` column from the review | Options: keep with default `user` / drop. Chosen: drop | No v0.2.0 code reads it; agent-authored notes arrive with 31 as an additive nullable column | driver (plan review) |
+| D18 | 2026-12-03 | 23 | Spool files of unknown sources and a typo'd `event <source>` | Options: (a) status names the spool dir; (b) drain deletes unregistered files after the rotation grace; (c) `event <unknown>` prints one stderr line, exits 0; (d) leave as is. Chosen: (b) + (c) | (b) is the only option with no user step and removes possibly raw third-party text from disk; the status line becomes transient. (c) makes a typo findable at no cost; the line names only the source, never payload | mediator |
 
 ## Context: Fable DB review
 

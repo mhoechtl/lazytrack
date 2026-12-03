@@ -101,7 +101,13 @@ fn drain_with(
     names.sort();
     for name in names {
         let Some(reg) = logic::source_of(&name).and_then(|s| logic::registered(sources, s)) else {
-            stats.unknown += 1;
+            // Never stored; may hold raw text. Kept only through the rotation grace.
+            let path = dir.join(&name);
+            match fs::metadata(&path) {
+                Ok(meta) if older_than(&meta, now, opts.rot_grace) => fs::remove_file(&path)?,
+                Ok(_) => stats.unknown += 1,
+                Err(_) => {}
+            }
             continue;
         };
         let s = drain_file(conn, reg, dir, &name, now, scrub, opts)?;
@@ -218,13 +224,21 @@ mod tests {
     }];
 
     #[test]
-    fn unregistered_source_is_counted_and_left_on_disk() {
+    fn unregistered_source_is_counted_then_deleted_after_grace() {
         let d = temp("unknown");
         append(&d, "stranger", &line(1)).unwrap();
         let mut db = db::open_in_memory().unwrap();
         let s = drain(db.conn_mut(), TEST_SOURCES, &d, t0(), NO_SCRUB).unwrap();
         assert_eq!((s.inserted, s.unknown), (0, 1));
         assert!(d.join("stranger.jsonl").exists());
+        let later = t0()
+            + jiff::SignedDuration::from_secs(i64::try_from(ROT_GRACE.as_secs()).unwrap() + 60);
+        let s = drain(db.conn_mut(), TEST_SOURCES, &d, later, NO_SCRUB).unwrap();
+        assert_eq!(s.unknown, 0);
+        assert!(
+            !d.join("stranger.jsonl").exists(),
+            "deleted after the grace"
+        );
         fs::remove_dir_all(&d).unwrap();
     }
 

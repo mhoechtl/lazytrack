@@ -72,6 +72,9 @@ pub fn resolve_path(cli_db: Option<&Path>) -> Result<PathBuf> {
 pub fn open(path: &Path) -> Result<Db> {
     if fs::metadata(path).is_ok_and(|m| m.len() > 0) {
         // Plain read-only: it never checkpoints, so the file and its -wal stay as they are.
+        // With a -wal present SQLite may create or update -shm (the shared index, no
+        // data); `immutable=1` would avoid that but ignores the -wal, where a dev DB
+        // keeps most of its rows.
         let probe = Connection::open_with_flags(
             path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -91,7 +94,11 @@ pub fn open(path: &Path) -> Result<Db> {
         .mode(0o600)
         .open(path)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    finish(Connection::open(path)?)
+    let conn = Connection::open(path)?;
+    // Again on the real connection, before the WAL pragma writes: another process may
+    // have replaced the file since the probe.
+    check_schema(&conn, path, false)?;
+    finish(conn)
 }
 
 /// Open an existing database read-only, without migrating or creating it. For the
@@ -402,8 +409,18 @@ mod tests {
         drop(dev_db(&path, false));
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
         let before = snapshot(&path);
+        let list = || {
+            let mut v: Vec<_> = fs::read_dir(&base)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            v.sort();
+            v
+        };
+        let files = list();
         assert!(matches!(open(&path), Err(Error::PreRelease(p)) if p == path));
         assert_eq!(snapshot(&path), before);
+        assert_eq!(list(), files);
         assert!(!sidecar(&path, "-wal").exists());
         assert!(!sidecar(&path, "-shm").exists());
         fs::remove_dir_all(&base).unwrap();
@@ -560,7 +577,8 @@ mod tests {
         let mut found: Vec<(String, String)> = c
             .prepare(
                 "SELECT m.name, p.name FROM sqlite_master m, pragma_table_info(m.name) p
-                 WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite_%' AND p.type = 'TEXT'",
+                 WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite_%'
+                   AND p.type IN ('TEXT', 'ANY', 'BLOB')",
             )
             .unwrap()
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))

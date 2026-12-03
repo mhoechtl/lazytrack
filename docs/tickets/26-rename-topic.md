@@ -7,7 +7,7 @@
 ## Scope
 
 - `lazytrack topic rename OLD NEW` and a TUI key on the topic picker.
-- One `UPDATE topics SET project`; history follows because entries reference the id.
+- One `UPDATE topics SET name`; history follows because entries reference the id.
 - NEW equal to an existing topic (case-insensitive) offers a merge: all references move to the existing id, the old topic becomes inactive.
 
 ## Out of scope

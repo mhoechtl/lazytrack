@@ -122,10 +122,16 @@ fn event_is_silent_and_never_fails() {
 fn unknown_source_writes_nothing_and_status_counts_foreign_files() {
     let dir = fresh_dir("unknown");
     let data = dir.join("data");
-    let out = spawn_source(&dir, &data, "stranger", br#"{"a":1}"#)
+    let out = spawn_source(&dir, &data, "stranger", br#"{"a":"LTMARKER"}"#)
         .wait_with_output()
         .unwrap();
-    assert_silent_ok(&out);
+    assert!(out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(err.lines().count(), 1, "{err}");
+    assert!(
+        err.contains("stranger") && !err.contains("LTMARKER"),
+        "{err}"
+    );
     let spool = data.join("lazytrack/spool");
     assert!(!spool.join("stranger.jsonl").exists());
     std::fs::create_dir_all(&spool).unwrap();
