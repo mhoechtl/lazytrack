@@ -29,7 +29,7 @@ Sizes: S = up to half a day, M = about a day, L = two to three days. Split an L 
 ## P3 Hyprland watcher
 
 - [ ] [11 Spike: native watcher vs awatcher](11-watcher-spike.md) · M
-- [ ] [12 `lt watch`: focus events and service](12-watch-focus.md) · L
+- [ ] [12 `lazytrack watch`: focus events and service](12-watch-focus.md) · L
 - [ ] [13 Idle, lock, sleep and detected breaks](13-watch-idle.md) · M
 - [ ] [14 Window rules: priority, inheritance, fallback](14-window-rules.md) · M
 - [ ] [15 Inbox: one-key sorting and rule creation](15-inbox.md) · L
@@ -43,7 +43,7 @@ Sizes: S = up to half a day, M = about a day, L = two to three days. Split an L 
 
 ## P5 Setup
 
-- [ ] [20 `lt setup`, `lt doctor`, first-terminal line](20-setup-doctor.md) · M
+- [ ] [20 `lazytrack setup`, `lazytrack doctor`, first-terminal line](20-setup-doctor.md) · M
 
 ## P6 Product feedback
 

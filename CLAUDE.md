@@ -1,6 +1,6 @@
 # lazytrack
 
-Terminal time tracker in Rust. Binary: `lt`. Design: `lazy-track-design.md`. Tickets: `docs/tickets/`.
+Terminal time tracker in Rust. Binary: `lazytrack`. Design: `lazy-track-design.md`. Tickets: `docs/tickets/`.
 
 ## The one rule
 

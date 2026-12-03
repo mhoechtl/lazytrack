@@ -1,4 +1,4 @@
-# 12 `lt watch`: focus events and service · L
+# 12 `lazytrack watch`: focus events and service · L
 
 **Goal:** a background service records which window is focused, exactly when it changes, with private windows redacted before anything is written.
 
@@ -6,7 +6,7 @@
 
 ## Scope
 
-- Feature `watch`. `lt watch` is a long-running foreground process meant for a systemd user unit (unit file shipped in the repo; installing it is ticket 20).
+- Feature `watch`. `lazytrack watch` is a long-running foreground process meant for a systemd user unit (unit file shipped in the repo; installing it is ticket 20).
 - Own tolerant socket2 parser (no `hyprland` crate): `activewindow>>CLASS,TITLE` split on the first comma, `activewindowv2>>ADDR`, `windowtitlev2>>ADDR,TITLE` filtered to the focused address, `workspacev2`. Unknown events are ignored.
 - One `hyprctl activewindow -j` at start and after every reconnect.
 - Reconnect with backoff; on reconnect rescan `$XDG_RUNTIME_DIR/hypr/` for the live instance instead of trusting the environment variable.
@@ -25,7 +25,7 @@ Idle/lock/sleep (ticket 13). Turning focus into topics (ticket 14).
 ## Acceptance
 
 - A workday of focus changes is recorded with no interval overlap and no gap other than explicit ones.
-- Restarting Hyprland while `lt watch` runs resumes capture within seconds without restarting the service.
+- Restarting Hyprland while `lazytrack watch` runs resumes capture within seconds without restarting the service.
 - A window matching a redact rule leaves no title or class in the DB file.
 - Steady-state CPU is negligible (event-driven, no polling loop besides the one-minute tick).
 

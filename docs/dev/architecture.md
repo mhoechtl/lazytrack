@@ -24,7 +24,7 @@ src/
     review/          # inbox, overrides, approve
     report/          # day/week totals, Markdown/CSV
     export/          # Tracker trait, project sync, aggregation, outbox; trackers/toggl.rs
-    setup/           # lt setup, lt doctor
+    setup/           # lazytrack setup, lazytrack doctor
   tui/               # app shell, layout, key routing, theme
 migrations/          # NNN_name.sql
 claude-plugin/       # hooks.json

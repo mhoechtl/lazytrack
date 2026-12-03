@@ -8,7 +8,7 @@
 
 These hold for this ticket and for every later change to usage counting. A change that weakens one needs an explicit decision recorded in the design doc, not just a code review.
 
-1. **Off by default.** One config key turns it on. No prompt in `lt setup`, on startup or anywhere else, because a prompt would add a step and break the one rule.
+1. **Off by default.** One config key turns it on. No prompt in `lazytrack setup`, on startup or anywhere else, because a prompt would add a step and break the one rule.
 2. **Local only.** No network code in the feature. Sharing is a separate future ticket that needs its own explicit opt-in, a preview of the exact payload, and a versioned consent (re-ask when the schema grows).
 3. **Count features, never content.** Event names are `&'static str` from a fixed list. Never build a name with `format!` or from user input.
 4. **Never record:** topic names, note text or length, rule patterns, cwd, repo, branch, session ids, durations, `--at` or `--for` values, time of day, number of topics, or error messages. Record only the error class.

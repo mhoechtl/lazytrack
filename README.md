@@ -32,19 +32,21 @@ You need Rust at the version set by `rust-version` in [`Cargo.toml`](Cargo.toml)
 cargo install --locked --git https://github.com/mhoechtl/lazytrack
 ```
 
-This puts `lt` in `~/.cargo/bin`. Run the same command again to update.
+This puts `lazytrack` in `~/.cargo/bin`. Run the same command again to update.
+
+Upgrading from a build named `lt`: `cargo install` does not remove `~/.cargo/bin/lt`. Until the installer offers the `lt` alias (ticket 30), that old file keeps running old code, and an old Claude plugin hook keeps calling it. Delete it with `rm ~/.cargo/bin/lt` and update the plugin.
 
 ## Usage
 
-`lt` with no command opens the TUI. `lt --help` lists the commands; the common ones:
+`lazytrack` with no command opens the TUI. `lazytrack --help` lists the commands; the common ones:
 
 ```sh
-lt start acme      # start or switch the timer; no topic resumes the last one
-lt break           # start or end a break
-lt note "call"     # attach a note to now
-lt stop
-lt status
-lt report week     # totals per day; --help for formats and ranges
+lazytrack start acme      # start or switch the timer; no topic resumes the last one
+lazytrack break           # start or end a break
+lazytrack note "call"     # attach a note to now
+lazytrack stop
+lazytrack status
+lazytrack report week     # totals per day; --help for formats and ranges
 ```
 
 `--db PATH` uses another database file.
@@ -70,7 +72,7 @@ mise install
 cargo build
 ```
 
-The debug binary is `target/debug/lt`; `cargo run -- <args>` runs it. After `mise install`, run once:
+The debug binary is `target/debug/lazytrack`; `cargo run -- <args>` runs it. After `mise install`, run once:
 
 ```sh
 mise run install-hooks

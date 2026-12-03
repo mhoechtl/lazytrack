@@ -8,7 +8,7 @@
 
 ## Versioning
 
-[SemVer](https://semver.org) `MAJOR.MINOR.PATCH`. The only source of the version is `version` in [`Cargo.toml`](../../Cargo.toml); `lt --version` reads it at build time.
+[SemVer](https://semver.org) `MAJOR.MINOR.PATCH`. The only source of the version is `version` in [`Cargo.toml`](../../Cargo.toml); `lazytrack --version` reads it at build time.
 
 | Bump | When | Commits that cause it |
 |---|---|---|

@@ -26,7 +26,7 @@ Return-from-away notifications. Calendar.
 - Leaving the keyboard for 20 min with a video playing produces a detected break.
 - Suspending the laptop overnight does not attribute the night to the last focused window.
 - Pressing `b` at 12:00 and returning at 12:40 without pressing `b` again ends the break at first input and records one 40 min break.
-- Killing `lt watch` for 10 minutes shows a sensor gap, not a break.
+- Killing `lazytrack watch` for 10 minutes shows a sensor gap, not a break.
 
 ## Tests worth keeping after prune
 

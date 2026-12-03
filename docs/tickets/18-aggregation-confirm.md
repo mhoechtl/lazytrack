@@ -16,7 +16,7 @@
 - Description: the notes that fall inside the entry, joined; otherwise empty. Editable on the confirm screen. Titles are never a source.
 - Weekly confirm screen (Week tab): per day, entries with topic, duration, description; flagged items (auto-resolved, fallback, agent-only) highlighted; `e` edit description, `Enter` on a flagged item to accept, `A` approve the week.
 - A footer shows how many entries will be sent and, from the quota, roughly how long the export will take.
-- With no tracker configured, `A` just approves and `lt report` is the export.
+- With no tracker configured, `A` just approves and `lazytrack report` is the export.
 
 ## Out of scope
 

@@ -19,7 +19,7 @@ Planned for V1. Versions are pinned when each is first added; a crate is not add
 | `rusqlite` (bundled) | 02 | embedded SQL database |
 | `serde` | 02 | derive for config and rules (`toml`) |
 | `serde_json` | 07 | JSONL spool, hook input |
-| `toml` | 02 | config and rules file (the `display` feature writes the `lt rules edit` file) |
+| `toml` | 02 | config and rules file (the `display` feature writes the `lazytrack rules edit` file) |
 | `jiff` | 02 | local time, UTC offsets, DST; std has no time zones |
 | `clap` (derive) | 02 | ~15 subcommands with help; hand-rolled parsing would be more code than logic |
 | `ratatui`, `crossterm` | 05 | terminal UI |
