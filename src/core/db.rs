@@ -503,4 +503,93 @@ mod tests {
             .is_err()
         );
     }
+
+    /// What a TEXT column may hold. Agent-facing output may read `Struct` and `Label`
+    /// columns only; `Raw` is activity that never leaves the machine.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Class {
+        /// Ids, enums, dates: no user or activity text.
+        Struct,
+        /// Text the user typed on purpose and expects to export.
+        Label,
+        /// Captured activity: titles, paths, branches, remotes, patterns.
+        Raw,
+    }
+
+    /// Every TEXT column of the schema. A new TEXT column fails the test below until
+    /// it is classified here. `events.stream` is Raw although it holds a session id
+    /// today: later sources put a shell tty or a window address there. The
+    /// `session_id` columns only ever hold an agent's opaque id, so they are Struct.
+    const TEXT_COLUMNS: &[(&str, &str, Class)] = &[
+        ("events", "boot_id", Class::Struct),
+        ("events", "source", Class::Struct),
+        ("events", "kind", Class::Struct),
+        ("events", "stream", Class::Raw),
+        ("events", "data_json", Class::Raw),
+        ("topics", "name", Class::Label),
+        ("topics", "client", Class::Label),
+        ("manual_events", "kind", Class::Struct),
+        ("notes", "text", Class::Label),
+        ("spool_offsets", "file", Class::Struct),
+        ("rules", "kind", Class::Struct),
+        ("rules", "pattern", Class::Raw),
+        ("overrides", "action", Class::Struct),
+        ("agent_turns", "agent", Class::Struct),
+        ("agent_turns", "session_id", Class::Struct),
+        ("agent_turns", "source", Class::Struct),
+        ("agent_sessions", "agent", Class::Struct),
+        ("agent_sessions", "session_id", Class::Struct),
+        ("agent_sessions", "cwd", Class::Raw),
+        ("agent_sessions", "branch", Class::Raw),
+        ("agent_sessions", "git_remote", Class::Raw),
+        ("agent_sessions", "title", Class::Raw),
+        ("agent_session_topics", "agent", Class::Struct),
+        ("agent_session_topics", "session_id", Class::Struct),
+        ("agent_ingest", "agent", Class::Struct),
+        ("allocations", "day", Class::Struct),
+        // Only `timer`, `override` and `agent:<agent>:<session_id>`.
+        ("allocations", "evidence", Class::Struct),
+        ("blocks", "day", Class::Struct),
+        ("schema_migrations", "name", Class::Struct),
+    ];
+
+    #[test]
+    fn every_text_column_is_classified() {
+        let db = open_in_memory().unwrap();
+        let c = db.conn();
+        let mut found: Vec<(String, String)> = c
+            .prepare(
+                "SELECT m.name, p.name FROM sqlite_master m, pragma_table_info(m.name) p
+                 WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite_%' AND p.type = 'TEXT'",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        found.sort();
+        let mut listed: Vec<(String, String)> = TEXT_COLUMNS
+            .iter()
+            .map(|(t, col, _)| ((*t).to_owned(), (*col).to_owned()))
+            .collect();
+        listed.sort();
+        for col in &found {
+            assert!(listed.contains(col), "unclassified TEXT column {col:?}");
+        }
+        for col in &listed {
+            assert!(
+                found.contains(col),
+                "classified column {col:?} does not exist"
+            );
+        }
+        let raw: Vec<_> = TEXT_COLUMNS
+            .iter()
+            .filter(|(_, _, k)| *k == Class::Raw)
+            .map(|(t, _, _)| *t)
+            .collect();
+        assert!(
+            !raw.contains(&"agent_turns"),
+            "agent_turns keeps no raw text (D16)"
+        );
+    }
 }
