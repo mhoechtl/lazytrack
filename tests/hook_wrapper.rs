@@ -151,6 +151,23 @@ fn missing_binary_drains_marks_and_notifies_once_a_day() {
     std::fs::remove_dir_all(&home).unwrap();
 }
 
+#[test]
+fn a_directory_as_lazytrack_bin_is_skipped() {
+    let home = fresh_dir("bindir");
+    let found = home.join(".local/bin/lazytrack");
+    fake(&home, &found, 0);
+    let out = run(
+        &home,
+        "/usr/bin:/bin",
+        &[("LAZYTRACK_BIN", &home)],
+        "Stop",
+        b"{}",
+    );
+    assert!(out.status.success());
+    assert!(calls(&home).starts_with(&found.display().to_string()));
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
 /// State dir is a plain file: no marker can be written. Still silent, exit 0, and no
 /// notice repeated on every `SessionStart`.
 #[test]

@@ -4,17 +4,17 @@
 
 # Prints the lazytrack binary path; returns 1 when none is found.
 lazytrack_find() {
-    if [ -x "${LAZYTRACK_BIN:-}" ]; then
+    if [ -f "${LAZYTRACK_BIN:-}" ] && [ -x "$LAZYTRACK_BIN" ]; then
         printf '%s\n' "$LAZYTRACK_BIN"
         return 0
     fi
     _lt=$(command -v lazytrack 2>/dev/null)
-    if [ -n "$_lt" ] && [ -x "$_lt" ]; then
+    if [ -n "$_lt" ] && [ -f "$_lt" ] && [ -x "$_lt" ]; then
         printf '%s\n' "$_lt"
         return 0
     fi
     for _lt in "$HOME/.local/bin/lazytrack" "$HOME/.cargo/bin/lazytrack"; do
-        if [ -x "$_lt" ]; then
+        if [ -f "$_lt" ] && [ -x "$_lt" ]; then
             printf '%s\n' "$_lt"
             return 0
         fi
