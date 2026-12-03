@@ -18,6 +18,7 @@ main() {
     bindir="$HOME/.local/bin"
     dest="$bindir/lazytrack"
 
+    [ -d "$dest" ] && die "$dest is a directory; move it away and run this installer again"
     [ "$(uname -s)" = Linux ] || die "only Linux is supported, this is $(uname -s)"
     machine=$(uname -m)
     case "$machine" in
@@ -82,13 +83,13 @@ alias_lt() {
     if [ -e "$link" ] || [ -L "$link" ]; then
         [ "$(readlink "$link" 2>/dev/null)" = lazytrack ] && return 0
         echo "lt already exists at $link, left alone"
+        echo "to use lt for lazytrack, remove it and run: ln -s lazytrack $link"
         return 0
     fi
     other=$(command -v lt 2>/dev/null || true)
     if [ -n "$other" ]; then
         echo "lt already exists at $other, left alone"
-        [ "$other" = "$HOME/.cargo/bin/lt" ] &&
-            echo "if that is an old lazytrack build, remove it and run this installer again for the lt alias"
+        echo "to use lt for lazytrack, remove it and run: ln -s lazytrack $link"
         return 0
     fi
     tty=${LAZYTRACK_TTY:-/dev/tty}

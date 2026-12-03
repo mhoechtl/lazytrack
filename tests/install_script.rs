@@ -239,6 +239,7 @@ fn lt_alias_defaults_to_yes_respects_no_and_never_touches_a_foreign_lt() {
     let o = e.install(Some("y\n"), Some(&other));
     assert!(o.status.success(), "{}", stderr(&o));
     assert!(!stderr(&o).contains("[Y/n]"));
+    assert!(stdout(&o).contains(&format!("ln -s lazytrack {}", e.lt().display())));
     assert!(!e.lt().exists());
     assert_eq!(
         std::fs::read_to_string(other.join("lt")).unwrap(),
@@ -250,6 +251,16 @@ fn lt_alias_defaults_to_yes_respects_no_and_never_touches_a_foreign_lt() {
     std::fs::write(e.lt(), "mine").unwrap();
     assert!(e.install(Some("y\n"), None).status.success());
     assert_eq!(std::fs::read_to_string(e.lt()).unwrap(), "mine");
+}
+
+#[test]
+fn a_directory_in_place_of_the_binary_aborts() {
+    let e = Env::new("dest-dir", "1.0.0");
+    std::fs::create_dir_all(e.bin()).unwrap();
+    let o = e.install(None, None);
+    assert!(!o.status.success());
+    assert!(stderr(&o).contains("is a directory"), "{}", stderr(&o));
+    assert_eq!(std::fs::read_dir(e.bin()).unwrap().count(), 0);
 }
 
 #[test]
