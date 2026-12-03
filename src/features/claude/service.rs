@@ -8,7 +8,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -349,6 +349,54 @@ pub fn scrub(conn: &Connection, rules: &Rules<'_>) -> Result<usize> {
         }
     }
     Ok(sessions.len())
+}
+
+/// Where the plugin's hook wrapper leaves its markers (`claude-plugin/bin/lazytrack-hook`).
+pub fn hook_state_dir() -> Result<std::path::PathBuf> {
+    let base = crate::core::xdg_dir(
+        std::env::var_os("XDG_STATE_HOME"),
+        std::env::var_os("HOME"),
+        ".local/state",
+    )?;
+    Ok(base.join("lazytrack"))
+}
+
+/// Marker names written by the hook wrapper.
+pub const MISSING_MARKER: &str = "hook-missing";
+pub const FAILED_MARKER: &str = "hook-failed";
+
+/// Epoch seconds in a marker's content, in ms. Unreadable or garbled: `None`.
+fn marker_ms(path: &Path) -> Option<i64> {
+    let s = std::fs::read_to_string(path).ok()?;
+    s.trim().parse::<i64>().ok()?.checked_mul(1000)
+}
+
+fn mtime_ms(path: &Path) -> Option<i64> {
+    let t = std::fs::metadata(path).ok()?.modified().ok()?;
+    let d = t.duration_since(std::time::UNIX_EPOCH).ok()?;
+    i64::try_from(d.as_millis()).ok()
+}
+
+/// The newest claude event and the hook markers in `state_dir`.
+pub fn hook_facts(conn: &Connection, state_dir: &Path) -> Result<logic::HookFacts> {
+    let last_event = conn
+        .query_row(
+            "SELECT ts, json_extract(data_json, '$.hook_version') FROM events \
+             WHERE source = ?1 ORDER BY ts DESC LIMIT 1",
+            [super::SOURCE],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?)),
+        )
+        .optional()?
+        .map(|(t, v)| (t, v.and_then(|v| u32::try_from(v).ok())));
+    let missing_path = state_dir.join(MISSING_MARKER);
+    let missing = marker_ms(&missing_path)
+        .map(|first| (first, mtime_ms(&missing_path).unwrap_or(first).max(first)));
+    let failed = marker_ms(&state_dir.join(FAILED_MARKER));
+    Ok(logic::HookFacts {
+        last_event,
+        missing,
+        failed,
+    })
 }
 
 #[cfg(test)]

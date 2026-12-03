@@ -23,6 +23,7 @@ fn spawn_source(dir: &Path, data: &Path, source: &str, input: &[u8]) -> Child {
         .env("XDG_DATA_HOME", data)
         .env("XDG_CONFIG_HOME", dir.join("config"))
         .env("XDG_STATE_HOME", dir.join("state"))
+        .env("XDG_STATE_HOME", dir.join("state"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -48,6 +49,7 @@ fn status(dir: &Path) -> Output {
         .env("HOME", dir)
         .env("XDG_DATA_HOME", dir.join("data"))
         .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("XDG_STATE_HOME", dir.join("state"))
         .output()
         .unwrap()
 }

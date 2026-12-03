@@ -17,6 +17,7 @@ fn lazytrack(dir: &Path, args: &[&str], input: &[u8]) -> Output {
         .env("HOME", dir)
         .env("XDG_DATA_HOME", dir.join("data"))
         .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("XDG_STATE_HOME", dir.join("state"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -161,5 +162,38 @@ fn hook_is_fast_without_db_and_with_locked_db() {
     timed("locked db");
     drop(c);
     assert!(spool(&dir).contains(r#""kind":"Stop""#));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Reinstall after a gap: status names the missed period once, then the last event.
+#[test]
+fn status_reports_missed_period_once() {
+    let dir = fresh_dir("missed");
+    let db = dir.join("t.db");
+    let st = |dir: &Path| {
+        let out = lazytrack(dir, &["--db", db.to_str().unwrap(), "status"], b"");
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert!(st(&dir).contains("no Claude events yet"));
+    let state = dir.join("state/lazytrack");
+    std::fs::create_dir_all(&state).unwrap();
+    let past = jiff::Timestamp::now().as_second() - 3600;
+    std::fs::write(state.join("hook-missing"), format!("{past}\n")).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(state.join("hook-missing"))
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60))
+        .unwrap();
+    assert!(st(&dir).contains("hook could not find lazytrack since"));
+    hook(
+        &dir,
+        r#"{"session_id":"s1","cwd":"/nowhere","hook_event_name":"SessionStart"}"#,
+    );
+    let s = st(&dir);
+    assert!(s.contains("those Claude sessions were not recorded"), "{s}");
+    assert!(!state.join("hook-missing").exists());
+    assert!(st(&dir).contains("last Claude event"));
     std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -97,6 +97,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Command::Stop => tracking::cmd::stop(&mut ctx)?,
         Command::Status => {
             tracking::cmd::status(&ctx)?;
+            claude::cmd::status(ctx.db.conn(), ctx.clock.now().offset);
             if unknown_spool > 0 {
                 println!("{unknown_spool} spool files from unknown sources (not stored)");
             }

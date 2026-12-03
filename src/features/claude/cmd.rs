@@ -74,6 +74,32 @@ fn encode(
     spool::encode_line(&serde_json::to_vec(&Value::Object(out)).ok()?, now)
 }
 
+/// Print the one status line about the Claude hook, then remove the markers whose
+/// news it carried. Best effort: a hook problem never fails `status`.
+#[allow(clippy::print_stdout)]
+pub fn status(conn: &rusqlite::Connection, offset: jiff::tz::Offset) {
+    let Ok(dir) = service::hook_state_dir() else {
+        return;
+    };
+    let Ok(facts) = service::hook_facts(conn, &dir) else {
+        return;
+    };
+    let when = |ms: i64| {
+        jiff::Timestamp::from_millisecond(ms).map_or_else(
+            |_| "?".into(),
+            |t| offset.to_datetime(t).strftime("%a %d %b %H:%M").to_string(),
+        )
+    };
+    let line = logic::hook_line(facts, super::HOOK_VERSION, &when);
+    println!("{}", line.text);
+    if line.clear_missing {
+        let _ = std::fs::remove_file(dir.join(service::MISSING_MARKER));
+    }
+    if line.clear_failed {
+        let _ = std::fs::remove_file(dir.join(service::FAILED_MARKER));
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {

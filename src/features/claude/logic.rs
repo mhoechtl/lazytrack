@@ -244,10 +244,131 @@ pub fn summarize_session(
     })
 }
 
+/// What the hook's markers and the newest claude event say; all times in ms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HookFacts {
+    /// Newest claude event: time and the hook version it was sent with.
+    pub last_event: Option<(i64, Option<u32>)>,
+    /// `hook-missing`: first and last time the wrapper found no binary.
+    pub missing: Option<(i64, i64)>,
+    /// `hook-failed`: last time the binary exited non-zero.
+    pub failed: Option<i64>,
+}
+
+/// The one status line about the Claude hook, and which markers it used up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookLine {
+    pub text: String,
+    pub clear_missing: bool,
+    pub clear_failed: bool,
+}
+
+/// Status wording for the hook. A marker is cleared only once its news has been shown,
+/// or when a later event shows it is stale. `when` formats a time in ms.
+#[must_use]
+pub fn hook_line(f: HookFacts, supported: u32, when: &dyn Fn(i64) -> String) -> HookLine {
+    let last_ts = f.last_event.map(|(t, _)| t);
+    let after = |t: i64| last_ts.is_some_and(|l| l > t);
+    let mut out = HookLine {
+        text: String::new(),
+        clear_missing: false,
+        clear_failed: f.failed.is_some(),
+    };
+    if f.failed.is_some_and(|t| !after(t)) {
+        out.text = "hook failed (lazytrack too old or broken): update lazytrack".into();
+        return out;
+    }
+    if let Some((first, last)) = f.missing {
+        out.text = if after(last) {
+            out.clear_missing = true;
+            format!(
+                "hook could not find lazytrack from {} to {}; those Claude sessions were not recorded",
+                when(first),
+                when(last)
+            )
+        } else {
+            format!("hook could not find lazytrack since {}", when(first))
+        };
+        return out;
+    }
+    out.text = match f.last_event {
+        None => "no Claude events yet".into(),
+        Some((t, v)) if v.is_some_and(|v| v > supported) => {
+            format!(
+                "last Claude event {}; plugin is newer than lazytrack: update lazytrack",
+                when(t)
+            )
+        }
+        Some((t, _)) => format!("last Claude event {}", when(t)),
+    };
+    out
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    fn hl(f: HookFacts) -> HookLine {
+        hook_line(f, 1, &|t| format!("T{t}"))
+    }
+
+    #[test]
+    fn hook_line_states() {
+        let none = HookFacts::default();
+        assert_eq!(hl(none).text, "no Claude events yet");
+        let ok = HookFacts {
+            last_event: Some((50, Some(1))),
+            ..none
+        };
+        assert_eq!(hl(ok).text, "last Claude event T50");
+        let newer = HookFacts {
+            last_event: Some((50, Some(2))),
+            ..none
+        };
+        assert!(hl(newer).text.ends_with("update lazytrack"));
+        // Missing, not back yet: keep the marker.
+        let gone = HookFacts {
+            last_event: Some((5, None)),
+            missing: Some((10, 20)),
+            ..none
+        };
+        let l = hl(gone);
+        assert_eq!(l.text, "hook could not find lazytrack since T10");
+        assert!(!l.clear_missing);
+        // Back after reinstall: name the missed period once.
+        let back = HookFacts {
+            last_event: Some((30, Some(1))),
+            ..gone
+        };
+        let l = hl(back);
+        assert!(
+            l.text
+                .starts_with("hook could not find lazytrack from T10 to T20"),
+            "{}",
+            l.text
+        );
+        assert!(l.clear_missing);
+        // Failed after the last event: say update; a stale failure is cleared silently.
+        let failed = HookFacts {
+            last_event: Some((30, None)),
+            failed: Some(40),
+            ..none
+        };
+        let l = hl(failed);
+        assert_eq!(
+            l.text,
+            "hook failed (lazytrack too old or broken): update lazytrack"
+        );
+        assert!(l.clear_failed);
+        let stale = HookFacts {
+            failed: Some(20),
+            ..failed
+        };
+        let l = hl(stale);
+        assert_eq!(l.text, "last Claude event T30");
+        assert!(l.clear_failed);
+    }
 
     const MIN: i64 = 60 * 1000;
     const T0: i64 = 1_800_000_000_000;
