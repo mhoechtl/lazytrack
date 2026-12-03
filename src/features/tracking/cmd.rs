@@ -27,6 +27,7 @@ pub fn start(
                     hhmm(at)
                 );
             }
+            Started::New(t) => println!("{} since {} (new topic)", t.name, hhmm(at)),
             s => println!("{} since {}", s.topic().name, hhmm(at)),
         }
         return Ok(());

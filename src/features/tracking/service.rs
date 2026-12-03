@@ -335,9 +335,17 @@ pub fn topic_index(conn: &Connection) -> crate::core::error::Result<Vec<(TopicId
 
 /// The topic named exactly `name` (any case), created when missing.
 pub fn ensure_topic(ctx: &mut Ctx, name: &str) -> Result<Topic, Error> {
-    let name = name.trim();
     let now = ctx.clock.now().utc;
-    let conn = ctx.db.conn();
+    ensure_topic_in(ctx.db.conn(), name, now)
+}
+
+/// [`ensure_topic`] inside the caller's transaction.
+pub fn ensure_topic_in(
+    conn: &Connection,
+    name: &str,
+    now: jiff::Timestamp,
+) -> Result<Topic, Error> {
+    let name = name.trim();
     let topics = store::topics(conn)?;
     if let Some(t) = topics
         .iter()

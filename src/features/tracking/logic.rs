@@ -206,7 +206,8 @@ pub fn parse_clock(text: &str, now: Instant) -> Result<Instant, Error> {
 /// `HH:MM` for `lazytrack start --at`: that clock time on `now`'s local date. A time later
 /// than now means yesterday only while `now` is still before the day cutoff (the same
 /// tracking day, after midnight); otherwise it is the future and rejected, unlike
-/// [`parse_clock`], which silently wraps 24 hours.
+/// [`parse_clock`], which silently wraps 24 hours. Like `parse_clock` it uses `now`'s
+/// fixed offset, so on a DST switch night a time across the switch is off by the shift.
 pub fn parse_start_at(text: &str, now: Instant, cutoff: Cutoff) -> Result<Instant, Error> {
     let time = parse_hm(text)?;
     let local = now.offset.to_datetime(now.utc);

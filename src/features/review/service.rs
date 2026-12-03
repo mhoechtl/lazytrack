@@ -130,7 +130,8 @@ pub fn start_at(
 ) -> Result<tracking::service::Started, tracking::Error> {
     let now = ctx.clock.now();
     tracking::logic::check_start_at(at, now, ctx.config.day_cutoff)?;
-    if at.utc == now.utc {
+    // A typed HH:MM in the current minute means now: no backdating batch.
+    if now.utc.duration_since(at.utc) < jiff::SignedDuration::from_mins(1) {
         return tracking::service::start(ctx, typed);
     }
     let tx = ctx.db.conn_mut().transaction()?;
@@ -139,6 +140,27 @@ pub fn start_at(
     store::insert(&tx, at, now, Action::Topic(started.topic().id), batch)?;
     tx.commit()?;
     Ok(started)
+}
+
+/// TUI `i`: put topic `name` over `[start, end]` as one batch. The topic is found or
+/// created in the same transaction; when the range ends at now on a running timer, the
+/// timer switches to it inside the batch too, so one undo restores everything but the
+/// topic row itself.
+pub fn insert(ctx: &mut Ctx, start: Instant, end: Instant, name: &str) -> Result<(), Error> {
+    if start.utc >= end.utc {
+        return Err(Error::Empty);
+    }
+    let running = reaches_running(ctx, end)?;
+    let now = ctx.clock.now();
+    let tx = ctx.db.conn_mut().transaction()?;
+    let topic = tracking::service::ensure_topic_in(&tx, name, now.utc)?;
+    let batch = store::new_batch(&tx, now.utc)?;
+    store::insert(&tx, start, end, Action::Topic(topic.id), batch)?;
+    if running {
+        tracking::service::start_in(&tx, Some(&topic.name), now, Some(batch))?;
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 /// Remove the newest edit. `false` when there is nothing to undo.
@@ -385,9 +407,20 @@ mod tests {
     }
 
     /// What the TUI `i` key does: one `Topic` override over the typed range.
-    fn insert(ctx: &mut Ctx, s: i64, e: i64, name: &str) {
-        let id = tracking::service::ensure_topic(ctx, name).unwrap().id;
-        set_slot(ctx, at(s), at(e), Slot::Topic(id)).unwrap();
+    fn ins(ctx: &mut Ctx, s: i64, e: i64, name: &str) {
+        insert(ctx, at(s), at(e), name).unwrap();
+    }
+
+    #[test]
+    fn insert_up_to_now_switches_timer_in_the_batch() {
+        let mut ctx = ctx_at(9 * H);
+        tracking::service::start(&mut ctx, Some("acme")).unwrap();
+        set_now(&mut ctx, 10 * H);
+        ins(&mut ctx, 9 * H + 30 * MIN, 10 * H, "beta");
+        assert_eq!(running_name(&ctx).as_deref(), Some("beta"));
+        assert!(undo(&mut ctx).unwrap());
+        assert_eq!(running_name(&ctx).as_deref(), Some("acme"));
+        assert_eq!(rows(&ctx), vec![("acme".into(), 9 * H, 10 * H)]);
     }
 
     fn closed_run(ctx: &mut Ctx, topic: &str, s: i64, e: i64) {
@@ -402,7 +435,7 @@ mod tests {
         let mut ctx = ctx_at(0);
         closed_run(&mut ctx, "acme", 9 * H, 12 * H);
         let before = rows(&ctx);
-        insert(&mut ctx, 10 * H, 11 * H, "beta");
+        ins(&mut ctx, 10 * H, 11 * H, "beta");
         assert_eq!(
             rows(&ctx),
             vec![
@@ -421,7 +454,7 @@ mod tests {
         closed_run(&mut ctx, "a", 9 * H, 10 * H);
         closed_run(&mut ctx, "b", 10 * H, 11 * H);
         closed_run(&mut ctx, "c", 11 * H, 12 * H);
-        insert(&mut ctx, 9 * H + 30 * MIN, 11 * H + 30 * MIN, "x");
+        ins(&mut ctx, 9 * H + 30 * MIN, 11 * H + 30 * MIN, "x");
         assert_eq!(
             rows(&ctx),
             vec![
@@ -442,7 +475,7 @@ mod tests {
         tracking::service::take_break(&mut ctx, None, None).unwrap();
         set_now(&mut ctx, 12 * H);
         tracking::service::stop(&mut ctx).unwrap();
-        insert(&mut ctx, 9 * H + 30 * MIN, 10 * H, "beta");
+        ins(&mut ctx, 9 * H + 30 * MIN, 10 * H, "beta");
         assert_eq!(
             rows(&ctx),
             vec![

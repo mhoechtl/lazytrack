@@ -144,7 +144,8 @@ fn valid_range(text: &str) -> bool {
 
 /// `HH:MM-HH:MM topic`.
 fn valid_insert(text: &str) -> bool {
-    text.split_once(char::is_whitespace)
+    text.trim()
+        .split_once(char::is_whitespace)
         .is_some_and(|(range, name)| valid_range(range) && !name.trim().is_empty())
 }
 

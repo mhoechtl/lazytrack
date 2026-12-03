@@ -325,8 +325,7 @@ fn edit_effect(ctx: &mut Ctx, effect: Effect) -> Result<String, String> {
         }
         Effect::Insert(text) => {
             let (s, e, name) = logic::parse_insert(&text, now).map_err(|e| err(&e))?;
-            let topic = service::ensure_topic(ctx, name).map_err(|e| err(&e))?;
-            review::service::set_slot(ctx, s, e, Slot::Topic(topic.id)).map_err(|e| err(&e))?;
+            review::service::insert(ctx, s, e, name).map_err(|e| err(&e))?;
             Ok("inserted (u to undo)".to_owned())
         }
         Effect::Delete { start } => {
