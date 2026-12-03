@@ -47,6 +47,7 @@ Planned next, once "Up next" ships. The order may change.
 - **One-command setup and a health check.** From a fresh machine to passive tracking with one command that detects Hyprland, Claude Code, your shell and Toggl, and can undo every change it made. A doctor command and one line in your first terminal of the day tell you when a sensor has stopped, so a silent failure does not cost you a day.
 - **Plain terminal work.** Time in a terminal without a coding agent is sorted to the repository you are working in, through a small shell hook. Commands are never recorded.
 - **Let your coding agent tidy a day.** A slash command hands your coding agent a cleaned-up export of your day (topics, durations, notes, never raw activity). The agent proposes merges, descriptions and topic matches; you accept or reject the proposal with one key.
+- **Complete days and weeks.** Meetings from your calendar fill time away from the keyboard, so a day with calls is not full of gaps. Reminders nudge you when a day or week still has unsorted time or is not yet approved, as one quiet line where you already look (terminal, status), never a pop-up by default.
 - **Undo for topic merges.** Merging two topics can be undone like any other edit. Today the prompt warns that it cannot.
 
 ## Down the road
@@ -56,7 +57,6 @@ Ideas that fit the direction but are not scheduled. Reactions on a matching issu
 - **Raw text that expires.** Window titles and other raw text are deleted once a day is approved, keeping only the sorted result.
 - **Local usage counters, off by default.** If you opt in, lazytrack counts which features and keys you use, on your machine only, so the features people use most get easier and unused ones get cut. No content, no identifiers, nothing sent; sharing would need its own opt-in.
 - **Normal browser tabs by site.** A browser extension for Firefox and Chromium, so websites in ordinary tabs can be sorted like web apps.
-- **Meetings from your calendar.** Calendar events fill time away from the keyboard.
 - **Descriptions drafted for you.** Entry descriptions suggested from your git branches and commit subjects.
 - **More places.** Other Wayland compositors, other coding agents, other time trackers, a status bar module, and an importer for ActivityWatch data.
 
