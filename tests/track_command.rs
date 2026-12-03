@@ -143,7 +143,7 @@ fn allowlist_and_flag_passing() {
         "note --at --db=/x hi",
     ] {
         let out = text(&track(&home, Some(&bin), args));
-        assert!(out.starts_with("usage: /track"), "{args}: {out}");
+        assert!(out.starts_with("usage: /lazytrack:track"), "{args}: {out}");
         assert_eq!(calls(&home), "", "{args} reached the binary");
     }
     std::fs::remove_dir_all(&home).unwrap();

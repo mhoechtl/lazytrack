@@ -34,6 +34,6 @@ Deliberately not used: `tokio`/`reqwest` (no async needed), `anyhow`/`thiserror`
 
 ### Build and release tools
 
-Release binaries are static musl builds (`x86_64` and `aarch64`), each built natively on a GitHub runner with `musl-gcc` from Ubuntu's `musl-tools` for the bundled SQLite. A glibc build would need the runner's glibc and fail on older distros. No cargo-dist: [`install.sh`](../../install.sh) is our own (alias question, one-line checksum abort), so a plain matrix in [`release.yml`](../../.github/workflows/release.yml) is enough and uses the same mise toolchain as CI (D24 in the [roadmap](../tickets/ROADMAP-v0.2.0.md)).
+Release binaries are static musl builds (targets in [`release.yml`](../../.github/workflows/release.yml)), each built natively on a GitHub runner with `musl-gcc` from Ubuntu's `musl-tools` for the bundled SQLite. A glibc build would need the runner's glibc and fail on older distros. No cargo-dist: [`install.sh`](../../install.sh) is our own (alias question, one-line checksum abort), so a plain matrix in [`release.yml`](../../.github/workflows/release.yml) is enough and uses the same mise toolchain as CI (D24 in the [roadmap](../tickets/ROADMAP-v0.2.0.md)).
 
 `actionlint` and `shellcheck` are pinned in [`mise.toml`](../../mise.toml) and run by `mise run check`.

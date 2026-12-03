@@ -32,7 +32,7 @@ Upgrading from a build named `lt` in `~/.cargo/bin`: that old file keeps running
 curl -fsSL https://github.com/mhoechtl/lazytrack/releases/latest/download/install.sh | sh
 ```
 
-This installs `~/.local/bin/lazytrack` for x86_64 or aarch64 Linux after an integrity check against the release's `SHA256SUMS`. It needs no `sudo`. On a first install it offers the short command `lt` (Enter for yes); an existing `lt` is never touched. Run the same line again to upgrade; your database and config stay as they are.
+This installs `~/.local/bin/lazytrack` for the Linux targets built in [`release.yml`](.github/workflows/release.yml) after an integrity check against the release's `SHA256SUMS`. It needs no `sudo`. On a first install it offers the short command `lt` (Enter for yes); an existing `lt` is never touched. Run the same line again to upgrade; your database and config stay as they are.
 
 Without the script: download `lazytrack-<arch>-unknown-linux-musl.tar.gz` and `SHA256SUMS` from the [latest release](https://github.com/mhoechtl/lazytrack/releases/latest), run `sha256sum -c --ignore-missing SHA256SUMS`, and unpack `lazytrack` into a directory on your `PATH`.
 
@@ -49,7 +49,7 @@ The hook records when a Claude Code session starts, when you send a prompt and w
 
 Check it works: send one prompt, then run `lazytrack status`; it shows the Claude session. Remove it with `/plugin uninstall lazytrack@lazytrack`.
 
-The hook finds the binary even when Claude Code was started without `~/.local/bin` on its `PATH` (lookup order in [`claude-plugin/bin/lazytrack-find.sh`](claude-plugin/bin/lazytrack-find.sh)). For any other location, set `LAZYTRACK_BIN` to the binary's path. If the hook cannot find or run `lazytrack`, Claude Code shows a notice at most once a day and `lazytrack status` says so.
+The hook finds the binary even when Claude Code was started without `~/.local/bin` on its `PATH` (lookup order in [`claude-plugin/bin/lazytrack-find.sh`](claude-plugin/bin/lazytrack-find.sh)). For any other location, set `LAZYTRACK_BIN` to the binary's path. If the hook cannot find `lazytrack`, Claude Code shows a notice at most once a day. If it cannot find or run it, `lazytrack status` says so.
 
 Inside Claude Code, `/lazytrack:track start <topic>` (also `stop`, `status`, `break`, `note`) runs `lazytrack` with what you typed, taken literally: quotes and shell syntax become part of the topic. It shows the short reply. See [`claude-plugin/commands/track.md`](claude-plugin/commands/track.md).
 

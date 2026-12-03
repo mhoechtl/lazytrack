@@ -8,7 +8,7 @@
 PATH="${PATH:+$PATH:}/usr/bin:/bin"
 
 usage() {
-    printf '%s\n' 'usage: /track start <topic> | stop | status | break [--for 30m] [--at 12:15] | note [--at 9:30] <text>'
+    printf '%s\n' 'usage: /lazytrack:track start <topic> | stop | status | break [--for 30m] [--at 12:15] | note [--at 9:30] <text>'
     exit 0
 }
 
