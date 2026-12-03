@@ -4,6 +4,8 @@ lockfile = true
 [tools]
 rust = { version = "1.100.1", components = "clippy,rustfmt" }
 uv = "0.13.9"
+actionlint = "1.7.12"
+shellcheck = "0.11.0"
 "pipx:graphifyy" = { version = "0.9.56", uvx = true }
 
 [tasks.fmt]
@@ -34,9 +36,17 @@ c=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
 [ -n "$p" ] && [ "$p" = "$c" ] || { echo "plugin version mismatch: plugin.json=$p Cargo.toml=$c" >&2; exit 1; }
 '''
 
+[tasks.lint-sh]
+description = "Check the installer and plugin scripts with shellcheck as POSIX sh"
+run = "shellcheck -s sh -x -S warning install.sh claude-plugin/bin/*"
+
+[tasks.lint-workflows]
+description = "Check GitHub workflow files with actionlint"
+run = "actionlint"
+
 [tasks.check]
-description = "Run fmt, lint, test and the version sync checks; fails if any fails"
-depends = ["fmt", "lint", "test", "rust-version", "plugin-version"]
+description = "Run fmt, lints, tests and the version sync checks; fails if any fails"
+depends = ["fmt", "lint", "test", "lint-sh", "lint-workflows", "rust-version", "plugin-version"]
 
 [tasks.install-hooks]
 description = "Point git at the repo's .githooks directory"

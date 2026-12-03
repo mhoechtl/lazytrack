@@ -12,6 +12,7 @@ if [ ! -r "$lib" ]; then
     cat >/dev/null 2>/dev/null
     exit 0
 fi
+# shellcheck source=claude-plugin/bin/lazytrack-find.sh
 . "$lib"
 
 if bin=$(lazytrack_find); then

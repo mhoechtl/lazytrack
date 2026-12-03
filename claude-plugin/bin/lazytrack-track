@@ -60,6 +60,7 @@ esac
 
 lib="${0%/*}/lazytrack-find.sh"
 if [ -r "$lib" ]; then
+    # shellcheck source=claude-plugin/bin/lazytrack-find.sh
     . "$lib"
     if bin=$(lazytrack_find); then
         # The pipe drops the binary's exit status on purpose: this script exits 0.
