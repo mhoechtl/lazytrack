@@ -13,18 +13,18 @@ Read [CLAUDE.md](../../CLAUDE.md), [workflow.md](../dev/workflow.md), [version-c
 
 v0.2.0 is done when every box below is ticked. Each check is run and its output is shown in the final report.
 
-- [ ] All nine tickets are ticked in [README.md](README.md) and their branches are merged into `release-v0.2.0`.
-- [ ] `mise run check` is green on the tip of `release-v0.2.0`. It includes the plugin/Cargo version check (29) and the shell tests (29, 30).
-- [ ] `cargo build --release` produces a binary named `lazytrack`. `lazytrack --version` prints the name and `0.2.0`. No binary named `lt` is built.
-- [ ] A fresh DB has exactly one row in `schema_migrations`. A pre-release DB is refused with one line and its `.db` and `.db-wal` bytes are unchanged (compare `sha256sum` before and after; the read-only open may touch `-shm`, the WAL index).
-- [ ] **Simulated clean account** (scratch `HOME`, all `XDG_*` dirs in scratch, `PATH=/usr/bin:/bin`): `install.sh` run against a local fake release dir installs `~/.local/bin/lazytrack`. A checksum mismatch aborts with one line. A re-run upgrades in place and leaves DB and config untouched.
-- [ ] **Hook records a session:** with the same minimal `PATH`, recorded `SessionStart`, `UserPromptSubmit` and `Stop` inputs piped through `claude-plugin/bin/lazytrack-hook` make `lazytrack status` show a Claude event. A marker string placed in the prompt is found nowhere in the spool or the DB (`grep -r`).
-- [ ] **Real Claude Code** (if the `claude` CLI works headless): `XDG_DATA_HOME=<scratch> XDG_STATE_HOME=<scratch> claude -p "say ok" --plugin-dir ./claude-plugin` records a session that `lazytrack --db <scratch db> status` shows. If it cannot run, say why in the report and rely on the check above.
-- [ ] `docs/privacy.md` exists. A reviewer can trace each claim to code. README and `lazytrack --help` link to it.
-- [ ] README has the three-part install section from ticket 30, including the Claude hook part.
-- [ ] `Cargo.toml`, the plugin manifest and `.claude-plugin/marketplace.json` say `0.2.0`. The last commit on `release-v0.2.0` is `chore(release): v0.2.0`. `main` is fast-forwarded to it locally. No tag exists and nothing is pushed.
-- [ ] The owner's real DB: a backup exists, a v0.2.0 copy exists and was verified, and the original `.db` and `.db-wal` files have the same `sha256sum` as before the workflow started (`-shm` excluded: any read-only open may rewrite the WAL index).
-- [ ] The Fable full-branch review is done and every finding is fixed or recorded as deferred in the decision log.
+- [x] All nine tickets are ticked in [README.md](README.md) and their branches are merged into `release-v0.2.0`.
+- [x] `mise run check` is green on the tip of `release-v0.2.0`. It includes the plugin/Cargo version check (29) and the shell tests (29, 30).
+- [x] `cargo build --release` produces a binary named `lazytrack`. `lazytrack --version` prints the name and `0.2.0`. No binary named `lt` is built.
+- [x] A fresh DB has exactly one row in `schema_migrations`. A pre-release DB is refused with one line and its `.db` and `.db-wal` bytes are unchanged (compare `sha256sum` before and after; the read-only open may touch `-shm`, the WAL index).
+- [x] **Simulated clean account** (scratch `HOME`, all `XDG_*` dirs in scratch, `PATH=/usr/bin:/bin`): `install.sh` run against a local fake release dir installs `~/.local/bin/lazytrack`. A checksum mismatch aborts with one line. A re-run upgrades in place and leaves DB and config untouched.
+- [x] **Hook records a session:** with the same minimal `PATH`, recorded `SessionStart`, `UserPromptSubmit` and `Stop` inputs piped through `claude-plugin/bin/lazytrack-hook` make `lazytrack status` show a Claude event. A marker string placed in the prompt is found nowhere in the spool or the DB (`grep -r`).
+- [x] **Real Claude Code** (if the `claude` CLI works headless): `XDG_DATA_HOME=<scratch> XDG_STATE_HOME=<scratch> claude -p "say ok" --plugin-dir ./claude-plugin` records a session that `lazytrack --db <scratch db> status` shows. If it cannot run, say why in the report and rely on the check above.
+- [x] `docs/privacy.md` exists. A reviewer can trace each claim to code. README and `lazytrack --help` link to it.
+- [x] README has the three-part install section from ticket 30, including the Claude hook part.
+- [x] `Cargo.toml`, the plugin manifest and `.claude-plugin/marketplace.json` say `0.2.0`. The last commit on `release-v0.2.0` is `chore(release): v0.2.0`. `main` is fast-forwarded to it locally. No tag exists and nothing is pushed.
+- [x] The owner's real DB: a backup exists, a v0.2.0 copy exists and was verified, and the original `.db` and `.db-wal` files have the same `sha256sum` as before the workflow started (`-shm` excluded: any read-only open may rewrite the WAL index).
+- [x] The Fable full-branch review is done and every finding is fixed or recorded as deferred in the decision log.
 
 **Owner checks after push** (cannot be done before a tag exists, listed in the final report): the release workflow builds both targets, `curl … | sh` on a real clean account works, `/plugin marketplace add` and `/plugin install` work from GitHub.
 
@@ -361,3 +361,41 @@ Final report (print it, and also append it to the roadmap under "## 11. Final re
 - Exact commands left for the owner, in order: review, git tag v0.2.0, git push of main and the tag, the post-push checks from roadmap section 1, and the steps to swap in the new DB and install the new binary.
 - Anything left open or deferred.
 ```
+
+## 11. Final report
+
+Run ended after release prep (section 6, step 3.6): release commit made locally, `main` fast-forwarded, no tag, nothing pushed.
+
+**Tickets** (all merged into `release-v0.2.0` by fast-forward):
+
+| Ticket | Branch | Key commits | Prune |
+|---|---|---|---|
+| 22 | `ticket-22-rename-binary` | 0c93397, f10a072, f66103c | 0 removed |
+| 23 | `ticket-23-agent-tables` | 750ef6f, 50bd041, 26c55fb, 0c1b0fe, 6b21846, cf63c1a | 2 removed |
+| 29 | `ticket-29-hook-hardening` | c97101c, 0cc996b, 2682ddb, cfbb8d7, ad6ae65, e9a81ff | 1 removed |
+| 24 | `ticket-24-track-command` | ca7e0e4, 806a3a5, 0b24d72 | 0 removed |
+| 26 | `ticket-26-rename-topic`, `ticket-26-merged-into` | b0de9d8, 3036d12, 85733fb, df69471, 6d8adf3, ba7d529 | 0 removed |
+| 27 | `ticket-27-inline-notes` | 4ff9d2e, c86efaf, 2fd5398, b5cac78, 99afad4 | 0 removed |
+| 25 | `ticket-25-start-at-insert` | 2671daf, 2c954c9, 0119d44, bdb7515, d4e2372 | 2 removed |
+| 28 | `ticket-28-privacy-doc` | a9f839d, 17da3a9, edabed6 | 0 removed |
+| 30 | `ticket-30-release` | eee2d4a, 18b468d, 21b07b0, 1d5e1dd, 22f9bc5, d78b509 | 0 removed |
+| review | `review-v0.2.0-fixes` | d49fb07 … 02d3f0e (15 commits) | – |
+
+249 tests pass on the tip.
+
+**Definition of done:** all boxes in section 1 ticked. Evidence from the release-prep run (scratch `HOME` and `XDG_*`, `PATH=/usr/bin:/bin`):
+- `lazytrack --version` prints `lazytrack 0.2.0`; `target/release/` holds `lazytrack`, no `lt`.
+- Fresh DB: `schema_migrations` = `1|1:initial`. Backup copy of the pre-release DB: refused with one line, exit 1; `.db` and `-wal` sha256 OK (`-shm` excluded, D33/L4).
+- `install.sh` against a local fake release dir: installs `~/.local/bin/lazytrack`; re-run keeps DB and config sha256 OK; checksum mismatch prints one line and exits 1.
+- Hook: SessionStart, UserPromptSubmit and Stop through `claude-plugin/bin/lazytrack-hook` exit 0; `status` shows `last Claude event …`; the prompt marker is nowhere under the scratch home.
+- Real Claude Code: run once during ticket 30 with scratch `XDG_DATA_HOME`/`XDG_STATE_HOME` and `LAZYTRACK_BIN`; printed `ok`, spool appeared only in scratch. The status time matched the earlier hook check in the same scratch dir, so the run is weak proof; the owner repeats it after install.
+- Owner DB: originals still match D10; backup and `lazytrack-v0.2.0.db` exist; the new DB's day reports match the old binary's.
+
+**Fable review:** H1, M1–M3, M5, M6 and L1, L2, L4, L6, L7, L9, L11 fixed; M4 prompts fixed, redesign deferred (D28); L3, L5, L8 (SHA pins), L10 deferred (D29–D32). See D33.
+
+**Decisions added in this run:** D10–D33.
+
+**Owner DB:** backup `~/.local/share/lazytrack/backup-pre-v0.2.0/`; new DB `~/.local/share/lazytrack/lazytrack-v0.2.0.db`; originals unchanged (sha256 equal to D10 before and after).
+
+**Left for the owner:** review, tag, push, post-push checks (section 1 "Owner checks after push"), DB swap, binary and plugin install, the TUI checks in a real terminal, the live `/lazytrack:track` permission check (D20).
+
