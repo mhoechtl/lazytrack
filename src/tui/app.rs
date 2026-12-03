@@ -323,6 +323,12 @@ fn edit_effect(ctx: &mut Ctx, effect: Effect) -> Result<String, String> {
             review::service::set_slot(ctx, span.start, span.end, slot).map_err(|e| err(&e))?;
             Ok("reassigned".to_owned())
         }
+        Effect::Insert(text) => {
+            let (s, e, name) = logic::parse_insert(&text, now).map_err(|e| err(&e))?;
+            let topic = service::ensure_topic(ctx, name).map_err(|e| err(&e))?;
+            review::service::set_slot(ctx, s, e, Slot::Topic(topic.id)).map_err(|e| err(&e))?;
+            Ok("inserted (u to undo)".to_owned())
+        }
         Effect::Delete { start } => {
             let (span, _) = span_at(ctx, start)?;
             review::service::delete(ctx, &span).map_err(|e| err(&e))?;

@@ -384,6 +384,76 @@ mod tests {
         ));
     }
 
+    /// What the TUI `i` key does: one `Topic` override over the typed range.
+    fn insert(ctx: &mut Ctx, s: i64, e: i64, name: &str) {
+        let id = tracking::service::ensure_topic(ctx, name).unwrap().id;
+        set_slot(ctx, at(s), at(e), Slot::Topic(id)).unwrap();
+    }
+
+    fn closed_run(ctx: &mut Ctx, topic: &str, s: i64, e: i64) {
+        set_now(ctx, s);
+        tracking::service::start(ctx, Some(topic)).unwrap();
+        set_now(ctx, e);
+        tracking::service::stop(ctx).unwrap();
+    }
+
+    #[test]
+    fn insert_inside_row_splits_it_and_undo_restores() {
+        let mut ctx = ctx_at(0);
+        closed_run(&mut ctx, "acme", 9 * H, 12 * H);
+        let before = rows(&ctx);
+        insert(&mut ctx, 10 * H, 11 * H, "beta");
+        assert_eq!(
+            rows(&ctx),
+            vec![
+                ("acme".into(), 9 * H, 10 * H),
+                ("beta".into(), 10 * H, 11 * H),
+                ("acme".into(), 11 * H, 12 * H),
+            ]
+        );
+        assert!(undo(&mut ctx).unwrap());
+        assert_eq!(rows(&ctx), before);
+    }
+
+    #[test]
+    fn insert_spanning_two_rows_and_covering_one() {
+        let mut ctx = ctx_at(0);
+        closed_run(&mut ctx, "a", 9 * H, 10 * H);
+        closed_run(&mut ctx, "b", 10 * H, 11 * H);
+        closed_run(&mut ctx, "c", 11 * H, 12 * H);
+        insert(&mut ctx, 9 * H + 30 * MIN, 11 * H + 30 * MIN, "x");
+        assert_eq!(
+            rows(&ctx),
+            vec![
+                ("a".into(), 9 * H, 9 * H + 30 * MIN),
+                ("x".into(), 9 * H + 30 * MIN, 11 * H + 30 * MIN),
+                ("c".into(), 11 * H + 30 * MIN, 12 * H),
+            ]
+        );
+    }
+
+    #[test]
+    fn insert_touching_a_break_keeps_it() {
+        let mut ctx = ctx_at(9 * H);
+        tracking::service::start(&mut ctx, Some("acme")).unwrap();
+        set_now(&mut ctx, 10 * H);
+        tracking::service::take_break(&mut ctx, None, None).unwrap();
+        set_now(&mut ctx, 11 * H);
+        tracking::service::take_break(&mut ctx, None, None).unwrap();
+        set_now(&mut ctx, 12 * H);
+        tracking::service::stop(&mut ctx).unwrap();
+        insert(&mut ctx, 9 * H + 30 * MIN, 10 * H, "beta");
+        assert_eq!(
+            rows(&ctx),
+            vec![
+                ("acme".into(), 9 * H, 9 * H + 30 * MIN),
+                ("beta".into(), 9 * H + 30 * MIN, 10 * H),
+                ("break".into(), 10 * H, 11 * H),
+                ("acme".into(), 11 * H, 12 * H),
+            ]
+        );
+    }
+
     #[test]
     fn undo_empty_is_none() {
         let mut ctx = ctx_at(0);

@@ -46,6 +46,7 @@ Upgrading from a build named `lt`: `cargo install` does not remove `~/.cargo/bin
 
 ```sh
 lazytrack start acme      # start or switch the timer; no topic resumes the last one
+lazytrack start acme --at 9:30   # forgot to start: acme since 9:30 wins over what ran since
 lazytrack break           # start or end a break
 lazytrack note "call"     # attach a note to now
 lazytrack stop

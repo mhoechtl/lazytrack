@@ -78,6 +78,8 @@ pub enum Error {
     },
     /// `--at` value that is not a clock time.
     BadTime(String),
+    /// Insert text that is not `HH:MM-HH:MM topic`.
+    BadInsert(String),
     /// `--for` value that is not a usable duration.
     BadDuration(String),
     /// Ending a break at a time before it started.
@@ -123,6 +125,9 @@ impl fmt::Display for Error {
                 write!(f, "`{typed}` matches {}; type more", names.join(", "))
             }
             Self::BadTime(t) => write!(f, "`{t}` is not a time; use HH:MM, e.g. 12:15"),
+            Self::BadInsert(t) => {
+                write!(f, "`{t}` is not HH:MM-HH:MM topic, e.g. 10:00-11:00 acme")
+            }
             Self::BadDuration(t) => {
                 write!(f, "`{t}` is not a duration; use e.g. 30m or 1h15m")
             }

@@ -237,6 +237,23 @@ pub fn check_start_at(at: Instant, now: Instant, cutoff: Cutoff) -> Result<(), E
     Ok(())
 }
 
+/// `HH:MM-HH:MM topic` for an inserted past entry: the range (start as [`parse_clock`],
+/// end as [`parse_clock_after`]) and the trimmed topic name.
+pub fn parse_insert(text: &str, now: Instant) -> Result<(Instant, Instant, &str), Error> {
+    let bad = || Error::BadInsert(text.to_owned());
+    let (range, name) = text
+        .trim()
+        .split_once(char::is_whitespace)
+        .ok_or_else(bad)?;
+    let (a, b) = range.split_once('-').ok_or_else(bad)?;
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(bad());
+    }
+    let start = parse_clock(a, now)?;
+    Ok((start, parse_clock_after(b, start, now)?, name))
+}
+
 /// First occurrence of `HH:MM` strictly after `after` (in `after`'s offset).
 /// [`Error::FutureEnd`] when that is later than `now`.
 pub fn parse_clock_after(text: &str, after: Instant, now: Instant) -> Result<Instant, Error> {
@@ -588,6 +605,30 @@ mod tests {
         assert!(matches!(
             check_start_at(local("2026-03-09T02:59:00Z"), now, cutoff),
             Err(Error::StartTooEarly)
+        ));
+    }
+
+    #[test]
+    fn insert_parses_range_and_name() {
+        let now = local("2026-03-10T12:00:00Z");
+        let (s, e, n) = parse_insert(" 10:00-11:30  acme web ", now).unwrap();
+        assert_eq!(
+            (s, e, n),
+            (
+                local("2026-03-10T09:00:00Z"),
+                local("2026-03-10T10:30:00Z"),
+                "acme web"
+            )
+        );
+        for t in ["10:00-11:00", "10:00 acme", "acme"] {
+            assert!(
+                matches!(parse_insert(t, now), Err(Error::BadInsert(_))),
+                "{t}"
+            );
+        }
+        assert!(matches!(
+            parse_insert("12:30-14:00 x", local("2026-03-10T12:00:00Z")),
+            Err(Error::FutureEnd)
         ));
     }
 

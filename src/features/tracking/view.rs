@@ -19,6 +19,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("S", "stop"),
     ("b", "break"),
     ("n", "note"),
+    ("i", "insert"),
     ("a", "reassign"),
     ("e", "edit"),
     ("d", "delete / drop agent"),
@@ -44,6 +45,10 @@ pub enum Mode {
     },
     /// `HH:MM-HH:MM` for the selected row.
     EditTime {
+        input: TextInput,
+    },
+    /// `HH:MM-HH:MM topic`: a past entry over whatever ran then.
+    Insert {
         input: TextInput,
     },
     /// `HH:MM` to split the selected row at.
@@ -137,6 +142,12 @@ fn valid_range(text: &str) -> bool {
         .is_some_and(|(a, b)| valid_clock(a) && valid_clock(b))
 }
 
+/// `HH:MM-HH:MM topic`.
+fn valid_insert(text: &str) -> bool {
+    text.split_once(char::is_whitespace)
+        .is_some_and(|(range, name)| valid_range(range) && !name.trim().is_empty())
+}
+
 fn valid_name(text: &str) -> bool {
     !text.is_empty()
 }
@@ -174,6 +185,8 @@ pub enum Effect {
     Stop,
     ToggleBreak,
     Note(String),
+    /// Insert a past entry from `HH:MM-HH:MM topic`.
+    Insert(String),
     /// Rows are identified by their start. `topic: None` = break.
     Reassign {
         start: Instant,
@@ -338,6 +351,12 @@ fn on_key(state: &mut State, key: KeyEvent) -> Effect {
                 state.selected = state.selected.map(|i| i.saturating_sub(1));
                 Effect::None
             }
+            KeyCode::Char('i') => {
+                state.mode = Mode::Insert {
+                    input: TextInput::default(),
+                };
+                Effect::None
+            }
             KeyCode::Char('u') => Effect::Undo,
             KeyCode::Char('E') => end_at_mode(state),
             KeyCode::Char(c @ ('a' | 'e' | 'd' | 'm' | 'c')) => row_key(state, c),
@@ -422,6 +441,19 @@ fn edit_key(state: &mut State, mode: Mode, key: KeyEvent) -> Effect {
             }
         },
         m @ (Mode::RenameTopic { .. } | Mode::ConfirmMerge { .. }) => rename_key(state, m, key),
+        Mode::Insert { mut input } => match text_key(
+            &mut input,
+            key,
+            valid_insert,
+            "use HH:MM-HH:MM topic, e.g. 10:00-11:00 acme",
+        ) {
+            Some(text) => Effect::Insert(text),
+            None if key.code == KeyCode::Esc => Effect::None,
+            None => {
+                state.mode = Mode::Insert { input };
+                Effect::None
+            }
+        },
         Mode::Cut { mut input } => {
             match text_key(&mut input, key, valid_clock, "use HH:MM, e.g. 12:30") {
                 Some(at) => match state.selected_row() {
@@ -764,6 +796,7 @@ pub fn draw(state: &State, frame: &mut Frame, area: Rect) {
         Mode::Note { input } => draw_input(frame, area, input, " Note "),
         Mode::EditTime { input } => draw_input(frame, area, input, " Edit HH:MM-HH:MM "),
         Mode::Cut { input } => draw_input(frame, area, input, " Cut at HH:MM "),
+        Mode::Insert { input } => draw_input(frame, area, input, " Insert HH:MM-HH:MM topic "),
         Mode::RenameTopic { input, .. } => draw_input(frame, area, input, " Rename topic "),
         Mode::ConfirmMerge { into, .. } => {
             let confirm = TextInput {
@@ -938,6 +971,23 @@ mod tests {
             KeyCode::Backspace,
         ]);
         assert_eq!((i.text.as_str(), i.cursor), ("09:00-10:0", 9));
+    }
+
+    #[test]
+    fn insert_key_emits_text() {
+        let mut s = loaded(0, None, None);
+        update(&mut s, key(KeyCode::Char('i')));
+        for c in "10:00-11:00".chars() {
+            update(&mut s, key(KeyCode::Char(c)));
+        }
+        assert_eq!(update(&mut s, key(KeyCode::Enter)), Effect::None);
+        for c in " acme".chars() {
+            update(&mut s, key(KeyCode::Char(c)));
+        }
+        assert_eq!(
+            update(&mut s, key(KeyCode::Enter)),
+            Effect::Insert("10:00-11:00 acme".to_owned())
+        );
     }
 
     #[test]
