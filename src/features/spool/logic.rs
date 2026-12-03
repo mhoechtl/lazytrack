@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use super::model::{Chunk, SpoolLine};
+use super::model::{Chunk, Source, SpoolLine};
 use crate::core::time::Instant;
 
 /// `kind` stored when the input object has no top-level `"kind"` string.
@@ -36,20 +36,29 @@ pub fn valid_source(source: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
-/// Sub-stream of a stored line (`events.stream`): the agent session id for agent
-/// sources, `None` for others.
+/// The registered source named `name`.
 #[must_use]
-pub fn stream_of(source: &str, data_json: &str) -> Option<String> {
-    if source != crate::features::claude::SOURCE {
+pub fn registered<'a>(sources: &'a [Source], name: &str) -> Option<&'a Source> {
+    sources.iter().find(|s| s.name == name)
+}
+
+/// Keep only the source's allowed keys of a canonical `data_json`, and return the
+/// stream value. `None` when the JSON is not an object.
+#[must_use]
+pub fn vet(source: &Source, data_json: &str) -> Option<(String, Option<String>)> {
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(data_json) else {
         return None;
-    }
-    match serde_json::from_str::<Value>(data_json)
-        .ok()?
-        .get("session_id")?
-    {
-        Value::String(s) => Some(s.clone()),
-        _ => None,
-    }
+    };
+    let kept: Map<String, Value> = map
+        .into_iter()
+        .filter(|(k, _)| source.fields.contains(&k.as_str()))
+        .collect();
+    let stream = source
+        .stream
+        .and_then(|k| kept.get(k))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    Some((Value::Object(kept).to_string(), stream))
 }
 
 /// Wrap a JSON object from stdin into one spool line ending in `\n`.

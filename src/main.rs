@@ -29,7 +29,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let db = cli.db.clone();
             claude::cmd::event(&move |cwd| rules::hook_redact(db.as_deref(), cwd));
         } else {
-            spool::cmd::event(source);
+            spool::cmd::event(source, rules::SOURCES);
         }
         return Ok(());
     }
@@ -41,6 +41,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         config,
     };
     let home = rules::home();
+    let mut unknown_spool = 0;
     if let Ok(dir) = spool::service::dir() {
         let now = ctx.clock.now().utc;
         match matching::service::load(ctx.db.conn(), &home) {
@@ -52,8 +53,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 let r = rules::of(&m);
                 let scrub = rules::drain_scrub(&r);
-                if let Err(e) = spool::service::drain(ctx.db.conn_mut(), &dir, now, &scrub) {
-                    eprintln!("lazytrack: spool drain failed: {e}");
+                match spool::service::drain(ctx.db.conn_mut(), rules::SOURCES, &dir, now, &scrub) {
+                    Ok(s) => unknown_spool = s.unknown,
+                    Err(e) => eprintln!("lazytrack: spool drain failed: {e}"),
                 }
                 match claude::service::ingest(ctx.db.conn_mut(), now, &r) {
                     Ok(s) => {
@@ -85,7 +87,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             tracking::cmd::start(&mut ctx, Some(joined.as_str()).filter(|s| !s.is_empty()))?;
         }
         Command::Stop => tracking::cmd::stop(&mut ctx)?,
-        Command::Status => tracking::cmd::status(&ctx)?,
+        Command::Status => {
+            tracking::cmd::status(&ctx)?;
+            if unknown_spool > 0 {
+                println!("{unknown_spool} spool files from unknown sources (not stored)");
+            }
+        }
         Command::Break { length, at } => {
             tracking::cmd::take_break(&mut ctx, at.as_deref(), length.as_deref())?;
         }

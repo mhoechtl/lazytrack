@@ -2,6 +2,7 @@
 
 use std::io::Read;
 
+use super::model::Source;
 use super::{logic, service};
 use crate::core::time::{Clock, SystemClock};
 
@@ -9,7 +10,11 @@ use crate::core::time::{Clock, SystemClock};
 const MAX_INPUT_BYTES: u64 = 1024 * 1024;
 
 /// Append stdin JSON to the spool. Every error is swallowed: hooks must never break.
-pub fn event(source: &str) {
+/// An unregistered source writes nothing and still exits 0.
+pub fn event(source: &str, sources: &[Source]) {
+    if logic::registered(sources, source).is_none() {
+        return;
+    }
     let Some(input) = read_stdin(MAX_INPUT_BYTES) else {
         return;
     };

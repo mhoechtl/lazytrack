@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use rusqlite::Connection;
 
-use super::model::{DrainStats, SpoolLine};
+use super::model::{DrainStats, Source, SpoolLine};
 use super::{logic, store};
 use crate::core::error::Result;
 use crate::core::xdg_dir;
@@ -61,12 +61,14 @@ pub type Scrub<'a> = &'a dyn Fn(&str, &mut SpoolLine) -> Option<i64>;
 /// `scrub` first. A missing dir drains nothing.
 pub fn drain(
     conn: &mut Connection,
+    sources: &[Source],
     dir: &Path,
     now: jiff::Timestamp,
     scrub: Scrub<'_>,
 ) -> Result<DrainStats> {
     drain_with(
         conn,
+        sources,
         dir,
         now,
         scrub,
@@ -79,6 +81,7 @@ pub fn drain(
 
 fn drain_with(
     conn: &mut Connection,
+    sources: &[Source],
     dir: &Path,
     now: jiff::Timestamp,
     scrub: Scrub<'_>,
@@ -97,27 +100,34 @@ fn drain_with(
         .collect();
     names.sort();
     for name in names {
-        drain_file(conn, dir, &name, now, scrub, opts, &mut stats)?;
+        let Some(reg) = logic::source_of(&name).and_then(|s| logic::registered(sources, s)) else {
+            stats.unknown += 1;
+            continue;
+        };
+        let s = drain_file(conn, reg, dir, &name, now, scrub, opts)?;
+        stats.inserted += s.inserted;
+        stats.duplicates += s.duplicates;
+        stats.corrupt += s.corrupt;
+        stats.rotated += s.rotated;
     }
     Ok(stats)
 }
 
 fn drain_file(
     conn: &mut Connection,
+    reg: &Source,
     dir: &Path,
     name: &str,
     now: jiff::Timestamp,
     scrub: Scrub<'_>,
     opts: &DrainOpts,
-    stats: &mut DrainStats,
-) -> Result<()> {
-    let Some(source) = logic::source_of(name) else {
-        return Ok(());
-    };
+) -> Result<DrainStats> {
+    let mut stats = DrainStats::default();
+    let source = reg.name;
     let path = dir.join(name);
     let mut f = match File::open(&path) {
         Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(stats),
         Err(e) => return Err(e.into()),
     };
     let meta = f.metadata()?;
@@ -132,7 +142,11 @@ fn drain_file(
     let tx = conn.transaction()?;
     for mut line in chunk.lines {
         let redact_rule = scrub(source, &mut line);
-        let stream = logic::stream_of(source, &line.data_json);
+        let Some((data_json, stream)) = logic::vet(reg, &line.data_json) else {
+            stats.corrupt += 1;
+            continue;
+        };
+        line.data_json = data_json;
         if store::insert_event(&tx, source, &line, stream.as_deref(), redact_rule)? {
             stats.inserted += 1;
         } else {
@@ -157,7 +171,7 @@ fn drain_file(
         fs::remove_file(&path)?;
         store::delete_offset(conn, name)?;
     }
-    Ok(())
+    Ok(stats)
 }
 
 fn older_than(meta: &fs::Metadata, now: jiff::Timestamp, grace: Duration) -> bool {
@@ -197,6 +211,41 @@ mod tests {
     }
 
     const NO_SCRUB: Scrub<'static> = &|_, _| None;
+    const TEST_SOURCES: &[Source] = &[Source {
+        name: "test",
+        fields: &["n", "kind"],
+        stream: None,
+    }];
+
+    #[test]
+    fn unregistered_source_is_counted_and_left_on_disk() {
+        let d = temp("unknown");
+        append(&d, "stranger", &line(1)).unwrap();
+        let mut db = db::open_in_memory().unwrap();
+        let s = drain(db.conn_mut(), TEST_SOURCES, &d, t0(), NO_SCRUB).unwrap();
+        assert_eq!((s.inserted, s.unknown), (0, 1));
+        assert!(d.join("stranger.jsonl").exists());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn unlisted_fields_are_dropped() {
+        let d = temp("fields");
+        let now = crate::core::time::Instant {
+            utc: t0(),
+            offset: jiff::tz::Offset::UTC,
+        };
+        let l = logic::encode_line(br#"{"n":1,"secret":"LTMARKER"}"#, now).unwrap();
+        append(&d, "test", &l).unwrap();
+        let mut db = db::open_in_memory().unwrap();
+        drain(db.conn_mut(), TEST_SOURCES, &d, t0(), NO_SCRUB).unwrap();
+        let data: String = db
+            .conn()
+            .query_row("SELECT data_json FROM events", [], |r| r.get(0))
+            .unwrap();
+        assert!(!data.contains("LTMARKER"), "{data}");
+        fs::remove_dir_all(&d).unwrap();
+    }
 
     #[test]
     fn scrub_rewrites_and_marks_redacted() {
@@ -211,7 +260,7 @@ mod tests {
             }
             None
         };
-        drain(db.conn_mut(), &d, t0(), scrub).unwrap();
+        drain(db.conn_mut(), TEST_SOURCES, &d, t0(), scrub).unwrap();
         let rows: Vec<(String, i64)> = db
             .conn()
             .prepare("SELECT data_json, text_state FROM events ORDER BY id")
@@ -234,10 +283,10 @@ mod tests {
         append(&d, "test", &line(1)).unwrap();
         let mut db = db::open_in_memory().unwrap();
         let now = t0();
-        drain(db.conn_mut(), &d, now, NO_SCRUB).unwrap();
+        drain(db.conn_mut(), TEST_SOURCES, &d, now, NO_SCRUB).unwrap();
         assert!(!d.join("test.jsonl").exists());
         let later = now + jiff::SignedDuration::from_secs(3600);
-        drain(db.conn_mut(), &d, later, NO_SCRUB).unwrap();
+        drain(db.conn_mut(), TEST_SOURCES, &d, later, NO_SCRUB).unwrap();
         assert_eq!(fs::read_dir(&d).unwrap().count(), 0);
         assert_eq!(count(db.conn()), 1);
         fs::remove_dir_all(&d).unwrap();
@@ -250,11 +299,15 @@ mod tests {
         append(&d, "test", &line(2)).unwrap();
         let mut db = db::open_in_memory().unwrap();
         assert_eq!(
-            drain(db.conn_mut(), &d, t0(), NO_SCRUB).unwrap().inserted,
+            drain(db.conn_mut(), TEST_SOURCES, &d, t0(), NO_SCRUB)
+                .unwrap()
+                .inserted,
             2
         );
         assert_eq!(
-            drain(db.conn_mut(), &d, t0(), NO_SCRUB).unwrap().inserted,
+            drain(db.conn_mut(), TEST_SOURCES, &d, t0(), NO_SCRUB)
+                .unwrap()
+                .inserted,
             0
         );
         assert_eq!(count(db.conn()), 2);
@@ -269,10 +322,10 @@ mod tests {
         append(&d, "test", &line(1)).unwrap();
         append(&d, "test", a).unwrap();
         let mut db = db::open_in_memory().unwrap();
-        drain(db.conn_mut(), &d, t0(), NO_SCRUB).unwrap();
+        drain(db.conn_mut(), TEST_SOURCES, &d, t0(), NO_SCRUB).unwrap();
         assert_eq!(count(db.conn()), 1);
         append(&d, "test", b).unwrap();
-        drain(db.conn_mut(), &d, t0(), NO_SCRUB).unwrap();
+        drain(db.conn_mut(), TEST_SOURCES, &d, t0(), NO_SCRUB).unwrap();
         assert_eq!(count(db.conn()), 2);
         fs::remove_dir_all(&d).unwrap();
     }
@@ -289,12 +342,12 @@ mod tests {
                  CREATE TEMP TRIGGER fu BEFORE UPDATE ON spool_offsets BEGIN SELECT RAISE(ABORT, 'boom'); END;",
             )
             .unwrap();
-        assert!(drain(db.conn_mut(), &d, t0(), NO_SCRUB).is_err());
+        assert!(drain(db.conn_mut(), TEST_SOURCES, &d, t0(), NO_SCRUB).is_err());
         assert_eq!(count(db.conn()), 0);
         db.conn()
             .execute_batch("DROP TRIGGER fi; DROP TRIGGER fu;")
             .unwrap();
-        drain(db.conn_mut(), &d, t0(), NO_SCRUB).unwrap();
+        drain(db.conn_mut(), TEST_SOURCES, &d, t0(), NO_SCRUB).unwrap();
         assert_eq!(count(db.conn()), 2);
         fs::remove_dir_all(&d).unwrap();
     }
@@ -304,9 +357,9 @@ mod tests {
         let d = temp("dup");
         append(&d, "test", &line(1)).unwrap();
         let mut db = db::open_in_memory().unwrap();
-        drain(db.conn_mut(), &d, t0(), NO_SCRUB).unwrap();
+        drain(db.conn_mut(), TEST_SOURCES, &d, t0(), NO_SCRUB).unwrap();
         db.conn().execute("DELETE FROM spool_offsets", []).unwrap();
-        let s = drain(db.conn_mut(), &d, t0(), NO_SCRUB).unwrap();
+        let s = drain(db.conn_mut(), TEST_SOURCES, &d, t0(), NO_SCRUB).unwrap();
         assert_eq!((s.inserted, s.duplicates), (0, 1));
         assert_eq!(count(db.conn()), 1);
         fs::remove_dir_all(&d).unwrap();
@@ -319,27 +372,33 @@ mod tests {
             rotate_bytes: u64::MAX,
             rot_grace: ROT_GRACE,
         };
-        let drain = |c: &mut Connection, d: &Path, now, s| drain_with(c, d, now, s, &keep);
+        let drain = |c: &mut Connection, srcs: &[Source], d: &Path, now, s| {
+            drain_with(c, srcs, d, now, s, &keep)
+        };
         for n in 1..=3 {
             append(&d, "test", &line(n)).unwrap();
         }
         let mut db = db::open_in_memory().unwrap();
-        drain(db.conn_mut(), &d, t0(), NO_SCRUB).unwrap();
+        drain(db.conn_mut(), TEST_SOURCES, &d, t0(), NO_SCRUB).unwrap();
         let p = d.join("test.jsonl");
         fs::remove_file(&p).unwrap();
         append(&d, "test", &line(4)).unwrap();
         assert_eq!(
-            drain(db.conn_mut(), &d, t0(), NO_SCRUB).unwrap().inserted,
+            drain(db.conn_mut(), TEST_SOURCES, &d, t0(), NO_SCRUB)
+                .unwrap()
+                .inserted,
             1
         );
         append(&d, "test", &line(5)).unwrap();
-        drain(db.conn_mut(), &d, t0(), NO_SCRUB).unwrap();
+        drain(db.conn_mut(), TEST_SOURCES, &d, t0(), NO_SCRUB).unwrap();
         // Truncate in place: same inode, len below stored offset.
         let f = OpenOptions::new().write(true).open(&p).unwrap();
         f.set_len(0).unwrap();
         append(&d, "test", &line(6)).unwrap();
         assert_eq!(
-            drain(db.conn_mut(), &d, t0(), NO_SCRUB).unwrap().inserted,
+            drain(db.conn_mut(), TEST_SOURCES, &d, t0(), NO_SCRUB)
+                .unwrap()
+                .inserted,
             1
         );
         assert_eq!(count(db.conn()), 6);
@@ -361,7 +420,7 @@ mod tests {
         let mut db = db::open_in_memory().unwrap();
         let now = t0();
         assert_eq!(
-            drain_with(db.conn_mut(), &d, now, NO_SCRUB, &opts)
+            drain_with(db.conn_mut(), TEST_SOURCES, &d, now, NO_SCRUB, &opts)
                 .unwrap()
                 .rotated,
             1
@@ -369,7 +428,7 @@ mod tests {
         assert!(!d.join("test.jsonl").exists());
         old.write_all(&line(2)).unwrap();
         append(&d, "test", &line(3)).unwrap();
-        drain_with(db.conn_mut(), &d, now, NO_SCRUB, &opts).unwrap();
+        drain_with(db.conn_mut(), TEST_SOURCES, &d, now, NO_SCRUB, &opts).unwrap();
         assert_eq!(count(db.conn()), 3);
         let rots = || {
             fs::read_dir(&d)
@@ -385,8 +444,8 @@ mod tests {
         };
         assert!(rots() >= 1);
         let later = now + jiff::SignedDuration::from_secs(3600);
-        drain_with(db.conn_mut(), &d, later, NO_SCRUB, &opts).unwrap();
-        drain_with(db.conn_mut(), &d, later, NO_SCRUB, &opts).unwrap();
+        drain_with(db.conn_mut(), TEST_SOURCES, &d, later, NO_SCRUB, &opts).unwrap();
+        drain_with(db.conn_mut(), TEST_SOURCES, &d, later, NO_SCRUB, &opts).unwrap();
         assert_eq!(rots(), 0);
         let offset_rows: i64 = db
             .conn()

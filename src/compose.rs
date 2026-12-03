@@ -13,7 +13,7 @@ use crate::core::time::{Day, Instant, day_of};
 use crate::features::agent::{self, Assignment, Rules, SessionFacts};
 use crate::features::claude;
 use crate::features::matching::{self, Matcher, Subject};
-use crate::features::spool::SpoolLine;
+use crate::features::spool::{self, SpoolLine};
 use crate::features::tracking::Slot;
 use crate::features::{attribution, report, review};
 
@@ -45,6 +45,14 @@ pub fn of(m: &Matcher) -> Rules<'_> {
         topic_of: Box::new(|id| m.topic_of(id)),
     }
 }
+
+/// Sources the spool drain stores. A new source is a code change here, never a
+/// runtime setting.
+pub const SOURCES: &[spool::Source] = &[spool::Source {
+    name: claude::SOURCE,
+    fields: claude::SPOOL_FIELDS,
+    stream: Some("session_id"),
+}];
 
 /// Drain step: redact claude lines a rule makes private before they are stored.
 /// Remotes are looked up once per directory for the run.

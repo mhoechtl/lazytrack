@@ -27,4 +27,17 @@ pub struct DrainStats {
     pub duplicates: usize,
     pub corrupt: usize,
     pub rotated: usize,
+    /// Spool files of unregistered sources: left on disk, never stored.
+    pub unknown: usize,
+}
+
+/// A source the drain stores. Anything else in the spool is ignored, so no writer
+/// can put text into the DB that no adapter vetted.
+#[derive(Debug, Clone, Copy)]
+pub struct Source {
+    pub name: &'static str,
+    /// Top-level `data` keys kept; every other key is dropped before storing.
+    pub fields: &'static [&'static str],
+    /// `data` key whose string value becomes `events.stream`.
+    pub stream: Option<&'static str>,
 }
