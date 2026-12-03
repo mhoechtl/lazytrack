@@ -132,3 +132,34 @@ fn hook_version_and_extra_args_are_accepted_and_unknown_fields_dropped() {
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Hot path (ticket 07 rules): the hook never waits on the write busy timeout.
+#[test]
+fn hook_is_fast_without_db_and_with_locked_db() {
+    let dir = fresh_dir("hot");
+    let db = dir.join("t.db");
+    let input = br#"{"session_id":"s1","cwd":"/nowhere","hook_event_name":"Stop"}"#;
+    let args = ["--db", db.to_str().unwrap(), "event", "claude"];
+    let timed = |label: &str| {
+        let t = std::time::Instant::now();
+        let out = lazytrack(&dir, &args, input);
+        let ms = t.elapsed().as_millis();
+        assert!(out.status.success());
+        assert!(ms < 2000, "{label}: {ms} ms");
+    };
+    timed("missing db");
+    assert!(!db.exists(), "the hook must not create the DB");
+    assert!(
+        lazytrack(&dir, &["--db", db.to_str().unwrap(), "status"], b"")
+            .status
+            .success()
+    );
+    let c = rusqlite::Connection::open(&db).unwrap();
+    // WAL readers pass a plain write lock; exclusive locking mode shuts them out too.
+    c.execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT; BEGIN EXCLUSIVE")
+        .unwrap();
+    timed("locked db");
+    drop(c);
+    assert!(spool(&dir).contains(r#""kind":"Stop""#));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
