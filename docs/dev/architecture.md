@@ -28,7 +28,7 @@ src/
     setup/           # lazytrack setup, lazytrack doctor
   tui/               # app shell, layout, key routing, theme
 migrations/          # NNN_name.sql
-claude-plugin/       # hooks.json
+claude-plugin/       # hooks.json, bin/ scripts, commands/ (`/track`)
 ```
 
 ### Inside a feature: four layers
