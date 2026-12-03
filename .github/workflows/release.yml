@@ -34,6 +34,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: jdx/mise-action@v2
+        with:
+          # Only the compiler: the build needs none of the other mise tools.
+          install_args: rust
       - run: sudo apt-get update && sudo apt-get install -y musl-tools
       - name: Build
         run: |
