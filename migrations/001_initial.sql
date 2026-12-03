@@ -35,7 +35,10 @@ CREATE TABLE topics (
   name          TEXT NOT NULL,
   client        TEXT,
   active        INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
-  created_at_ts INTEGER NOT NULL
+  created_at_ts INTEGER NOT NULL,
+  -- Set by a merge (archived too): the name still resolves, to this topic. Always the
+  -- final target; a later merge repoints, so no chains (D21).
+  merged_into   INTEGER REFERENCES topics(id)
 ) STRICT;
 CREATE UNIQUE INDEX topics_name ON topics(lower(name));
 

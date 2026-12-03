@@ -70,13 +70,30 @@ pub fn name_taken(conn: &Connection, name: &str, id: TopicId) -> Result<Option<T
         .optional()?)
 }
 
-/// Create the topic, or reactivate an archived one of the same name: inserting
-/// would collide with it in the unique index.
+/// The topic `id` was merged into, if any.
+pub fn merged_into(conn: &Connection, id: TopicId) -> Result<Option<TopicId>> {
+    Ok(conn
+        .query_row(
+            "SELECT merged_into FROM topics WHERE id = ?1",
+            [id.0],
+            |r| r.get::<_, Option<i64>>(0),
+        )
+        .optional()?
+        .flatten()
+        .map(TopicId))
+}
+
+/// Record that `from` was merged into `into`, and repoint earlier merges into `from`.
+pub fn set_merged(conn: &Connection, from: TopicId, into: TopicId) -> Result<()> {
+    conn.execute(
+        "UPDATE topics SET merged_into = ?2 WHERE id = ?1 OR merged_into = ?1",
+        (from.0, into.0),
+    )?;
+    Ok(())
+}
+
+/// Insert a topic. Callers check the name is free first (see `service::named`).
 pub fn insert_topic(conn: &Connection, name: &str, now: jiff::Timestamp) -> Result<Topic> {
-    if let Some(t) = find_topic(conn, name)? {
-        set_active(conn, t.id, true)?;
-        return Ok(t);
-    }
     conn.execute(
         "INSERT INTO topics(name, created_at_ts) VALUES (?1, ?2)",
         (name, now.as_millisecond()),

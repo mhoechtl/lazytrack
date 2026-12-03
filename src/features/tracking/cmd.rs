@@ -10,6 +10,9 @@ use crate::core::time::{Instant, day_of};
 pub fn start(ctx: &mut Ctx, topic: Option<&str>) -> Result<(), Error> {
     match service::start(ctx, topic)? {
         Started::New(t) => println!("started {} (new topic)", t.name),
+        Started::Merged { from, to } => {
+            println!("{from} was merged into {}, started {}", to.name, to.name);
+        }
         Started::Resumed(t) => println!("started {}", t.name),
         Started::Switched { from, to } => println!("switched {} -> {}", from.name, to.name),
         Started::AlreadyRunning { topic, elapsed } => {

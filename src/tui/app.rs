@@ -395,6 +395,9 @@ fn run_effect(ctx: &mut Ctx, effect: Effect) -> Msg {
         Effect::None => return Msg::Done(String::new()),
         Effect::Start(t) => service::start(ctx, t.as_deref()).map(|s| match s {
             Started::New(t) => format!("started new topic {}", t.name),
+            Started::Merged { from, to } => {
+                format!("{from} was merged into {}, started {}", to.name, to.name)
+            }
             Started::Resumed(t) => format!("resumed {}", t.name),
             Started::Switched { from, to } => format!("switched {} → {}", from.name, to.name),
             Started::AlreadyRunning { topic, .. } => format!("{} already running", topic.name),

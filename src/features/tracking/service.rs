@@ -20,6 +20,11 @@ pub enum Started {
         topic: Topic,
         elapsed: SignedDuration,
     },
+    /// The typed name `from` was merged away; its target `to` was started instead.
+    Merged {
+        from: String,
+        to: Topic,
+    },
 }
 
 pub enum Stopped {
@@ -86,22 +91,22 @@ pub fn start(ctx: &mut Ctx, typed: Option<&str>) -> Result<Started, Error> {
     let current = logic::running_topic(&events, now);
     let on_break = open_break(&events, now).is_some();
     let typed = typed.map(str::trim).filter(|t| !t.is_empty());
-    let (target, is_new) = match typed {
+    let (target, how) = match typed {
         None => (
             load(&tx, logic::last_topic(&events).ok_or(Error::NoLastTopic)?)?,
-            false,
+            Named::Existing,
         ),
         Some(t) => {
             let topics = store::topics(&tx)?;
             match logic::resolve(t, &topics) {
-                Resolve::Found(found) => (found.clone(), false),
+                Resolve::Found(found) => (found.clone(), Named::Existing),
                 Resolve::Ambiguous(hits) => {
                     return Err(Error::Ambiguous {
                         typed: t.to_owned(),
                         names: hits.into_iter().map(|h| h.name.clone()).collect(),
                     });
                 }
-                Resolve::New => (store::insert_topic(&tx, t, now.utc)?, true),
+                Resolve::New => named(&tx, t, now.utc)?,
             }
         }
     };
@@ -117,8 +122,16 @@ pub fn start(ctx: &mut Ctx, typed: Option<&str>) -> Result<Started, Error> {
             from: load(&tx, t)?,
             to: target.clone(),
         },
-        None if is_new => Started::New(target.clone()),
+        None if how == Named::New => Started::New(target.clone()),
         None => Started::Resumed(target.clone()),
+    };
+    // One notice instead of a prompt: the typed name was merged away (D21).
+    let result = match how {
+        Named::Merged(from) => Started::Merged {
+            from,
+            to: target.clone(),
+        },
+        _ => result,
     };
     store::insert_event(&tx, now, TimerKind::Start(target.id), now.utc)?;
     tx.commit()?;
@@ -305,7 +318,42 @@ pub fn ensure_topic(ctx: &mut Ctx, name: &str) -> Result<Topic, Error> {
     {
         return Ok(t.clone());
     }
-    Ok(store::insert_topic(conn, name, now)?)
+    Ok(named(conn, name, now)?.0)
+}
+
+/// How a typed name became a topic.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Named {
+    /// An active topic matched.
+    Existing,
+    New,
+    /// An archived topic of that name, made active again.
+    Reactivated,
+    /// The name (as stored) was merged away; the topic is its merge target.
+    Merged(String),
+}
+
+/// The one place a typed name that no active topic has becomes a topic: the target of
+/// a merged-away topic of that name (D21), an archived topic made active again, or a
+/// new one. Inserting blindly would collide with the archived name in the unique index.
+pub fn named(
+    conn: &Connection,
+    name: &str,
+    now: jiff::Timestamp,
+) -> crate::core::error::Result<(Topic, Named)> {
+    let Some(old) = store::find_topic(conn, name)? else {
+        return Ok((store::insert_topic(conn, name, now)?, Named::New));
+    };
+    if let Some(into) = store::merged_into(conn, old.id)? {
+        store::set_active(conn, into, true)?;
+        let target = store::topic(conn, into)?.unwrap_or(Topic {
+            id: into,
+            name: format!("#{}", into.0),
+        });
+        return Ok((target, Named::Merged(old.name)));
+    }
+    store::set_active(conn, old.id, true)?;
+    Ok((old, Named::Reactivated))
 }
 
 /// Outcome of a topic rename.
@@ -363,19 +411,26 @@ pub fn rename(
             }
         }
         (Some(into), None) => return Ok(Renamed::Conflict { into }),
-        (Some(into), Some(merge)) => {
-            store::move_events(&tx, id, into.id)?;
-            merge(&tx, id, into.id)?;
-            store::set_active(&tx, id, false)?;
-            store::rename_topic(&tx, into.id, new)?;
-            store::set_active(&tx, into.id, true)?;
-            Renamed::Merged {
-                from,
-                into: Topic {
-                    id: into.id,
+        (Some(taken), Some(merge)) => {
+            // A merged-away name belongs to its target; that target keeps its name,
+            // since `taken` still holds `new` in the unique index.
+            let into = if let Some(root) = store::merged_into(&tx, taken.id)? {
+                load(&tx, root)?
+            } else {
+                store::rename_topic(&tx, taken.id, new)?;
+                Topic {
+                    id: taken.id,
                     name: new.to_owned(),
-                },
+                }
+            };
+            if into.id != id {
+                store::move_events(&tx, id, into.id)?;
+                merge(&tx, id, into.id)?;
+                store::set_active(&tx, id, false)?;
+                store::set_merged(&tx, id, into.id)?;
             }
+            store::set_active(&tx, into.id, true)?;
+            Renamed::Merged { from, into }
         }
     };
     tx.commit()?;
@@ -752,7 +807,42 @@ mod tests {
             names(&ctx),
             [("a".to_owned(), false), ("B".to_owned(), true)]
         );
-        assert_eq!(ensure_topic(&mut ctx, "A").unwrap(), a);
-        assert_eq!(names(&ctx)[0], ("a".to_owned(), true));
+        assert_eq!(
+            ensure_topic(&mut ctx, "A").unwrap().id,
+            b.id,
+            "D21: merged name"
+        );
+        assert_eq!(names(&ctx)[0], ("a".to_owned(), false));
+    }
+
+    /// D21: a merged-away name starts its merge target, also through a chain
+    /// (x into a, then a into b).
+    #[test]
+    fn start_merged_name_starts_target_through_chain() {
+        let mut ctx = ctx_at(0);
+        let x = ensure_topic(&mut ctx, "x").unwrap();
+        let a = ensure_topic(&mut ctx, "a").unwrap();
+        let b = ensure_topic(&mut ctx, "b").unwrap();
+        let no_refs = |_: &Connection, _: TopicId, _: TopicId| Ok(());
+        rename(&mut ctx, x.id, "a", Some(&no_refs)).unwrap();
+        rename(&mut ctx, a.id, "B", Some(&no_refs)).unwrap();
+        for typed in ["X", "a"] {
+            let Started::Merged { from, to } = start(&mut ctx, Some(typed)).unwrap() else {
+                panic!("{typed}: no merge notice")
+            };
+            assert_eq!(
+                (from.as_str(), to.id),
+                (typed.to_lowercase().as_str(), b.id)
+            );
+            stop(&mut ctx).unwrap();
+        }
+        assert_eq!(
+            names(&ctx),
+            [
+                ("x".to_owned(), false),
+                ("a".to_owned(), false),
+                ("B".to_owned(), true)
+            ]
+        );
     }
 }
