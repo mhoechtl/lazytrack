@@ -1,7 +1,6 @@
-# Binary lookup shared by the plugin's scripts (hook wrapper, /track). POSIX sh;
-# load it with `.`, then call lazytrack_find. Claude Code started from a desktop launcher
-# or an IDE often lacks ~/.local/bin on PATH, so the usual install dirs are tried too.
-# Order: $LAZYTRACK_BIN, PATH, ~/.local/bin, ~/.cargo/bin.
+# Binary lookup shared by the plugin's scripts. POSIX sh; load it with `.`, then
+# call lazytrack_find. Claude Code started from a desktop launcher or an IDE often
+# lacks ~/.local/bin on PATH, so the usual install dirs are tried too.
 
 # Prints the lazytrack binary path; returns 1 when none is found.
 lazytrack_find() {

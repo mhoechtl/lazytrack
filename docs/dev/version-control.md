@@ -21,4 +21,4 @@
 
 **Breaking for lazytrack** means any of: a config or rules key removed or renamed; a CLI command or flag removed or changed; the hook JSON contract changed (including a new source the plugin sends; bump `HOOK_VERSION` in [`src/features/claude/mod.rs`](../../src/features/claude/mod.rs)); a migration that needs manual steps. A migration that runs on its own is not breaking.
 
-**Release:** bump `version` in `Cargo.toml` → `mise run check` → commit `chore(release): vX.Y.Z` → `git tag vX.Y.Z` → push the commit and the tag (asks first).
+**Release:** bump `version` in `Cargo.toml` and in [`claude-plugin/.claude-plugin/plugin.json`](../../claude-plugin/.claude-plugin/plugin.json) (`mise run check` fails if they differ) → `mise run check` → commit `chore(release): vX.Y.Z` → `git tag vX.Y.Z` → push the commit and the tag (asks first).

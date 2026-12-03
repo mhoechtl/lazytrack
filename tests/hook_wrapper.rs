@@ -27,7 +27,7 @@ fn fake(home: &Path, at: &Path, rc: i32) {
     std::fs::write(
         at,
         format!(
-            "#!/bin/sh\necho \"{} $*\" >> '{}'\ncat >> '{}'\necho noise\necho err >&2\nexit {rc}\n",
+            "#!/bin/sh\necho \"{} $* v$LAZYTRACK_HOOK_VERSION\" >> '{}'\ncat >> '{}'\necho noise\necho err >&2\nexit {rc}\n",
             at.display(),
             log.display(),
             log.display()
@@ -91,10 +91,7 @@ fn lookup_order_args_stdin_and_silence() {
         assert_eq!(out.stderr, b"");
         assert_eq!(
             calls(&home),
-            format!(
-                "{} event claude --hook-version 1\n{{\"x\":1}}",
-                want.display()
-            )
+            format!("{} event claude v1\n{{\"x\":1}}", want.display())
         );
         std::fs::remove_file(want).unwrap();
     }
@@ -159,11 +156,43 @@ fn wrapper_hook_version_matches_the_binary() {
     let s = std::fs::read_to_string(WRAPPER).unwrap();
     assert!(
         s.contains(&format!(
-            "--hook-version {}",
+            "LAZYTRACK_HOOK_VERSION={} ",
             lazytrack::features::claude::HOOK_VERSION
         )),
         "wrapper and claude::HOOK_VERSION differ"
     );
+}
+
+#[test]
+fn symlinked_wrapper_drains_and_exits_zero() {
+    let home = fresh_dir("link");
+    let link = home.join("elsewhere/lazytrack-hook");
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(WRAPPER, &link).unwrap();
+    let mut child = Command::new("/bin/sh")
+        .arg(&link)
+        .arg("SessionStart")
+        .env_clear()
+        .env("HOME", &home)
+        .env("PATH", "/usr/bin:/bin")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&vec![b'x'; 1 << 20])
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        (out.stdout.as_slice(), out.stderr.as_slice()),
+        (&b""[..], &b""[..])
+    );
+    std::fs::remove_dir_all(&home).unwrap();
 }
 
 /// Cheap stand-in for shellcheck: the wrapper must run under any POSIX `sh`.

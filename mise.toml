@@ -29,7 +29,7 @@ c=$(sed -n 's/^rust-version = "\([^"]*\)"/\1/p' Cargo.toml)
 [tasks.plugin-version]
 description = "Fail if the Claude plugin manifest version differs from Cargo.toml"
 run = '''
-p=$(sed -n 's/^ *"version": "\([^"]*\)".*/\1/p' claude-plugin/.claude-plugin/plugin.json)
+p=$(sed -n 's/^  "version": "\([^"]*\)".*/\1/p' claude-plugin/.claude-plugin/plugin.json)
 c=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
 [ -n "$p" ] && [ "$p" = "$c" ] || { echo "plugin version mismatch: plugin.json=$p Cargo.toml=$c" >&2; exit 1; }
 '''
