@@ -19,6 +19,6 @@
 
 **Before 1.0.0** every bump shifts down one level: breaking → MINOR, feature or fix → PATCH. 1.0.0 means the CLI, config and hook contract are stable.
 
-**Breaking for lazytrack** means any of: a config or rules key removed or renamed; a CLI command or flag removed or changed; the hook JSON contract changed; a migration that needs manual steps. A migration that runs on its own is not breaking.
+**Breaking for lazytrack** means any of: a config or rules key removed or renamed; a CLI command or flag removed or changed; the hook JSON contract changed (including a new source the plugin sends; bump `HOOK_VERSION` in [`src/features/claude/mod.rs`](../../src/features/claude/mod.rs)); a migration that needs manual steps. A migration that runs on its own is not breaking.
 
 **Release:** bump `version` in `Cargo.toml` → `mise run check` → commit `chore(release): vX.Y.Z` → `git tag vX.Y.Z` → push the commit and the tag (asks first).

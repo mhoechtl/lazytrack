@@ -12,7 +12,7 @@
 
 - **Wrapper script** shipped in the plugin, `claude-plugin/bin/lazytrack-hook` (POSIX `sh`, no bashisms). `hooks.json` calls `"${CLAUDE_PLUGIN_ROOT}/bin/lazytrack-hook"`.
   - Finds the binary in order: `$LAZYTRACK_BIN`, `command -v lazytrack`, `$HOME/.local/bin/lazytrack`, `$HOME/.cargo/bin/lazytrack`.
-  - Found: `exec` it with `event claude`; stdin passes through unchanged.
+  - Found: run it with `event claude`; stdin passes through unchanged. (Clarified in the plan: not `exec`, the wrapper keeps the exit code and always exits 0, per roadmap D7.)
   - Not found: drains stdin, writes a marker file under `$XDG_STATE_HOME/lazytrack/` (fallback `~/.local/state/lazytrack/`), exits 0. Never blocks Claude.
 - **One notice when missing:** on `SessionStart`, if the binary is not found, show the user one line with the install URL, at most once per day (marker date). Use the hook output field that shows a message to the user, not one that adds text to Claude's context. First step: check which field does that in the current Claude Code docs.
 - **Version contract:** the wrapper passes `--hook-version N`. The binary ignores unknown hook fields and accepts older versions. A newer plugin with an older binary still records events, and `lazytrack status` says to update. Bump `N` only for a breaking hook change (version-control.md).

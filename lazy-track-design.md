@@ -147,7 +147,7 @@ Make daily time tracking cost almost nothing, and still end each week with accur
 
 ### 5.2 Claude Code hook
 
-`UserPromptSubmit` and `Stop` (plus `SessionStart`, `SessionEnd`, `SubagentStop`) call `lazytrack event claude`, which appends `{ts, session_id, cwd, kind}`. The hook input contains the prompt; `lazytrack` does not read that field.
+`UserPromptSubmit` and `Stop` (plus `SessionStart`, `SessionEnd`, `SubagentStop`) call the plugin wrapper [`claude-plugin/bin/lazytrack-hook`](claude-plugin/bin/lazytrack-hook), which finds the binary and runs `lazytrack event claude`. That appends `{ts, session_id, cwd, kind}`. The hook input contains the prompt; `lazytrack` does not read that field. The wrapper always exits 0, because exit 2 would block the prompt; what it could not do it leaves as a marker for `lazytrack status` (see `HOOK_VERSION` in [`src/features/claude/mod.rs`](src/features/claude/mod.rs) for the version contract).
 
 **Working time, in order of preference**
 
