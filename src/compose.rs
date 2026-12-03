@@ -48,19 +48,15 @@ pub fn of(m: &Matcher) -> Rules<'_> {
 
 /// Drain step: redact claude lines a rule makes private before they are stored.
 /// Remotes are looked up once per directory for the run.
-pub fn drain_scrub<'a>(r: &'a Rules<'a>) -> impl Fn(&str, &mut SpoolLine) -> bool + 'a {
+pub fn drain_scrub<'a>(r: &'a Rules<'a>) -> impl Fn(&str, &mut SpoolLine) -> Option<i64> + 'a {
     let remote_of = claude::service::cached_remote();
     move |source, line| {
         if source != claude::SOURCE {
-            return false;
+            return None;
         }
-        match claude::service::redact_event(&line.data_json, r, &remote_of) {
-            Some(json) => {
-                line.data_json = json;
-                true
-            }
-            None => false,
-        }
+        let (json, rule) = claude::service::redact_event(&line.data_json, r, &remote_of)?;
+        line.data_json = json;
+        Some(rule)
     }
 }
 

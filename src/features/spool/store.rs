@@ -54,11 +54,12 @@ pub fn insert_event(
     source: &str,
     line: &SpoolLine,
     stream: Option<&str>,
-    redacted: bool,
+    redact_rule_id: Option<i64>,
 ) -> Result<bool> {
     let n = conn.execute(
-        "INSERT OR IGNORE INTO events(ts, utc_offset, source, kind, stream, data_json, text_state, dedup)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        "INSERT OR IGNORE INTO events(ts, utc_offset, source, kind, stream, data_json, text_state,
+           redact_rule_id, dedup)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             line.ts_ms,
             line.utc_offset,
@@ -66,7 +67,8 @@ pub fn insert_event(
             line.kind,
             stream,
             line.data_json,
-            i64::from(redacted),
+            i64::from(redact_rule_id.is_some()),
+            redact_rule_id,
             event_dedup(source, &line.kind, &line.data_json)
         ],
     )?;

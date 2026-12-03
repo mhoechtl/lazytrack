@@ -53,9 +53,9 @@ pub struct DrainOpts {
     pub rot_grace: Duration,
 }
 
-/// Rewrites a line before it is stored; `true` marks it redacted. Gets the source name,
+/// Rewrites a line before it is stored; `Some(rule id)` marks it redacted. Gets the source name,
 /// so the spool stays source-agnostic.
-pub type Scrub<'a> = &'a dyn Fn(&str, &mut SpoolLine) -> bool;
+pub type Scrub<'a> = &'a dyn Fn(&str, &mut SpoolLine) -> Option<i64>;
 
 /// Move every complete spool line into `events` exactly once, passing each through
 /// `scrub` first. A missing dir drains nothing.
@@ -131,9 +131,9 @@ fn drain_file(
 
     let tx = conn.transaction()?;
     for mut line in chunk.lines {
-        let redacted = scrub(source, &mut line);
+        let redact_rule = scrub(source, &mut line);
         let stream = logic::stream_of(source, &line.data_json);
-        if store::insert_event(&tx, source, &line, stream.as_deref(), redacted)? {
+        if store::insert_event(&tx, source, &line, stream.as_deref(), redact_rule)? {
             stats.inserted += 1;
         } else {
             stats.duplicates += 1;
@@ -196,7 +196,7 @@ mod tests {
         .unwrap()
     }
 
-    const NO_SCRUB: Scrub<'static> = &|_, _| false;
+    const NO_SCRUB: Scrub<'static> = &|_, _| None;
 
     #[test]
     fn scrub_rewrites_and_marks_redacted() {
@@ -207,9 +207,9 @@ mod tests {
         let scrub: Scrub<'_> = &|src, l| {
             if src == "test" && l.data_json.contains("\"n\":1") {
                 l.data_json = "{}".to_owned();
-                return true;
+                return Some(4);
             }
-            false
+            None
         };
         drain(db.conn_mut(), &d, t0(), scrub).unwrap();
         let rows: Vec<(String, i64)> = db

@@ -82,7 +82,6 @@ struct Stored {
     turn_ms: Option<i64>,
     turn_ts: Option<i64>,
     title: Option<String>,
-    redact_rule: Option<i64>,
 }
 
 fn parse(row: &EventRow) -> Option<(String, HookEvent)> {
@@ -95,24 +94,24 @@ fn parse(row: &EventRow) -> Option<(String, HookEvent)> {
             cwd: s.cwd,
             turn: s.turn_ts.zip(s.turn_ms),
             title: s.title,
-            redact_rule: s.redact_rule,
+            redact_rule: row.redact_rule_id,
         },
     ))
 }
 
-/// The redacted `data_json` of one claude event when a redact rule covers it (or it
-/// already carries one), else `None`. Used before an event is first stored and by
-/// the scrub.
+/// The redacted `data_json` of one claude event and the rule id when a redact rule
+/// covers it (or the hook already set `redact_rule` on the spool line), else `None`.
+/// Used before an event is first stored and by the scrub.
 pub fn redact_event(
     data_json: &str,
     rules: &Rules<'_>,
     remote_of: &dyn Fn(&str) -> Option<String>,
-) -> Option<String> {
+) -> Option<(String, i64)> {
     let Ok(Value::Object(map)) = serde_json::from_str::<Value>(data_json) else {
         return None;
     };
     if let Some(id) = map.get("redact_rule").and_then(Value::as_i64) {
-        return Some(logic::redact_data(&map, id));
+        return Some((logic::redact_data(&map), id));
     }
     let cwd = map.get("cwd").and_then(Value::as_str).unwrap_or("");
     let remote = if cwd.is_empty() { None } else { remote_of(cwd) };
@@ -121,7 +120,7 @@ pub fn redact_event(
         git_remote: remote.as_deref(),
         title: map.get("title").and_then(Value::as_str),
     };
-    (rules.redact)(&facts).map(|id| logic::redact_data(&map, id))
+    (rules.redact)(&facts).map(|id| (logic::redact_data(&map), id))
 }
 
 /// `remote_of` memoized per `cwd`, so a scan spawns `git` once per directory.
@@ -300,7 +299,7 @@ fn rebuild(
             if e.redact_rule.is_none()
                 && let Ok(Value::Object(m)) = serde_json::from_str::<Value>(&row.data_json)
             {
-                store::rewrite_redacted(conn, AGENT, row.id, &logic::redact_data(&m, rule))?;
+                store::rewrite_redacted(conn, AGENT, row.id, &logic::redact_data(&m), rule)?;
             }
         }
         s.cwd = String::new();
@@ -342,8 +341,8 @@ pub fn scrub(conn: &Connection, rules: &Rules<'_>) -> Result<usize> {
     let remote_of = cached(&git_remote);
     let mut sessions = BTreeSet::new();
     for row in store::unredacted_events(conn, AGENT)? {
-        if let Some(json) = redact_event(&row.data_json, rules, &remote_of) {
-            store::rewrite_redacted(conn, AGENT, row.id, &json)?;
+        if let Some((json, rule)) = redact_event(&row.data_json, rules, &remote_of) {
+            store::rewrite_redacted(conn, AGENT, row.id, &json, rule)?;
             if let Some((id, _)) = parse(&row) {
                 sessions.insert(id);
             }
@@ -542,17 +541,14 @@ mod tests {
             ..Rules::none()
         };
         let remote = |cwd: &str| (cwd == "/r").then(|| "git@x:acme/secret.git".to_owned());
-        let out = redact_event(
+        let (out, rule) = redact_event(
             r#"{"session_id":"s","cwd":"/r","kind":"Stop"}"#,
             &by_remote,
             &remote,
         )
         .unwrap();
-        assert!(
-            !out.contains("/r") && out.contains(r#""redact_rule":3"#),
-            "{out}"
-        );
-        let out = redact_event(
+        assert!(!out.contains("/r") && rule == 3, "{out}");
+        let (out, _) = redact_event(
             r#"{"session_id":"s","cwd":"/o","kind":"Stop","title":"LTMARKER"}"#,
             &by_remote,
             &remote,

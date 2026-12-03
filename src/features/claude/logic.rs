@@ -28,15 +28,15 @@ pub fn filter_hook_input(input: &[u8]) -> Option<HookInput> {
 const REDACTED_KEEP: &[&str] = &["session_id", "kind", "turn_ts", "turn_ms"];
 
 /// Redacted form of a claude event's `data`: a whitelist (unknown fields are dropped
-/// too) plus the redact rule id. Canonical, like every stored `data_json`.
+/// too). The rule id is stored in `events.redact_rule_id`, not here. Canonical, like
+/// every stored `data_json`.
 #[must_use]
-pub fn redact_data(data: &Map<String, Value>, rule_id: i64) -> String {
-    let mut out: Map<String, Value> = data
+pub fn redact_data(data: &Map<String, Value>) -> String {
+    let out: Map<String, Value> = data
         .iter()
         .filter(|(k, _)| REDACTED_KEEP.contains(&k.as_str()))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    out.insert("redact_rule".into(), rule_id.into());
     Value::Object(out).to_string()
 }
 
@@ -311,10 +311,10 @@ mod tests {
                "transcript_path":"/t","turn_ts":5,"turn_ms":3,"other":"LTMARKER"}"#,
         )
         .unwrap();
-        let out = redact_data(v.as_object().unwrap(), 9);
+        let out = redact_data(v.as_object().unwrap());
         assert_eq!(
             out,
-            r#"{"kind":"Stop","redact_rule":9,"session_id":"s","turn_ms":3,"turn_ts":5}"#
+            r#"{"kind":"Stop","session_id":"s","turn_ms":3,"turn_ts":5}"#
         );
     }
 
