@@ -271,7 +271,12 @@ pub fn attach_notes(
             .and_then(|i| blocks.get(i))
             .filter(|b| b.agent_only);
         let row = rows.iter_mut().find(|r| match owner {
-            Some(b) => r.agent && r.start.utc == b.start.utc,
+            Some(b) => {
+                r.agent
+                    && r.start.utc == b.start.utc
+                    && r.end.map(|e| e.utc) == Some(b.end.utc)
+                    && r.what.as_ref().map(|t| t.id.0) == b.topic
+            }
             None => !r.agent && r.start.utc <= at && at < r.end.unwrap_or(now).utc,
         });
         if let Some(r) = row {
@@ -548,13 +553,26 @@ mod tests {
     #[test]
     fn overlapping_agent_row_gets_the_note_only_when_it_owns_it() {
         // 10:00-11:00 break row, agent-only block 10:00-11:00; then timer 11:00-12:00 shared.
+        // Two agent-only rows share a start; the second topic's block is denser.
+        let agent = |topic: i64| TodayRow {
+            what: Some(tracking::Topic {
+                id: tracking::TopicId(topic),
+                name: String::new(),
+            }),
+            ..row(T, Some(T + 60 * MIN), true)
+        };
         let mut rows = [
             row(T, Some(T + 60 * MIN), false),
-            row(T, Some(T + 60 * MIN), true),
+            agent(1),
+            agent(2),
             row(T + 60 * MIN, Some(T + 120 * MIN), false),
         ];
         let blocks = [
-            blk(T, T + 60 * MIN, 60, true),
+            blk(T, T + 60 * MIN, 20, true),
+            attribution::Block {
+                topic: Some(2),
+                ..blk(T, T + 60 * MIN, 40, true)
+            },
             blk(T + 60 * MIN, T + 120 * MIN, 40, false),
             blk(T + 60 * MIN, T + 120 * MIN, 20, false),
         ];
@@ -563,7 +581,10 @@ mod tests {
             note(2, T + 90 * MIN, "timer"),
         ];
         attach(&mut rows, &blocks, &notes, T + 200 * MIN);
-        assert_eq!(got(&rows), vec![vec![], vec!["agent"], vec!["timer"]]);
+        assert_eq!(
+            got(&rows),
+            vec![vec![], vec![], vec!["agent"], vec!["timer"]]
+        );
     }
 
     #[test]

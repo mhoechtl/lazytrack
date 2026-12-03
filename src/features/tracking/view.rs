@@ -643,8 +643,14 @@ fn header(today: Option<&Today>) -> Line<'static> {
     }
 }
 
-/// `text` cut to at most `room` display columns, ending in `…` when cut.
+/// `text` on one line (control characters become spaces), cut to at most `room`
+/// display columns, ending in `…` when cut.
 fn fit(text: &str, room: usize) -> String {
+    let text: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let text = text.as_str();
     if Span::raw(text).width() <= room {
         return text.to_owned();
     }
@@ -1051,7 +1057,7 @@ mod tests {
         let row = "00:00-00:00  break  0m";
         assert_eq!(render(&[], 60), row);
         assert_eq!(render(&["fix bug"], 60), format!("{row}  fix bug"));
-        assert_eq!(render(&["a", "b"], 60), format!("{row}  a · b"));
+        assert_eq!(render(&["a", "b\nc"], 60), format!("{row}  a · b c"));
         // 30 columns leave 6 for notes: two 2-column glyphs and `…`. A wide glyph's second
         // cell reads back as a space.
         assert_eq!(render(&["日本語のノート"], 30), format!("{row}  日 本 …"));
