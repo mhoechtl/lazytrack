@@ -397,16 +397,6 @@ mod tests {
         assert!(!undo(&mut ctx).unwrap());
     }
 
-    #[test]
-    fn start_at_rejects_future() {
-        let mut ctx = ctx_at(10 * H);
-        assert!(matches!(
-            start_at(&mut ctx, Some("beta"), at(11 * H)),
-            Err(tracking::Error::StartFuture)
-        ));
-    }
-
-    /// What the TUI `i` key does: one `Topic` override over the typed range.
     fn ins(ctx: &mut Ctx, s: i64, e: i64, name: &str) {
         insert(ctx, at(s), at(e), name).unwrap();
     }

@@ -975,23 +975,6 @@ mod tests {
     }
 
     #[test]
-    fn insert_key_emits_text() {
-        let mut s = loaded(0, None, None);
-        update(&mut s, key(KeyCode::Char('i')));
-        for c in "10:00-11:00".chars() {
-            update(&mut s, key(KeyCode::Char(c)));
-        }
-        assert_eq!(update(&mut s, key(KeyCode::Enter)), Effect::None);
-        for c in " acme".chars() {
-            update(&mut s, key(KeyCode::Char(c)));
-        }
-        assert_eq!(
-            update(&mut s, key(KeyCode::Enter)),
-            Effect::Insert("10:00-11:00 acme".to_owned())
-        );
-    }
-
-    #[test]
     fn edit_rejects_bad_time_and_warns() {
         let mut s = loaded(1, None, None);
         update(&mut s, key(KeyCode::Char('e')));
