@@ -34,7 +34,7 @@ cargo install --locked --git https://github.com/mhoechtl/lazytrack
 
 This puts `lazytrack` in `~/.cargo/bin`. Run the same command again to update.
 
-Upgrading from a build named `lt`: `cargo install` does not remove `~/.cargo/bin/lt`. Until the installer offers the `lt` alias (ticket 30), that old file keeps running old code, and an old Claude plugin hook keeps calling it. Delete it with `rm ~/.cargo/bin/lt` and update the plugin.
+Upgrading from a build named `lt`: `cargo install` does not remove `~/.cargo/bin/lt`. Until the installer offers the `lt` alias (ticket 30), that old file keeps running old code, and an old Claude plugin hook keeps calling it. Delete it with `rm ~/.cargo/bin/lt` and update or reinstall the lazytrack plugin from Claude Code's `/plugin` menu so its hooks call `lazytrack`.
 
 ## Usage
 
