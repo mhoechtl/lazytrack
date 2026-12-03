@@ -1,0 +1,13 @@
+{
+  "name": "lazytrack",
+  "owner": {
+    "name": "mhoechtl"
+  },
+  "plugins": [
+    {
+      "name": "lazytrack",
+      "source": "./claude-plugin",
+      "description": "Records Claude Code session activity for lazytrack. Prompts are never read."
+    }
+  ]
+}
