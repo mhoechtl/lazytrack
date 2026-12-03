@@ -40,6 +40,22 @@ pub fn redact_data(data: &Map<String, Value>) -> String {
     Value::Object(out).to_string()
 }
 
+/// A `scheme://` remote without its userinfo (`user:token@`), which an HTTPS remote can
+/// carry; the scp form `git@host:path` holds no secret and is kept. The host part ends at
+/// the first `/`, as in `matching::normalize_remote`, so matching sees the same value.
+#[must_use]
+pub fn strip_userinfo(url: &str) -> String {
+    let Some(i) = url.find("://") else {
+        return url.to_owned();
+    };
+    let (scheme, rest) = url.split_at(i + 3);
+    let slash = rest.find('/').unwrap_or(rest.len());
+    match rest[..slash].rfind('@') {
+        Some(at) => format!("{scheme}{}", &rest[at + 1..]),
+        None => url.to_owned(),
+    }
+}
+
 fn str_field(v: &Value, key: &str) -> Option<String> {
     v.get(key)
         .and_then(Value::as_str)
@@ -313,6 +329,28 @@ mod tests {
 
     fn hl(f: HookFacts) -> HookLine {
         hook_line(f, 1, &|t| format!("T{t}"))
+    }
+
+    #[test]
+    fn userinfo_is_stripped_from_url_remotes_only() {
+        let cases = [
+            (
+                "https://user:tok@github.com/a/b.git",
+                "https://github.com/a/b.git",
+            ),
+            ("https://user@host/a/b", "https://host/a/b"),
+            ("https://host/a/b.git", "https://host/a/b.git"),
+            ("ssh://git@host:22/a/b", "ssh://host:22/a/b"),
+            ("git@host:a/b.git", "git@host:a/b.git"),
+            ("https://u@host/a@b", "https://host/a@b"),
+        ];
+        for (raw, want) in cases {
+            assert_eq!(strip_userinfo(raw), want, "{raw}");
+            assert_eq!(
+                crate::features::matching::normalize_remote(raw),
+                crate::features::matching::normalize_remote(want),
+            );
+        }
     }
 
     #[test]

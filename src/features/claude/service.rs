@@ -56,7 +56,7 @@ pub fn git_branch(cwd: &str) -> Option<String> {
     (out.status.success() && !b.is_empty()).then_some(b)
 }
 
-/// `origin` URL in `cwd`, best effort: `None` on any failure.
+/// `origin` URL in `cwd` without userinfo, best effort: `None` on any failure.
 #[must_use]
 pub fn git_remote(cwd: &str) -> Option<String> {
     if cwd.is_empty() || !Path::new(cwd).is_dir() {
@@ -69,7 +69,7 @@ pub fn git_remote(cwd: &str) -> Option<String> {
         .output()
         .ok()?;
     let r = String::from_utf8(out.stdout).ok()?.trim().to_owned();
-    (out.status.success() && !r.is_empty()).then_some(r)
+    (out.status.success() && !r.is_empty()).then(|| logic::strip_userinfo(&r))
 }
 
 /// Spool `data` of a claude event as written by `cmd::event`.
