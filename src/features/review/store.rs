@@ -16,6 +16,7 @@ pub fn insert(
 ) -> Result<()> {
     let (kind, topic) = match action {
         Action::Topic(t) => ("topic", Some(t.0)),
+        Action::Timer(t) => ("timer", Some(t.0)),
         Action::Break => ("break", None),
         Action::Delete => ("delete", None),
         Action::DropAgent => ("drop_agent", None),
@@ -75,6 +76,7 @@ pub fn all(conn: &Connection) -> Result<Vec<Override>> {
         let (id, s, so, e, eo, kind, topic, created) = row?;
         let action = match (kind.as_str(), topic) {
             ("topic", Some(t)) => Action::Topic(TopicId(t)),
+            ("timer", Some(t)) => Action::Timer(TopicId(t)),
             ("break", _) => Action::Break,
             ("delete", _) => Action::Delete,
             ("drop_agent", _) => Action::DropAgent,

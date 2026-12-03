@@ -46,7 +46,7 @@ pub fn apply_overrides(spans: &[Span], overrides: &[Override]) -> Vec<Span> {
             }
         }
         let what = match o.action {
-            Action::Topic(t) => Some(Slot::Topic(t)),
+            Action::Topic(t) | Action::Timer(t) => Some(Slot::Topic(t)),
             Action::Break => Some(Slot::Break),
             Action::Delete | Action::DropAgent => None,
         };

@@ -181,6 +181,7 @@ pub fn allocate(
                     fg_topic = Some((t, "override"));
                     bg.clear();
                 }
+                OverrideAction::Timer(t) => fg_topic = Some((t, "override")),
                 OverrideAction::Delete => {
                     fg_topic = None;
                     bg.clear();
@@ -504,6 +505,20 @@ mod tests {
     }
 
     #[test]
+    fn timer_override_sets_foreground_and_keeps_agent_time() {
+        let got = run(
+            &[],
+            &[],
+            &[turn(Some(A), T, T + 30 * MIN, "s")],
+            &[ov(T, T + 30 * MIN, OverrideAction::Timer(B), 1)],
+        );
+        assert_eq!(
+            totals(&got),
+            tot(&[((Some(A), false), 600), ((Some(B), false), 1200)])
+        );
+    }
+
+    #[test]
     fn drop_agent_over_agent_only_leaves_nothing() {
         let got = run(
             &[],
@@ -628,8 +643,9 @@ mod tests {
             let ovs: Vec<RangeOverride> = (0..count(&mut rng))
                 .map(|k| {
                     let (s, e) = rng.span(window);
-                    let a = match rng.below(4) {
+                    let a = match rng.below(5) {
                         0 => OverrideAction::Topic(1 + rng.below(3)),
+                        3 => OverrideAction::Timer(1 + rng.below(3)),
                         1 => OverrideAction::Delete,
                         2 => OverrideAction::Break,
                         _ => OverrideAction::DropAgent,
@@ -662,6 +678,7 @@ mod tests {
                     for v in ordered.iter().filter(|v| inside(v.start, v.end, x)) {
                         match v.action {
                             OverrideAction::Topic(_) => (fg_on, agent_on) = (true, false),
+                            OverrideAction::Timer(_) => fg_on = true,
                             OverrideAction::Delete => (fg_on, agent_on) = (false, false),
                             OverrideAction::Break => fg_on = false,
                             OverrideAction::DropAgent => agent_on = false,

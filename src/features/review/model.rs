@@ -17,6 +17,9 @@ pub struct Span {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Topic(TopicId),
+    /// Puts the timer on this topic over the range, as if it had run there: agent time
+    /// in the range is kept (see `attribution`). Written by `start --at` and TUI insert.
+    Timer(TopicId),
     Break,
     Delete,
     /// Removes agent-only time in the range (see `attribution`); timer spans are untouched.

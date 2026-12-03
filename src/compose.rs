@@ -196,6 +196,7 @@ pub fn attribution_inputs(
     for o in review::service::overrides(ctx)? {
         let action = match o.action {
             review::Action::Topic(t) => attribution::OverrideAction::Topic(t.0),
+            review::Action::Timer(t) => attribution::OverrideAction::Timer(t.0),
             review::Action::Delete => attribution::OverrideAction::Delete,
             review::Action::DropAgent => attribution::OverrideAction::DropAgent,
             review::Action::Break => attribution::OverrideAction::Break,

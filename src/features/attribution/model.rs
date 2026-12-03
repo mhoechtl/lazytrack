@@ -28,6 +28,8 @@ pub struct AgentTurn {
 pub enum OverrideAction {
     /// The whole slice goes to this topic as foreground; agent time is dropped.
     Topic(i64),
+    /// The foreground goes to this topic; agent time stays (a backdated timer).
+    Timer(i64),
     /// Nothing is allocated.
     Delete,
     /// Removes the foreground claimant only; agent time becomes agent-only.

@@ -120,7 +120,7 @@ pub fn edit(ctx: &mut Ctx, span: &Span, start: Instant, end: Instant) -> Result<
     )
 }
 
-/// `lazytrack start TOPIC --at AT`: the timer runs `typed` from now on and a `Topic`
+/// `lazytrack start TOPIC --at AT`: the timer runs `typed` from now on and a `Timer`
 /// override puts it over `[at, now]` (new range wins). The start event and the override
 /// share one batch, so one undo removes both. `None` resumes the last topic.
 pub fn start_at(
@@ -137,12 +137,12 @@ pub fn start_at(
     let tx = ctx.db.conn_mut().transaction()?;
     let batch = store::new_batch(&tx, now.utc)?;
     let started = tracking::service::start_in(&tx, typed, now, Some(batch))?;
-    store::insert(&tx, at, now, Action::Topic(started.topic().id), batch)?;
+    store::insert(&tx, at, now, Action::Timer(started.topic().id), batch)?;
     tx.commit()?;
     Ok(started)
 }
 
-/// TUI `i`: put topic `name` over `[start, end]` as one batch. The topic is found or
+/// TUI `i`: put the timer on topic `name` over `[start, end]` (agent time kept) as one batch. The topic is found or
 /// created in the same transaction; when the range ends at now on a running timer, the
 /// timer switches to it inside the batch too, so one undo restores everything but the
 /// topic row itself.
@@ -155,7 +155,7 @@ pub fn insert(ctx: &mut Ctx, start: Instant, end: Instant, name: &str) -> Result
     let tx = ctx.db.conn_mut().transaction()?;
     let topic = tracking::service::ensure_topic_in(&tx, name, now.utc)?;
     let batch = store::new_batch(&tx, now.utc)?;
-    store::insert(&tx, start, end, Action::Topic(topic.id), batch)?;
+    store::insert(&tx, start, end, Action::Timer(topic.id), batch)?;
     if running {
         tracking::service::start_in(&tx, Some(&topic.name), now, Some(batch))?;
     }
@@ -324,6 +324,18 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn start_at_and_insert_write_timer_overrides() {
+        let mut ctx = ctx_at(9 * H);
+        tracking::service::start(&mut ctx, Some("acme")).unwrap();
+        set_now(&mut ctx, 10 * H);
+        start_at(&mut ctx, Some("beta"), at(9 * H + 30 * MIN)).unwrap();
+        insert(&mut ctx, at(7 * H), at(8 * H), "gamma").unwrap();
+        let ovs = overrides(&ctx).unwrap();
+        assert_eq!(ovs.len(), 2);
+        assert!(ovs.iter().all(|o| matches!(o.action, Action::Timer(_))));
     }
 
     #[test]
