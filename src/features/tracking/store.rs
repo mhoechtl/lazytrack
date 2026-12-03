@@ -72,16 +72,19 @@ pub fn name_taken(conn: &Connection, name: &str, id: TopicId) -> Result<Option<T
 
 /// Create the topic, or reactivate an archived one of the same name: inserting
 /// would collide with it in the unique index.
-pub fn insert_topic(conn: &Connection, name: &str, now: jiff::Timestamp) -> Result<TopicId> {
+pub fn insert_topic(conn: &Connection, name: &str, now: jiff::Timestamp) -> Result<Topic> {
     if let Some(t) = find_topic(conn, name)? {
         set_active(conn, t.id, true)?;
-        return Ok(t.id);
+        return Ok(t);
     }
     conn.execute(
         "INSERT INTO topics(name, created_at_ts) VALUES (?1, ?2)",
         (name, now.as_millisecond()),
     )?;
-    Ok(TopicId(conn.last_insert_rowid()))
+    Ok(Topic {
+        id: TopicId(conn.last_insert_rowid()),
+        name: name.to_owned(),
+    })
 }
 
 pub fn rename_topic(conn: &Connection, id: TopicId, name: &str) -> Result<()> {

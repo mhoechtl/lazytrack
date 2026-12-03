@@ -101,17 +101,22 @@ pub fn note(ctx: &mut Ctx, at: Option<&str>, text: &str) -> Result<(), Error> {
 /// `lazytrack topic rename OLD NEW`. A name taken by another topic asks once on stdin;
 /// only `y` merges.
 pub fn rename(ctx: &mut Ctx, old: &str, new: &str, merge: &MergeFn<'_>) -> Result<(), Error> {
-    let id = service::find_topic(ctx.db.conn(), old)?.id;
+    let found = service::find_topic(ctx.db.conn(), old)?;
+    let id = found.id;
     let mut out = service::rename(ctx, id, new, None)?;
     if let Renamed::Conflict { into } = &out {
         print!(
             "\"{}\" exists. Merge \"{}\" into it? [y/N] ",
-            into.name,
-            old.trim()
+            into.name, found.name
         );
         let _ = std::io::Write::flush(&mut std::io::stdout());
         let mut answer = String::new();
-        let _ = std::io::stdin().read_line(&mut answer);
+        let read = std::io::stdin().read_line(&mut answer).unwrap_or(0);
+        if read == 0 {
+            // No answer (script, closed stdin): fail so the caller notices.
+            println!();
+            return Err(Error::NameTaken(into.name.clone()));
+        }
         if !matches!(answer.trim().to_lowercase().as_str(), "y" | "yes") {
             eprintln!("not renamed");
             return Ok(());

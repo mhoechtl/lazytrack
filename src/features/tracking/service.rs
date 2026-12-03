@@ -101,13 +101,7 @@ pub fn start(ctx: &mut Ctx, typed: Option<&str>) -> Result<Started, Error> {
                         names: hits.into_iter().map(|h| h.name.clone()).collect(),
                     });
                 }
-                Resolve::New => (
-                    Topic {
-                        id: store::insert_topic(&tx, t, now.utc)?,
-                        name: t.to_owned(),
-                    },
-                    true,
-                ),
+                Resolve::New => (store::insert_topic(&tx, t, now.utc)?, true),
             }
         }
     };
@@ -311,10 +305,7 @@ pub fn ensure_topic(ctx: &mut Ctx, name: &str) -> Result<Topic, Error> {
     {
         return Ok(t.clone());
     }
-    Ok(Topic {
-        id: store::insert_topic(conn, name, now)?,
-        name: name.to_owned(),
-    })
+    Ok(store::insert_topic(conn, name, now)?)
 }
 
 /// Outcome of a topic rename.
@@ -496,7 +487,7 @@ mod tests {
     fn same_ms_duplicate_start_folds_to_one_interval() {
         let ctx = ctx_at(0);
         let c = ctx.db.conn();
-        let t = store::insert_topic(c, "acme", at(0).utc).unwrap();
+        let t = store::insert_topic(c, "acme", at(0).utc).unwrap().id;
         for _ in 0..2 {
             store::insert_event(c, at(1000), TimerKind::Start(t), at(1000).utc).unwrap();
         }
@@ -761,7 +752,7 @@ mod tests {
             names(&ctx),
             [("a".to_owned(), false), ("B".to_owned(), true)]
         );
-        assert_eq!(ensure_topic(&mut ctx, "A").unwrap().id, a.id);
+        assert_eq!(ensure_topic(&mut ctx, "A").unwrap(), a);
         assert_eq!(names(&ctx)[0], ("a".to_owned(), true));
     }
 }

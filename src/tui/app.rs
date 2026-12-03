@@ -486,7 +486,7 @@ fn draw_help(frame: &mut Frame) {
         "d      delete row",
         "m      merge row with the next",
         "c      cut row at HH:MM",
-        "F2     in a picker: rename the topic (same name = merge)",
+        "F2     in a picker: rename topic (taken name = merge, no undo)",
         "u      undo last edit",
         "E      end running timer at last activity or HH:MM",
         "Tab    switch Today / Week (or 2, 3)",

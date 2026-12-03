@@ -98,6 +98,8 @@ pub enum Error {
     EmptyName,
     /// No topic has this name.
     NoSuchTopic(String),
+    /// Renaming onto another topic's name without confirming the merge.
+    NameTaken(String),
 }
 
 impl fmt::Display for Error {
@@ -126,6 +128,10 @@ impl fmt::Display for Error {
             Self::NotRunning => write!(f, "no timer running"),
             Self::EmptyName => write!(f, "the new topic name is empty"),
             Self::NoSuchTopic(n) => write!(f, "no topic named `{n}`"),
+            Self::NameTaken(n) => write!(
+                f,
+                "`{n}` exists; not renamed. Run it in a terminal and answer y to merge"
+            ),
         }
     }
 }

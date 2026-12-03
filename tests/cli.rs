@@ -291,6 +291,12 @@ fn topic_rename_and_merge_on_yes() {
     let out = run_with_stdin(&dir, &["topic", "rename", "b", "acme corp"], "\n");
     assert!(out.status.success());
     assert_eq!(report(&dir), r);
+    let out = run_with_stdin(&dir, &["topic", "rename", "b", "acme corp"], "");
+    assert!(
+        !out.status.success(),
+        "no answer must not look like success"
+    );
+    assert_eq!(report(&dir), r);
     run_with_stdin(&dir, &["topic", "rename", "b", "acme corp"], "y\n");
     let r = report(&dir);
     assert!(r.contains(",acme corp,") && !r.contains(",b,"), "{r}");
