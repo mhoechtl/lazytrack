@@ -339,6 +339,19 @@ mod tests {
     }
 
     #[test]
+    fn undo_after_timer_moved_on_keeps_the_start() {
+        let mut ctx = ctx_at(10 * H + 30 * MIN);
+        start_at(&mut ctx, Some("a"), at(9 * H + 30 * MIN)).unwrap();
+        set_now(&mut ctx, 12 * H + 30 * MIN);
+        tracking::service::stop(&mut ctx).unwrap();
+        assert!(undo(&mut ctx).unwrap());
+        assert_eq!(
+            rows(&ctx),
+            vec![("a".into(), 10 * H + 30 * MIN, 12 * H + 30 * MIN)]
+        );
+    }
+
+    #[test]
     fn start_at_trims_running_and_undo_restores() {
         let mut ctx = ctx_at(10 * H);
         tracking::service::start(&mut ctx, Some("acme")).unwrap();
