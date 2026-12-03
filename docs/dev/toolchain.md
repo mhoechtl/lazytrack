@@ -16,6 +16,8 @@ The lint levels live in the `[lints]` block of [`Cargo.toml`](../../Cargo.toml).
 
 `cmd.rs` files and `main.rs` opt back in to printing with `#![allow(clippy::print_stdout, clippy::print_stderr)]`. Test modules allow `unwrap_used`, `expect_used`, `panic`.
 
+Shell scripts (`install.sh`, `claude-plugin/bin/*`) are POSIX `sh`, checked by the `lint-sh` task; workflows by `lint-workflows`. Both are part of `check`, so run `mise install` after pulling a change to `mise.toml`.
+
 ## graphify (code search for agents)
 
 graphify builds a knowledge graph of the repo in `graphify-out/` (git-ignored, rebuilt locally). mise installs it with uv (`pipx:` backend, `uvx` enabled).

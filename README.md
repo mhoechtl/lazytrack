@@ -18,27 +18,47 @@ Design: [lazy-track-design.md](lazy-track-design.md)
 
 ## Status
 
-Early development, version 0.x. The manual timer, breaks, notes, reports, the TUI and the Claude Code hook work. Automatic tracking (window watcher, rules, Toggl sync) is not built yet.
+Early development, version 0.x. The manual timer, breaks, notes, reports, the TUI and the Claude Code hook work. Directory rules for Claude sessions work. The window watcher and Toggl sync are not built yet.
 
 The roadmap, build order and progress are in [docs/tickets/README.md](docs/tickets/README.md).
 
 ## Install
 
-lazytrack builds from source. There are no prebuilt binaries yet.
-
-You need Rust at the version set by `rust-version` in [`Cargo.toml`](Cargo.toml), and a C compiler, because SQLite is compiled in.
+### 1. The binary
 
 ```sh
-cargo install --locked --git https://github.com/mhoechtl/lazytrack
+curl -fsSL https://github.com/mhoechtl/lazytrack/releases/latest/download/install.sh | sh
 ```
 
-This puts `lazytrack` in `~/.cargo/bin`. Run the same command again to update.
+This installs `~/.local/bin/lazytrack` for x86_64 or aarch64 Linux after checking it against the release's `SHA256SUMS`. It needs no `sudo`. On a first install it offers the short command `lt` (Enter for yes); an existing `lt` is never touched. Run the same line again to upgrade; your database and config stay as they are.
 
-The Claude Code plugin finds the binary even when Claude Code was started without `~/.cargo/bin` or `~/.local/bin` on its `PATH` (lookup order in [`claude-plugin/bin/lazytrack-find.sh`](claude-plugin/bin/lazytrack-find.sh)). For any other location, set `LAZYTRACK_BIN` to the binary's path. If the hook cannot find or run `lazytrack`, Claude Code shows a notice at most once a day and `lazytrack status` says so.
+Without the script: download `lazytrack-<arch>-unknown-linux-musl.tar.gz` and `SHA256SUMS` from the [latest release](https://github.com/mhoechtl/lazytrack/releases/latest), run `sha256sum -c --ignore-missing SHA256SUMS`, and unpack `lazytrack` into a directory on your `PATH`.
+
+### 2. The Claude Code hook
+
+Inside Claude Code:
+
+```text
+/plugin marketplace add mhoechtl/lazytrack
+/plugin install lazytrack@lazytrack
+```
+
+The hook records when a Claude Code session starts, when you send a prompt and when Claude stops, plus the session's directory; lazytrack later adds its git branch and remote. It never reads your prompts or Claude's answers. Details and how to delete what it stored: [docs/privacy.md](docs/privacy.md).
+
+Check it works: send one prompt, then run `lazytrack status`; it shows the Claude session. Remove it with `/plugin uninstall lazytrack@lazytrack`.
+
+The hook finds the binary even when Claude Code was started without `~/.local/bin` on its `PATH` (lookup order in [`claude-plugin/bin/lazytrack-find.sh`](claude-plugin/bin/lazytrack-find.sh)). For any other location, set `LAZYTRACK_BIN` to the binary's path. If the hook cannot find or run `lazytrack`, Claude Code shows a notice at most once a day and `lazytrack status` says so.
 
 Inside Claude Code, `/lazytrack:track start <topic>` (also `stop`, `status`, `break`, `note`) runs `lazytrack` with what you typed, taken literally: quotes and shell syntax become part of the topic. It shows the short reply. See [`claude-plugin/commands/track.md`](claude-plugin/commands/track.md).
 
-Upgrading from a build named `lt`: `cargo install` does not remove `~/.cargo/bin/lt`. Until the installer offers the `lt` alias (ticket 30), that old file keeps running old code, and an old Claude plugin hook keeps calling it. Delete it with `rm ~/.cargo/bin/lt` and update or reinstall the lazytrack plugin from Claude Code's `/plugin` menu so its hooks call `lazytrack`.
+### 3. First use
+
+```sh
+lazytrack start acme      # start a timer on topic "acme"
+lazytrack                 # open the TUI
+```
+
+Upgrading from a build named `lt` in `~/.cargo/bin`: that old file keeps running old code, and an old plugin hook keeps calling it. Delete it with `rm ~/.cargo/bin/lt`, then update the plugin from Claude Code's `/plugin` menu.
 
 ## Usage
 
@@ -79,6 +99,8 @@ cd lazytrack
 mise install
 cargo build
 ```
+
+To install your own build instead of a release: `cargo install --locked --path .` (puts `lazytrack` in `~/.cargo/bin`; SQLite is compiled in, so a C compiler is needed).
 
 The debug binary is `target/debug/lazytrack`; `cargo run -- <args>` runs it. After `mise install`, run once:
 
