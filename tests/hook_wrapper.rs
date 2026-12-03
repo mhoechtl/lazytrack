@@ -151,6 +151,25 @@ fn missing_binary_drains_marks_and_notifies_once_a_day() {
     std::fs::remove_dir_all(&home).unwrap();
 }
 
+/// State dir is a plain file: no marker can be written. Still silent, exit 0, and no
+/// notice repeated on every `SessionStart`.
+#[test]
+fn unwritable_state_dir_stays_silent() {
+    let home = fresh_dir("nostate");
+    std::fs::write(home.join("state"), "file").unwrap();
+    for event in ["Stop", "SessionStart", "SessionStart"] {
+        let out = run(&home, "/usr/bin:/bin", &[], event, b"{}");
+        assert!(out.status.success());
+        assert_eq!(out.stderr, b"", "{event}");
+        assert_eq!(out.stdout, b"", "{event}");
+    }
+    fake(&home, &home.join(".local/bin/lazytrack"), 2);
+    let out = run(&home, "/usr/bin:/bin", &[], "Stop", b"{}");
+    assert!(out.status.success());
+    assert_eq!(out.stderr, b"");
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
 #[test]
 fn wrapper_hook_version_matches_the_binary() {
     let s = std::fs::read_to_string(WRAPPER).unwrap();

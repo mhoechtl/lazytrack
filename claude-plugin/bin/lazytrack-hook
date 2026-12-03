@@ -5,6 +5,8 @@
 # (roadmap D7), and SessionStart stdout would land in Claude's context.
 
 PATH="${PATH:+$PATH:}/usr/bin:/bin"
+# Shell errors too (an unwritable state dir fails a redirect before 2>/dev/null applies).
+exec 2>/dev/null
 state="${XDG_STATE_HOME:-$HOME/.local/state}/lazytrack"
 lib="${0%/*}/lazytrack-find.sh"
 if [ ! -r "$lib" ]; then
@@ -34,8 +36,9 @@ touch "$state/hook-missing" 2>/dev/null
 if [ "${1:-}" = SessionStart ]; then
     today=$(date +%F)
     if [ "$(cat "$state/hook-notice-day" 2>/dev/null)" != "$today" ]; then
-        printf '%s\n' "$today" >"$state/hook-notice-day" 2>/dev/null
-        printf '%s\n' '{"systemMessage":"lazytrack not found: Claude sessions are not tracked. Install: https://github.com/mhoechtl/lazytrack#install"}'
+        # Notice only when the day is recorded, else it would repeat on every start.
+        printf '%s\n' "$today" >"$state/hook-notice-day" &&
+            printf '%s\n' '{"systemMessage":"lazytrack not found: Claude sessions are not tracked. Install: https://github.com/mhoechtl/lazytrack#install"}'
     fi
 fi
 exit 0
