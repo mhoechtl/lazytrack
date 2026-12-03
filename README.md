@@ -51,6 +51,7 @@ lazytrack note "call"     # attach a note to now
 lazytrack stop
 lazytrack status
 lazytrack report week     # totals per day; --help for formats and ranges
+lazytrack topic rename "acme corp" Acme   # rename everywhere; a taken name offers a merge
 ```
 
 `--db PATH` uses another database file.

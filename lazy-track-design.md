@@ -304,7 +304,7 @@ trait Tracker {
 | `A` | approve day / week |
 | `x` | export |
 
-**CLI:** `lazytrack`, `lazytrack start [TOPIC]`, `lazytrack stop`, `lazytrack break`, `lazytrack setup`, `lazytrack doctor`, `lazytrack watch`, `lazytrack event <source>`, `lazytrack note`, `lazytrack status`, `lazytrack report [DAY|WEEK]`, `lazytrack reprocess`, `lazytrack rules edit`, `lazytrack topics sync`, `lazytrack export`.
+**CLI:** `lazytrack`, `lazytrack start [TOPIC]`, `lazytrack stop`, `lazytrack break`, `lazytrack setup`, `lazytrack doctor`, `lazytrack watch`, `lazytrack event <source>`, `lazytrack note`, `lazytrack status`, `lazytrack report [DAY|WEEK]`, `lazytrack reprocess`, `lazytrack rules edit`, `lazytrack topic rename OLD NEW`, `lazytrack topics sync`, `lazytrack export`.
 
 First terminal of the day prints one line (`lazytrack: yesterday 7h12 sorted, 2 in inbox`, or a sensor warning). It never opens the TUI.
 
