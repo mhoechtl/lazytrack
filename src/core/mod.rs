@@ -4,6 +4,7 @@ pub mod config;
 pub mod ctx;
 pub mod db;
 pub mod error;
+pub mod hash;
 pub mod time;
 
 use std::ffi::OsString;

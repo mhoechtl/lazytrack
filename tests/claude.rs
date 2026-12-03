@@ -85,7 +85,7 @@ fn hook_keeps_no_prompt_and_reads_transcript_tail() {
     let c = rusqlite::Connection::open(&db).unwrap();
     let (n, len, src): (i64, i64, String) = c
         .query_row(
-            "SELECT count(*), max(end - start), max(source) FROM claude_turns",
+            "SELECT count(*), max(end_ts - start_ts), max(source) FROM agent_turns",
             [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )

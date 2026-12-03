@@ -1,4 +1,4 @@
-//! The only code touching `topics` and manual timer rows in `events`.
+//! The only code touching `topics`, `manual_events` and `notes`.
 
 use rusqlite::{Connection, OptionalExtension, Row};
 
@@ -6,7 +6,7 @@ use super::model::{Note, TimerEvent, TimerKind, Topic, TopicId};
 use crate::core::error::Result;
 use crate::core::time::Instant;
 
-/// `events.source` for manual timer rows.
+/// Reserved spool source name: nobody may forge user input through the spool.
 pub const SOURCE: &str = "manual";
 
 fn topic_row(r: &Row<'_>) -> rusqlite::Result<Topic> {
@@ -18,23 +18,21 @@ fn topic_row(r: &Row<'_>) -> rusqlite::Result<Topic> {
 
 /// Active local topics, oldest first.
 pub fn topics(conn: &Connection) -> Result<Vec<Topic>> {
-    let mut st = conn.prepare(
-        "SELECT id, project FROM topics WHERE tracker IS NULL AND active = 1 ORDER BY id",
-    )?;
+    let mut st = conn.prepare("SELECT id, name FROM topics WHERE active = 1 ORDER BY id")?;
     let rows = st.query_map([], topic_row)?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// Every topic row, oldest first.
 pub fn all_topics(conn: &Connection) -> Result<Vec<Topic>> {
-    let mut st = conn.prepare("SELECT id, project FROM topics ORDER BY id")?;
+    let mut st = conn.prepare("SELECT id, name FROM topics ORDER BY id")?;
     let rows = st.query_map([], topic_row)?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// `(id, name, active)` of every topic, oldest first.
 pub fn topic_index(conn: &Connection) -> Result<Vec<(TopicId, String, bool)>> {
-    let mut st = conn.prepare("SELECT id, project, active FROM topics ORDER BY id")?;
+    let mut st = conn.prepare("SELECT id, name, active FROM topics ORDER BY id")?;
     let rows = st.query_map([], |r| Ok((TopicId(r.get(0)?), r.get(1)?, r.get(2)?)))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
@@ -42,49 +40,57 @@ pub fn topic_index(conn: &Connection) -> Result<Vec<(TopicId, String, bool)>> {
 pub fn topic(conn: &Connection, id: TopicId) -> Result<Option<Topic>> {
     Ok(conn
         .query_row(
-            "SELECT id, project FROM topics WHERE id = ?1",
+            "SELECT id, name FROM topics WHERE id = ?1",
             [id.0],
             topic_row,
         )
         .optional()?)
 }
 
-pub fn insert_topic(conn: &Connection, name: &str) -> Result<TopicId> {
-    conn.execute("INSERT INTO topics(project) VALUES (?1)", [name])?;
+pub fn insert_topic(conn: &Connection, name: &str, now: jiff::Timestamp) -> Result<TopicId> {
+    conn.execute(
+        "INSERT INTO topics(name, created_at_ts) VALUES (?1, ?2)",
+        (name, now.as_millisecond()),
+    )?;
     Ok(TopicId(conn.last_insert_rowid()))
 }
 
-pub fn insert_event(conn: &Connection, at: Instant, kind: TimerKind) -> Result<()> {
-    let (k, data) = match kind {
-        TimerKind::Start(t) => ("start", format!("{{\"topic\":{}}}", t.0)),
-        TimerKind::Stop => ("stop", "{}".to_owned()),
-        TimerKind::BreakStart => ("break_start", "{}".to_owned()),
-        TimerKind::BreakEnd => ("break_end", "{}".to_owned()),
-        TimerKind::Break { end } => ("break", format!("{{\"end\":{}}}", end.utc.as_millisecond())),
+/// Store one timer event at `at`; `now` is when the user entered it.
+pub fn insert_event(
+    conn: &Connection,
+    at: Instant,
+    kind: TimerKind,
+    now: jiff::Timestamp,
+) -> Result<()> {
+    let (k, topic, end) = match kind {
+        TimerKind::Start(t) => ("start", Some(t.0), None),
+        TimerKind::Stop => ("stop", None, None),
+        TimerKind::BreakStart => ("break_start", None, None),
+        TimerKind::BreakEnd => ("break_end", None, None),
+        TimerKind::Break { end } => ("break", None, Some(end.utc.as_millisecond())),
     };
     conn.execute(
-        "INSERT OR IGNORE INTO events(ts, utc_offset, source, kind, data_json) \
-         VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO manual_events(ts, utc_offset, kind, topic_id, end_ts, created_at_ts) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         (
             at.utc.as_millisecond(),
             at.offset.seconds(),
-            SOURCE,
             k,
-            data,
+            topic,
+            end,
+            now.as_millisecond(),
         ),
     )?;
     Ok(())
 }
 
-/// Manual timer events, oldest first. Rows with another kind (e.g. `note`) or an
-/// out-of-range time are skipped, so one bad row never locks out every command.
+/// Timer events, oldest first. Rows with an unknown kind or an out-of-range time are
+/// skipped, so one bad row never locks out every command.
 pub fn events(conn: &Connection) -> Result<Vec<TimerEvent>> {
     let mut st = conn.prepare(
-        "SELECT id, ts, utc_offset, kind, json_extract(data_json, '$.topic'), \
-         json_extract(data_json, '$.end') \
-         FROM events WHERE source = ?1 ORDER BY ts, id",
+        "SELECT id, ts, utc_offset, kind, topic_id, end_ts FROM manual_events ORDER BY ts, id",
     )?;
-    let rows = st.query_map([SOURCE], |r| {
+    let rows = st.query_map([], |r| {
         Ok((
             r.get::<_, i64>(0)?,
             r.get::<_, i64>(1)?,
@@ -121,28 +127,29 @@ fn instant(ts: i64, off: i32) -> Result<Instant> {
     })
 }
 
-/// Store a note; the JSON is built by SQLite so the text needs no escaping here.
-pub fn insert_note(conn: &Connection, at: Instant, text: &str) -> Result<()> {
+/// Store a note at `at`; `now` is when the user typed it. Equal notes are both kept.
+pub fn insert_note(conn: &Connection, at: Instant, text: &str, now: jiff::Timestamp) -> Result<()> {
     conn.execute(
-        "INSERT OR IGNORE INTO events(ts, utc_offset, source, kind, data_json) \
-         VALUES (?1, ?2, ?3, 'note', json_object('text', ?4))",
-        (at.utc.as_millisecond(), at.offset.seconds(), SOURCE, text),
+        "INSERT INTO notes(ts, utc_offset, text, created_at_ts) VALUES (?1, ?2, ?3, ?4)",
+        (
+            at.utc.as_millisecond(),
+            at.offset.seconds(),
+            text,
+            now.as_millisecond(),
+        ),
     )?;
     Ok(())
 }
 
-/// Manual notes, oldest first.
+/// Notes, oldest first.
 pub fn notes(conn: &Connection) -> Result<Vec<Note>> {
-    let mut st = conn.prepare(
-        "SELECT id, ts, utc_offset, json_extract(data_json, '$.text') \
-         FROM events WHERE source = ?1 AND kind = 'note' ORDER BY ts, id",
-    )?;
-    let rows = st.query_map([SOURCE], |r| {
+    let mut st = conn.prepare("SELECT id, ts, utc_offset, text FROM notes ORDER BY ts, id")?;
+    let rows = st.query_map([], |r| {
         Ok((
             r.get::<_, i64>(0)?,
             r.get::<_, i64>(1)?,
             r.get::<_, i32>(2)?,
-            r.get::<_, Option<String>>(3)?,
+            r.get::<_, String>(3)?,
         ))
     })?;
     let mut out = Vec::new();
@@ -151,7 +158,7 @@ pub fn notes(conn: &Connection) -> Result<Vec<Note>> {
         out.push(Note {
             seq,
             at: instant(ts, off)?,
-            text: text.unwrap_or_default(),
+            text,
         });
     }
     Ok(out)
@@ -163,16 +170,47 @@ mod tests {
     use super::*;
     use crate::core::db::open_in_memory;
 
+    fn at(ms: i64) -> Instant {
+        instant(ms, 0).unwrap()
+    }
+
+    fn now() -> jiff::Timestamp {
+        jiff::Timestamp::from_millisecond(99).unwrap()
+    }
+
     #[test]
     fn unreadable_row_is_skipped_not_fatal() {
         let db = open_in_memory().unwrap();
         let conn = db.conn();
         conn.execute(
-            "INSERT INTO events(ts, utc_offset, source, kind, data_json) \
-             VALUES (5, 999999999, ?1, 'start', '{\"topic\":1}')",
-            [SOURCE],
+            "INSERT INTO manual_events(ts, utc_offset, kind, created_at_ts) \
+             VALUES (5, 999999999, 'stop', 5)",
+            [],
         )
         .unwrap();
         assert_eq!(events(conn).unwrap(), []);
+    }
+
+    #[test]
+    fn start_needs_an_existing_topic() {
+        let db = open_in_memory().unwrap();
+        let c = db.conn();
+        assert!(insert_event(c, at(1), TimerKind::Start(TopicId(7)), now()).is_err());
+        let t = insert_topic(c, "acme", now()).unwrap();
+        insert_event(c, at(1), TimerKind::Start(t), now()).unwrap();
+        assert_eq!(events(c).unwrap()[0].kind, TimerKind::Start(t));
+    }
+
+    #[test]
+    fn equal_notes_both_kept_and_never_in_events() {
+        let db = open_in_memory().unwrap();
+        let c = db.conn();
+        insert_note(c, at(1), "same", now()).unwrap();
+        insert_note(c, at(1), "same", now()).unwrap();
+        assert_eq!(notes(c).unwrap().len(), 2);
+        let n: i64 = c
+            .query_row("SELECT count(*) FROM events", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0);
     }
 }

@@ -1,4 +1,4 @@
-//! Edit use cases. Each edit is one batch of override rows sharing one `created_at`.
+//! Edit use cases. Each edit is one batch of override rows sharing one `batches` id.
 
 use super::logic::{apply_overrides, closed};
 use super::model::{Action, Error, Span};
@@ -20,16 +20,11 @@ fn write(ctx: &mut Ctx, rows: &[(Instant, Instant, Action)]) -> Result<(), Error
     if rows.iter().any(|(s, e, _)| s.utc >= e.utc) {
         return Err(Error::Empty);
     }
-    let mut created = ctx.clock.now().utc;
+    let now = ctx.clock.now().utc;
     let tx = ctx.db.conn_mut().transaction()?;
-    if let Some(latest) = store::latest_batch(&tx)?
-        && created <= latest
-    {
-        // Keep batches distinct so undo removes exactly one edit.
-        created = latest.checked_add(jiff::SignedDuration::from_millis(1))?;
-    }
+    let batch = store::new_batch(&tx, now)?;
     for (s, e, a) in rows {
-        store::insert(&tx, *s, *e, *a, created)?;
+        store::insert(&tx, *s, *e, *a, batch)?;
     }
     tx.commit()?;
     Ok(())
@@ -175,6 +170,23 @@ mod tests {
         assert_eq!(ms(&spans(&ctx).unwrap()), vec![(9 * H + H / 2, 10 * H)]);
         assert!(undo(&mut ctx).unwrap());
         assert_eq!(spans(&ctx).unwrap(), before);
+    }
+
+    #[test]
+    fn two_edits_in_the_same_ms_undo_separately() {
+        let mut ctx = ctx_at(9 * H);
+        tracking::service::start(&mut ctx, Some("a")).unwrap();
+        set_now(&mut ctx, 11 * H);
+        tracking::service::stop(&mut ctx).unwrap();
+        let before = spans(&ctx).unwrap();
+        edit(&mut ctx, &before[0], at(9 * H + H / 2), at(11 * H)).unwrap();
+        let once = spans(&ctx).unwrap();
+        edit(&mut ctx, &once[0], at(10 * H), at(11 * H)).unwrap();
+        assert!(undo(&mut ctx).unwrap());
+        assert_eq!(spans(&ctx).unwrap(), once);
+        assert!(undo(&mut ctx).unwrap());
+        assert_eq!(spans(&ctx).unwrap(), before);
+        assert!(!undo(&mut ctx).unwrap());
     }
 
     #[test]

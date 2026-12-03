@@ -183,7 +183,7 @@ pub fn attribution_inputs(
             start: o.start,
             end: o.end,
             action,
-            order: (o.created_at.as_millisecond(), o.id),
+            order: (o.batch, o.id),
         });
     }
     Ok(input)
@@ -259,8 +259,8 @@ mod tests {
         ctx.db
             .conn()
             .execute(
-                "INSERT INTO claude_turns(session_id, cwd, start, end, utc_offset, source) \
-                 VALUES ('s', '', ?1, ?2, 0, 'hook')",
+                "INSERT INTO agent_turns(agent, session_id, start_ts, end_ts, utc_offset, source) \
+                 VALUES ('claude', 's', ?1, ?2, 0, 'hook')",
                 (T, T + 60 * MIN),
             )
             .unwrap();
@@ -301,7 +301,10 @@ mod tests {
         tracking::service::stop(&mut ctx).unwrap();
         ctx.db
             .conn()
-            .execute("INSERT INTO topics(project) VALUES ('b')", ())
+            .execute(
+                "INSERT INTO topics(name, created_at_ts) VALUES ('b', 0)",
+                (),
+            )
             .unwrap();
         let b = tracking::TopicId(ctx.db.conn().last_insert_rowid());
         ctx.clock = Box::new(FixedClock(at(T + 130 * MIN)));
@@ -337,8 +340,8 @@ mod tests {
         ctx.db
             .conn()
             .execute(
-                "INSERT INTO claude_turns(session_id, cwd, start, end, utc_offset, source) \
-                 VALUES ('s', '', ?1, ?2, 7200, 'hook')",
+                "INSERT INTO agent_turns(agent, session_id, start_ts, end_ts, utc_offset, source) \
+                 VALUES ('claude', 's', ?1, ?2, 7200, 'hook')",
                 (start, start + 40 * MIN),
             )
             .unwrap();

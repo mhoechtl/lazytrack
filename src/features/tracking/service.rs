@@ -103,7 +103,7 @@ pub fn start(ctx: &mut Ctx, typed: Option<&str>) -> Result<Started, Error> {
                 }
                 Resolve::New => (
                     Topic {
-                        id: store::insert_topic(&tx, t)?,
+                        id: store::insert_topic(&tx, t, now.utc)?,
                         name: t.to_owned(),
                     },
                     true,
@@ -126,7 +126,7 @@ pub fn start(ctx: &mut Ctx, typed: Option<&str>) -> Result<Started, Error> {
         None if is_new => Started::New(target.clone()),
         None => Started::Resumed(target.clone()),
     };
-    store::insert_event(&tx, now, TimerKind::Start(target.id))?;
+    store::insert_event(&tx, now, TimerKind::Start(target.id), now.utc)?;
     tx.commit()?;
     Ok(result)
 }
@@ -139,7 +139,7 @@ pub fn stop(ctx: &mut Ctx) -> Result<Stopped, Error> {
         return Ok(Stopped::NothingRunning);
     };
     // Also ends an open break (see `logic::intervals`).
-    store::insert_event(&tx, now, TimerKind::Stop)?;
+    store::insert_event(&tx, now, TimerKind::Stop, now.utc)?;
     let topic = load(&tx, id)?;
     tx.commit()?;
     Ok(Stopped::Stopped {
@@ -161,7 +161,7 @@ pub fn stop_at(ctx: &mut Ctx, at: Instant) -> Result<Stopped, Error> {
     if at.utc <= since.utc {
         return Err(Error::BeforeStart);
     }
-    store::insert_event(&tx, at, TimerKind::Stop)?;
+    store::insert_event(&tx, at, TimerKind::Stop, now.utc)?;
     let topic = load(&tx, id)?;
     tx.commit()?;
     Ok(Stopped::Stopped {
@@ -252,14 +252,14 @@ pub fn take_break(
         if end.utc > now.utc {
             return Err(Error::Future);
         }
-        store::insert_event(&tx, start, TimerKind::Break { end })?;
+        store::insert_event(&tx, start, TimerKind::Break { end }, now.utc)?;
         Breaked::Recorded { start, end }
     } else if let Some(since) = open {
         let at = at.unwrap_or(now);
         if at.utc < since.utc {
             return Err(Error::BeforeBreakStart);
         }
-        store::insert_event(&tx, at, TimerKind::BreakEnd)?;
+        store::insert_event(&tx, at, TimerKind::BreakEnd, now.utc)?;
         Breaked::Ended {
             at,
             resumed: paused_topic(&tx, &events, now)?,
@@ -267,7 +267,7 @@ pub fn take_break(
         }
     } else {
         let at = at.unwrap_or(now);
-        store::insert_event(&tx, at, TimerKind::BreakStart)?;
+        store::insert_event(&tx, at, TimerKind::BreakStart, now.utc)?;
         Breaked::Started {
             at,
             paused: paused_topic(&tx, &events, now)?,
@@ -283,8 +283,9 @@ pub fn note(ctx: &mut Ctx, at: Option<Instant>, text: &str) -> Result<Instant, E
     if text.is_empty() {
         return Err(Error::EmptyNote);
     }
-    let at = at.unwrap_or_else(|| ctx.clock.now());
-    store::insert_note(ctx.db.conn(), at, text)?;
+    let now = ctx.clock.now();
+    let at = at.unwrap_or(now);
+    store::insert_note(ctx.db.conn(), at, text, now.utc)?;
     Ok(at)
 }
 
@@ -301,6 +302,7 @@ pub fn topic_index(conn: &Connection) -> crate::core::error::Result<Vec<(TopicId
 /// The topic named exactly `name` (any case), created when missing.
 pub fn ensure_topic(ctx: &mut Ctx, name: &str) -> Result<Topic, Error> {
     let name = name.trim();
+    let now = ctx.clock.now().utc;
     let conn = ctx.db.conn();
     let topics = store::topics(conn)?;
     if let Some(t) = topics
@@ -310,7 +312,7 @@ pub fn ensure_topic(ctx: &mut Ctx, name: &str) -> Result<Topic, Error> {
         return Ok(t.clone());
     }
     Ok(Topic {
-        id: store::insert_topic(conn, name)?,
+        id: store::insert_topic(conn, name, now)?,
         name: name.to_owned(),
     })
 }
@@ -413,6 +415,20 @@ mod tests {
             utc: jiff::Timestamp::from_millisecond(ms).unwrap(),
             offset: jiff::tz::Offset::UTC,
         }
+    }
+
+    /// `manual_events` has no dedup index: a same-ms double start must still fold to one.
+    #[test]
+    fn same_ms_duplicate_start_folds_to_one_interval() {
+        let ctx = ctx_at(0);
+        let c = ctx.db.conn();
+        let t = store::insert_topic(c, "acme", at(0).utc).unwrap();
+        for _ in 0..2 {
+            store::insert_event(c, at(1000), TimerKind::Start(t), at(1000).utc).unwrap();
+        }
+        store::insert_event(c, at(5000), TimerKind::Stop, at(5000).utc).unwrap();
+        let got = history(c, at(9000)).unwrap();
+        assert_eq!(got.len(), 1, "{got:?}");
     }
 
     #[test]

@@ -33,14 +33,15 @@ impl Action {
     }
 }
 
-/// One stored override row. Later `created_at` (then higher `id`) wins on overlap.
+/// One stored override row. A newer batch (then higher `id`) wins on overlap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Override {
     pub id: i64,
     pub start: Instant,
     pub end: Instant,
     pub action: Action,
-    pub created_at: jiff::Timestamp,
+    /// Undo batch (`batches.id`); newer batches have higher ids.
+    pub batch: i64,
 }
 
 /// Every failure the review feature can report.

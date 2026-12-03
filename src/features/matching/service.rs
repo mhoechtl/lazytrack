@@ -175,8 +175,11 @@ mod tests {
     fn apply_keeps_stats_of_unchanged_and_swaps_patterns() {
         let mut handle = db::open_in_memory().unwrap();
         let c = handle.conn_mut();
-        c.execute("INSERT INTO topics(project) VALUES ('Acme')", [])
-            .unwrap();
+        c.execute(
+            "INSERT INTO topics(name, created_at_ts) VALUES ('Acme', 0)",
+            [],
+        )
+        .unwrap();
         let ra = add_repo_rule(c, "/a", None, 1, 1).unwrap();
         let rb = add_repo_rule(c, "/b", None, 1, 1).unwrap();
         record_hits(c, &[ra], 7).unwrap();

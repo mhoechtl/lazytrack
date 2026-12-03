@@ -38,49 +38,13 @@ pub struct Migration {
     pub sql: &'static str,
 }
 
-/// Every migration, oldest first. Files live in `migrations/`.
-pub const MIGRATIONS: &[Migration] = &[
-    Migration {
-        version: 1,
-        name: "events",
-        sql: include_str!("../../migrations/001_events.sql"),
-    },
-    Migration {
-        version: 2,
-        name: "topics",
-        sql: include_str!("../../migrations/002_topics.sql"),
-    },
-    Migration {
-        version: 3,
-        name: "overrides",
-        sql: include_str!("../../migrations/003_overrides.sql"),
-    },
-    Migration {
-        version: 4,
-        name: "spool_offsets",
-        sql: include_str!("../../migrations/004_spool_offsets.sql"),
-    },
-    Migration {
-        version: 5,
-        name: "claude",
-        sql: include_str!("../../migrations/005_claude.sql"),
-    },
-    Migration {
-        version: 6,
-        name: "rules",
-        sql: include_str!("../../migrations/006_rules.sql"),
-    },
-    Migration {
-        version: 7,
-        name: "attribution",
-        sql: include_str!("../../migrations/007_attribution.sql"),
-    },
-    Migration {
-        version: 8,
-        name: "rule_ids",
-        sql: include_str!("../../migrations/008_rule_ids.sql"),
-    },
-];
+/// Every migration, oldest first. Files live in `migrations/`. Later migrations are
+/// additive and numbered from 2; `001_initial` is never edited once released.
+pub const MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    name: "initial",
+    sql: include_str!("../../migrations/001_initial.sql"),
+}];
 
 /// Default database location under `XDG_DATA_HOME`, falling back to `$HOME/.local/share`.
 pub fn default_path() -> Result<PathBuf> {
@@ -102,9 +66,18 @@ pub fn resolve_path(cli_db: Option<&Path>) -> Result<PathBuf> {
 
 /// Open (creating if needed) the database at `path`, then migrate it.
 ///
+/// A pre-release or newer database is refused before anything is created or written.
 /// Directories this call creates get mode 0700; an existing parent is never
 /// touched. The file always ends up 0600, even if it pre-existed looser.
 pub fn open(path: &Path) -> Result<Db> {
+    if fs::metadata(path).is_ok_and(|m| m.len() > 0) {
+        // Plain read-only: it never checkpoints, so the file and its -wal stay as they are.
+        let probe = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        check_schema(&probe, path, false)?;
+    }
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         DirBuilder::new()
             .recursive(true)
@@ -122,14 +95,67 @@ pub fn open(path: &Path) -> Result<Db> {
 }
 
 /// Open an existing database read-only, without migrating or creating it. For the
-/// hook, which must stay fast and must never block on a writer for long.
+/// hook, which must stay fast and must never block on a writer for long. A database
+/// this binary does not know is an error, so callers never read a foreign layout.
 pub fn open_read_only(path: &Path) -> Result<Db> {
     let conn = Connection::open_with_flags(
         path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     conn.busy_timeout(READ_ONLY_BUSY_TIMEOUT)?;
+    check_schema(&conn, path, true)?;
     Ok(Db { conn })
+}
+
+/// Highest version this binary knows.
+fn latest() -> u32 {
+    MIGRATIONS.last().map_or(0, |m| m.version)
+}
+
+/// Refuse a dev database (version 1 under another name, or tables without
+/// `schema_migrations`) and one newer than this binary. `need_schema`: an empty
+/// database counts as unknown too (the read-only hook path cannot migrate it).
+fn check_schema(conn: &Connection, path: &Path, need_schema: bool) -> Result<()> {
+    let has = |name: &str| -> rusqlite::Result<bool> {
+        conn.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            [name],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|n| n > 0)
+    };
+    if !has("schema_migrations")? {
+        let tables: i64 = conn.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+            [],
+            |r| r.get(0),
+        )?;
+        return if tables > 0 || need_schema {
+            Err(Error::PreRelease(path.to_path_buf()))
+        } else {
+            Ok(())
+        };
+    }
+    let dev: i64 = conn.query_row(
+        "SELECT count(*) FROM schema_migrations WHERE version = 1 AND name <> 'initial'",
+        [],
+        |r| r.get(0),
+    )?;
+    if dev > 0 {
+        return Err(Error::PreRelease(path.to_path_buf()));
+    }
+    let max: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+        [],
+        |r| r.get(0),
+    )?;
+    if max > i64::from(latest()) {
+        return Err(Error::NewerSchema(path.to_path_buf()));
+    }
+    if need_schema && max == 0 {
+        return Err(Error::PreRelease(path.to_path_buf()));
+    }
+    Ok(())
 }
 
 /// In-memory database with the same pragmas and migrations as [`open`].
@@ -154,14 +180,19 @@ pub fn migrate(conn: &mut Connection, migrations: &[Migration]) -> Result<usize>
         "CREATE TABLE IF NOT EXISTS schema_migrations(
            version INTEGER PRIMARY KEY,
            name TEXT NOT NULL,
-           applied_at INTEGER NOT NULL DEFAULT (unixepoch())
-         )",
+           applied_at_ts INTEGER NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER))
+         ) STRICT",
     )?;
     let current: i64 = conn.query_row(
         "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
         [],
         |r| r.get(0),
     )?;
+    let known = migrations.last().map_or(0, |m| m.version);
+    if current > i64::from(known) {
+        let path = conn.path().unwrap_or_default();
+        return Err(Error::NewerSchema(PathBuf::from(path)));
+    }
     let mut applied = 0;
     for m in migrations.iter().filter(|m| i64::from(m.version) > current) {
         let step = |conn: &mut Connection| -> rusqlite::Result<()> {
@@ -291,21 +322,6 @@ mod tests {
     }
 
     #[test]
-    fn events_dedup_index() {
-        let db = open_in_memory().unwrap();
-        for _ in 0..2 {
-            db.conn()
-                .execute(
-                    "INSERT OR IGNORE INTO events(ts, utc_offset, source, kind, data_json) \
-                     VALUES (?1, 0, ?2, ?3, ?4)",
-                    (1_i64, "s", "k", "{}"),
-                )
-                .unwrap();
-        }
-        assert_eq!(count(db.conn(), "SELECT count(*) FROM events"), 1);
-    }
-
-    #[test]
     fn open_read_only_never_creates() {
         let base = temp_base();
         let path = base.join("missing.db");
@@ -314,55 +330,177 @@ mod tests {
     }
 
     #[test]
-    fn local_topic_names_unique_case_insensitive() {
+    fn fresh_open_creates_layout() {
         let db = open_in_memory().unwrap();
-        db.conn()
-            .execute("INSERT INTO topics(project) VALUES ('Acme')", [])
+        let c = db.conn();
+        let rows: Vec<(i64, String)> = c
+            .prepare("SELECT version, name FROM schema_migrations")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
             .unwrap();
+        assert_eq!(rows, vec![(1, "initial".to_owned())]);
+        for t in [
+            "events",
+            "batches",
+            "topics",
+            "manual_events",
+            "notes",
+            "spool_offsets",
+            "rules",
+            "overrides",
+            "agent_turns",
+            "agent_sessions",
+            "agent_session_topics",
+            "agent_ingest",
+            "allocations",
+            "blocks",
+            "schema_migrations",
+        ] {
+            let strict: i64 = c
+                .query_row(
+                    "SELECT strict FROM pragma_table_list WHERE schema = 'main' AND name = ?1",
+                    [t],
+                    |r| r.get(0),
+                )
+                .unwrap_or_else(|_| panic!("missing table {t}"));
+            assert_eq!(strict, 1, "{t} not STRICT");
+        }
+    }
+
+    /// A DB as the dev builds left it: version 1 named `events`.
+    fn dev_db(path: &Path, wal: bool) -> Connection {
+        let c = Connection::open(path).unwrap();
+        if wal {
+            c.pragma_update(None, "journal_mode", "WAL").unwrap();
+            c.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        }
+        c.execute_batch(
+            "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at INTEGER);
+             INSERT INTO schema_migrations VALUES (1, 'events', 0), (8, 'rule_ids', 0);
+             CREATE TABLE topics(id INTEGER PRIMARY KEY, project TEXT);
+             INSERT INTO topics(project) VALUES ('acme');",
+        )
+        .unwrap();
+        c
+    }
+
+    fn snapshot(p: &Path) -> (Vec<u8>, u32) {
+        (fs::read(p).unwrap(), mode(p))
+    }
+
+    fn sidecar(p: &Path, suffix: &str) -> PathBuf {
+        PathBuf::from(format!("{}{suffix}", p.display()))
+    }
+
+    #[test]
+    fn prerelease_db_refused_untouched_delete_mode() {
+        let base = temp_base();
+        fs::create_dir_all(&base).unwrap();
+        let path = base.join("lazytrack.db");
+        drop(dev_db(&path, false));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let before = snapshot(&path);
+        assert!(matches!(open(&path), Err(Error::PreRelease(p)) if p == path));
+        assert_eq!(snapshot(&path), before);
+        assert!(!sidecar(&path, "-wal").exists());
+        assert!(!sidecar(&path, "-shm").exists());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn prerelease_db_refused_untouched_wal_mode() {
+        let base = temp_base();
+        let (src, dst) = (base.join("src"), base.join("dst"));
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        let writer = dev_db(&src.join("lazytrack.db"), true);
+        // Copy while the writer is open, so the data sits only in -wal.
+        for f in ["lazytrack.db", "lazytrack.db-wal"] {
+            fs::copy(src.join(f), dst.join(f)).unwrap();
+        }
+        drop(writer);
+        let path = dst.join("lazytrack.db");
+        let wal = sidecar(&path, "-wal");
+        assert!(fs::metadata(&wal).unwrap().len() > 0);
+        let (db_before, wal_before) = (snapshot(&path), fs::read(&wal).unwrap());
+        assert!(matches!(open(&path), Err(Error::PreRelease(_))));
+        assert_eq!(snapshot(&path), db_before);
+        assert_eq!(fs::read(&wal).unwrap(), wal_before);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn tables_without_schema_migrations_refused() {
+        let base = temp_base();
+        fs::create_dir_all(&base).unwrap();
+        let path = base.join("lazytrack.db");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("CREATE TABLE events(id INTEGER)")
+            .unwrap();
+        assert!(matches!(open(&path), Err(Error::PreRelease(_))));
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn newer_db_refused() {
+        let base = temp_base();
+        let path = base.join("lazytrack.db");
+        drop(open(&path).unwrap());
+        Connection::open(&path)
+            .unwrap()
+            .execute(
+                "INSERT INTO schema_migrations(version, name) VALUES (99, 'future')",
+                [],
+            )
+            .unwrap();
+        assert!(matches!(open(&path), Err(Error::NewerSchema(_))));
+        assert!(matches!(open_read_only(&path), Err(Error::NewerSchema(_))));
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn read_only_open_refuses_prerelease() {
+        let base = temp_base();
+        fs::create_dir_all(&base).unwrap();
+        let path = base.join("lazytrack.db");
+        drop(dev_db(&path, false));
+        assert!(matches!(open_read_only(&path), Err(Error::PreRelease(_))));
+        drop(open(&base.join("ok.db")).unwrap());
+        assert!(open_read_only(&base.join("ok.db")).is_ok());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn events_id_never_reused() {
+        let db = open_in_memory().unwrap();
+        let c = db.conn();
+        c.execute_batch(
+            "INSERT INTO events(ts, utc_offset, source, kind, dedup) VALUES (1, 0, 's', 'k', 1), (2, 0, 's', 'k', 2);
+             DELETE FROM events WHERE id = 2;
+             INSERT INTO events(ts, utc_offset, source, kind, dedup) VALUES (3, 0, 's', 'k', 3);",
+        )
+        .unwrap();
+        assert_eq!(count(c, "SELECT max(id) FROM events"), 3);
+    }
+
+    #[test]
+    fn topic_names_unique_case_insensitive() {
+        let db = open_in_memory().unwrap();
+        let c = db.conn();
+        c.execute(
+            "INSERT INTO topics(name, created_at_ts) VALUES ('Acme', 0)",
+            [],
+        )
+        .unwrap();
         assert!(
-            db.conn()
-                .execute("INSERT INTO topics(project) VALUES ('acme')", [])
-                .is_err()
+            c.execute(
+                "INSERT INTO topics(name, created_at_ts) VALUES ('acme', 0)",
+                []
+            )
+            .is_err()
         );
-    }
-
-    #[test]
-    fn overrides_survive_attribution_migration() {
-        let mut c = Connection::open_in_memory().unwrap();
-        migrate(&mut c, &MIGRATIONS[..6]).unwrap();
-        c.execute_batch(
-            "INSERT INTO overrides(id, start_ts, start_offset, end_ts, end_offset, action, created_at) \
-             VALUES (42, 1, 0, 2, 0, 'break', 77)",
-        )
-        .unwrap();
-        migrate(&mut c, MIGRATIONS).unwrap();
-        assert_eq!(
-            count(&c, "SELECT created_at FROM overrides WHERE id = 42"),
-            77
-        );
-        c.execute_batch(
-            "INSERT INTO overrides(start_ts, start_offset, end_ts, end_offset, action, created_at) \
-             VALUES (1, 0, 2, 0, 'drop_agent', 78)",
-        )
-        .unwrap();
-    }
-
-    #[test]
-    fn deleted_rule_id_is_never_reused() {
-        let mut c = Connection::open_in_memory().unwrap();
-        migrate(&mut c, &MIGRATIONS[..7]).unwrap();
-        c.execute_batch(
-            "INSERT INTO rules(id, kind, pattern, redact, created_at, confirmed_at) \
-             VALUES (3, 'title_regex', 'x', 1, 1, 1)",
-        )
-        .unwrap();
-        migrate(&mut c, MIGRATIONS).unwrap();
-        assert_eq!(count(&c, "SELECT redact FROM rules WHERE id = 3"), 1);
-        c.execute_batch(
-            "DELETE FROM rules WHERE id = 3; \
-             INSERT INTO rules(kind, pattern, created_at, confirmed_at) VALUES ('cwd', 'y', 2, 2)",
-        )
-        .unwrap();
-        assert_eq!(count(&c, "SELECT id FROM rules"), 4);
     }
 }

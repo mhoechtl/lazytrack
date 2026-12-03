@@ -1,4 +1,4 @@
-//! The only code touching `overrides`.
+//! The only code touching `overrides` and `batches`.
 
 use rusqlite::{Connection, OptionalExtension};
 
@@ -12,7 +12,7 @@ pub fn insert(
     start: Instant,
     end: Instant,
     action: Action,
-    created_at: jiff::Timestamp,
+    batch: i64,
 ) -> Result<()> {
     let (kind, topic) = match action {
         Action::Topic(t) => ("topic", Some(t.0)),
@@ -21,7 +21,7 @@ pub fn insert(
         Action::DropAgent => ("drop_agent", None),
     };
     conn.execute(
-        "INSERT INTO overrides(start_ts, start_offset, end_ts, end_offset, action, topic_id, created_at) \
+        "INSERT INTO overrides(start_ts, start_offset, end_ts, end_offset, action, topic_id, batch_id) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         (
             start.utc.as_millisecond(),
@@ -30,7 +30,7 @@ pub fn insert(
             end.offset.seconds(),
             kind,
             topic,
-            created_at.as_millisecond(),
+            batch,
         ),
     )?;
     Ok(())
@@ -43,11 +43,20 @@ fn instant(ts: i64, off: i32) -> Result<Instant> {
     })
 }
 
+/// Open a new undo batch; every row of one user edit carries its id.
+pub fn new_batch(conn: &Connection, now: jiff::Timestamp) -> Result<i64> {
+    conn.execute(
+        "INSERT INTO batches(created_at_ts) VALUES (?1)",
+        [now.as_millisecond()],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
 /// Every override, oldest batch first.
 pub fn all(conn: &Connection) -> Result<Vec<Override>> {
     let mut st = conn.prepare(
-        "SELECT id, start_ts, start_offset, end_ts, end_offset, action, topic_id, created_at \
-         FROM overrides ORDER BY created_at, id",
+        "SELECT id, start_ts, start_offset, end_ts, end_offset, action, topic_id, batch_id \
+         FROM overrides ORDER BY batch_id, id",
     )?;
     let rows = st.query_map([], |r| {
         Ok((
@@ -76,27 +85,27 @@ pub fn all(conn: &Connection) -> Result<Vec<Override>> {
             start: instant(s, so)?,
             end: instant(e, eo)?,
             action,
-            created_at: jiff::Timestamp::from_millisecond(created)?,
+            batch: created,
         });
     }
     Ok(out)
 }
 
-/// Delete every row of one batch. Returns how many went.
-pub fn delete_batch(conn: &Connection, created_at: jiff::Timestamp) -> Result<usize> {
-    Ok(conn.execute(
-        "DELETE FROM overrides WHERE created_at = ?1",
-        [created_at.as_millisecond()],
-    )?)
+/// Delete one batch: its rows in every table that carries `batch_id`, then the batch.
+/// Returns how many rows went.
+pub fn delete_batch(conn: &Connection, batch: i64) -> Result<usize> {
+    let n = conn.execute("DELETE FROM overrides WHERE batch_id = ?1", [batch])?
+        + conn.execute("DELETE FROM manual_events WHERE batch_id = ?1", [batch])?;
+    conn.execute("DELETE FROM batches WHERE id = ?1", [batch])?;
+    Ok(n)
 }
 
-/// The newest batch key, if any.
-pub fn latest_batch(conn: &Connection) -> Result<Option<jiff::Timestamp>> {
-    let ms: Option<i64> = conn
-        .query_row("SELECT MAX(created_at) FROM overrides", [], |r| r.get(0))
+/// The newest batch, if any.
+pub fn latest_batch(conn: &Connection) -> Result<Option<i64>> {
+    Ok(conn
+        .query_row("SELECT MAX(id) FROM batches", [], |r| r.get(0))
         .optional()?
-        .flatten();
-    Ok(ms.map(jiff::Timestamp::from_millisecond).transpose()?)
+        .flatten())
 }
 
 #[cfg(test)]
@@ -119,14 +128,17 @@ mod tests {
     fn insert_then_delete_batch_restores() {
         let db = open_in_memory().unwrap();
         let c = db.conn();
-        c.execute("INSERT INTO topics(project) VALUES ('a'), ('b')", [])
-            .unwrap();
+        c.execute(
+            "INSERT INTO topics(name, created_at_ts) VALUES ('a', 0), ('b', 0)",
+            [],
+        )
+        .unwrap();
         let base = vec![Span {
             what: Slot::Topic(TopicId(1)),
             start: at(0),
             end: at(10_000),
         }];
-        let batch = jiff::Timestamp::from_millisecond(5).unwrap();
+        let batch = new_batch(c, jiff::Timestamp::from_millisecond(5).unwrap()).unwrap();
         insert(c, at(2000), at(4000), Action::Topic(TopicId(2)), batch).unwrap();
         insert(c, at(6000), at(8000), Action::Delete, batch).unwrap();
         assert_eq!(latest_batch(c).unwrap(), Some(batch));

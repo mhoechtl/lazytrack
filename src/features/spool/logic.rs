@@ -36,6 +36,22 @@ pub fn valid_source(source: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
+/// Sub-stream of a stored line (`events.stream`): the agent session id for agent
+/// sources, `None` for others.
+#[must_use]
+pub fn stream_of(source: &str, data_json: &str) -> Option<String> {
+    if source != crate::features::claude::SOURCE {
+        return None;
+    }
+    match serde_json::from_str::<Value>(data_json)
+        .ok()?
+        .get("session_id")?
+    {
+        Value::String(s) => Some(s.clone()),
+        _ => None,
+    }
+}
+
 /// Wrap a JSON object from stdin into one spool line ending in `\n`.
 /// Returns `None` for non-objects, invalid JSON or oversize lines.
 #[must_use]

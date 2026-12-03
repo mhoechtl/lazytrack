@@ -183,3 +183,64 @@ fn rules_edit_with_closed_stdin_applies_nothing() {
     assert_eq!(n, 0, "{}", String::from_utf8_lossy(&out.stdout));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A DB from a dev build before v0.2.0.
+fn prerelease_db(path: &std::path::Path) {
+    let c = rusqlite::Connection::open(path).unwrap();
+    c.execute_batch(
+        "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, name TEXT NOT NULL);
+         INSERT INTO schema_migrations VALUES (1, 'events');
+         CREATE TABLE rules(id INTEGER PRIMARY KEY, kind TEXT, pattern TEXT, redact INTEGER);",
+    )
+    .unwrap();
+}
+
+#[test]
+fn prerelease_db_refused_with_one_line_and_left_unchanged() {
+    let dir = fresh_dir("prerelease");
+    let db = dir.join("old.db");
+    prerelease_db(&db);
+    let before = std::fs::read(&db).unwrap();
+    let out = run(&dir, &["--db", db.to_str().unwrap(), "status"]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(err.lines().count(), 1, "stderr: {err}");
+    assert!(err.starts_with("lazytrack: "), "stderr: {err}");
+    assert!(
+        err.contains("old.db") && err.contains("pre-release"),
+        "stderr: {err}"
+    );
+    assert_eq!(std::fs::read(&db).unwrap(), before);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn hook_on_prerelease_db_is_quiet() {
+    let dir = fresh_dir("prerelease-hook");
+    let db = dir.join("old.db");
+    prerelease_db(&db);
+    let before = std::fs::read(&db).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lazytrack"))
+        .args(["--db", db.to_str().unwrap(), "event", "claude"])
+        .env("HOME", &dir)
+        .env("XDG_DATA_HOME", dir.join("data"))
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("XDG_STATE_HOME", dir.join("state"))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        let mut stdin = child.stdin.take().unwrap();
+        stdin
+            .write_all(br#"{"hook_event_name":"Stop","session_id":"s","cwd":"/tmp"}"#)
+            .unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    assert!(out.stderr.is_empty() && out.stdout.is_empty());
+    assert_eq!(std::fs::read(&db).unwrap(), before);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

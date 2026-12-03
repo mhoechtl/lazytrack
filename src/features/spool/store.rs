@@ -1,5 +1,6 @@
 //! `spool_offsets` and spool event inserts.
 
+use crate::core::hash::event_dedup;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::model::SpoolLine;
@@ -52,18 +53,21 @@ pub fn insert_event(
     conn: &Connection,
     source: &str,
     line: &SpoolLine,
+    stream: Option<&str>,
     redacted: bool,
 ) -> Result<bool> {
     let n = conn.execute(
-        "INSERT OR IGNORE INTO events(ts, utc_offset, source, kind, data_json, redacted)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT OR IGNORE INTO events(ts, utc_offset, source, kind, stream, data_json, text_state, dedup)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             line.ts_ms,
             line.utc_offset,
             source,
             line.kind,
+            stream,
             line.data_json,
-            redacted
+            i64::from(redacted),
+            event_dedup(source, &line.kind, &line.data_json)
         ],
     )?;
     Ok(n > 0)

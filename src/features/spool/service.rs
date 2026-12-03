@@ -132,7 +132,8 @@ fn drain_file(
     let tx = conn.transaction()?;
     for mut line in chunk.lines {
         let redacted = scrub(source, &mut line);
-        if store::insert_event(&tx, source, &line, redacted)? {
+        let stream = logic::stream_of(source, &line.data_json);
+        if store::insert_event(&tx, source, &line, stream.as_deref(), redacted)? {
             stats.inserted += 1;
         } else {
             stats.duplicates += 1;
@@ -213,7 +214,7 @@ mod tests {
         drain(db.conn_mut(), &d, t0(), scrub).unwrap();
         let rows: Vec<(String, i64)> = db
             .conn()
-            .prepare("SELECT data_json, redacted FROM events ORDER BY id")
+            .prepare("SELECT data_json, text_state FROM events ORDER BY id")
             .unwrap()
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
             .unwrap()

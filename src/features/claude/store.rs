@@ -1,11 +1,15 @@
-//! `claude_turns`, `claude_sessions`, `claude_session_topics`, `claude_ingest`, and
-//! claude rows in `events` (read, and rewritten only by a privacy scrub).
+//! Claude rows of `agent_turns`, `agent_sessions`, `agent_session_topics`, `agent_ingest`,
+//! and claude rows in `events` (read, and rewritten only by a privacy scrub).
 
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::SOURCE;
+
+/// `agent` column value for Claude Code rows.
+const AGENT: &str = "claude";
 use super::model::{Session, StoredTurn, Turn, TurnSource};
 use crate::core::error::Result;
+use crate::core::hash::event_dedup;
 use crate::core::time::Instant;
 
 /// One `events` row of the claude source.
@@ -54,7 +58,7 @@ pub fn session_events(conn: &Connection, session_id: &str) -> Result<Vec<EventRo
         conn,
         "SELECT id, ts, utc_offset, data_json FROM events
          WHERE source = ?1
-           AND CASE WHEN json_valid(data_json) THEN json_extract(data_json, '$.session_id') END = ?2
+           AND stream = ?2
          ORDER BY ts, id",
         &session_id,
     )
@@ -65,7 +69,7 @@ pub fn unredacted_events(conn: &Connection) -> Result<Vec<EventRow>> {
     event_rows(
         conn,
         "SELECT id, ts, utc_offset, data_json FROM events
-         WHERE source = ?1 AND redacted = ?2 ORDER BY id",
+         WHERE source = ?1 AND text_state = ?2 ORDER BY id",
         &0,
     )
 }
@@ -73,9 +77,14 @@ pub fn unredacted_events(conn: &Connection) -> Result<Vec<EventRow>> {
 /// Replace one event's data with its redacted form. When an identical redacted row
 /// already exists (the dedup index), this row is deleted instead: both said the same.
 pub fn rewrite_redacted(conn: &Connection, id: i64, data_json: &str) -> Result<()> {
+    let kind: Option<String> = conn
+        .query_row("SELECT kind FROM events WHERE id = ?1", [id], |r| r.get(0))
+        .optional()?;
+    let Some(kind) = kind else { return Ok(()) };
+    // A hash of a short title can be confirmed by guessing: rehash the redacted form.
     let r = conn.execute(
-        "UPDATE events SET data_json = ?2, redacted = 1 WHERE id = ?1",
-        params![id, data_json],
+        "UPDATE events SET data_json = ?2, text_state = 1, dedup = ?3 WHERE id = ?1",
+        params![id, data_json, event_dedup(SOURCE, &kind, data_json)],
     );
     match r {
         Ok(_) => Ok(()),
@@ -91,11 +100,8 @@ pub fn rewrite_redacted(conn: &Connection, id: i64, data_json: &str) -> Result<(
 
 /// Every session id seen in claude events.
 pub fn all_session_ids(conn: &Connection) -> Result<Vec<String>> {
-    let mut stmt = conn.prepare(
-        "SELECT DISTINCT json_extract(data_json, '$.session_id') FROM events
-         WHERE source = ?1 AND json_valid(data_json)
-           AND json_type(data_json, '$.session_id') = 'text'",
-    )?;
+    let mut stmt = conn
+        .prepare("SELECT DISTINCT stream FROM events WHERE source = ?1 AND stream IS NOT NULL")?;
     let ids = stmt
         .query_map(params![SOURCE], |r| r.get(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -106,8 +112,8 @@ pub fn all_session_ids(conn: &Connection) -> Result<Vec<String>> {
 pub fn stored_remote(conn: &Connection, session_id: &str) -> Result<Option<String>> {
     Ok(conn
         .query_row(
-            "SELECT git_remote FROM claude_sessions WHERE session_id = ?1",
-            params![session_id],
+            "SELECT git_remote FROM agent_sessions WHERE agent = ?2 AND session_id = ?1",
+            params![session_id, AGENT],
             |r| r.get(0),
         )
         .optional()?
@@ -118,8 +124,8 @@ pub fn stored_remote(conn: &Connection, session_id: &str) -> Result<Option<Strin
 pub fn manual_topic(conn: &Connection, session_id: &str) -> Result<Option<i64>> {
     Ok(conn
         .query_row(
-            "SELECT topic_id FROM claude_session_topics WHERE session_id = ?1",
-            params![session_id],
+            "SELECT topic_id FROM agent_session_topics WHERE agent = ?2 AND session_id = ?1",
+            params![session_id, AGENT],
             |r| r.get(0),
         )
         .optional()?)
@@ -133,13 +139,14 @@ pub fn set_manual_topic(
     now_ms: i64,
 ) -> Result<()> {
     conn.execute(
-        "INSERT INTO claude_session_topics(session_id, topic_id, created_at) VALUES (?1, ?2, ?3)
-         ON CONFLICT(session_id) DO UPDATE SET topic_id = excluded.topic_id",
-        params![session_id, topic_id, now_ms],
+        "INSERT INTO agent_session_topics(agent, session_id, topic_id, created_at_ts)
+         VALUES (?4, ?1, ?2, ?3)
+         ON CONFLICT(agent, session_id) DO UPDATE SET topic_id = excluded.topic_id",
+        params![session_id, topic_id, now_ms, AGENT],
     )?;
     conn.execute(
-        "UPDATE claude_sessions SET topic_id = ?2, rule_id = NULL WHERE session_id = ?1",
-        params![session_id, topic_id],
+        "UPDATE agent_sessions SET topic_id = ?2, rule_id = NULL WHERE agent = ?3 AND session_id = ?1",
+        params![session_id, topic_id, AGENT],
     )?;
     Ok(())
 }
@@ -151,9 +158,9 @@ pub fn place(
 ) -> Result<Option<(String, Option<String>, bool)>> {
     Ok(conn
         .query_row(
-            "SELECT cwd, git_remote, redact_rule_id IS NOT NULL FROM claude_sessions
-             WHERE session_id = ?1",
-            params![session_id],
+            "SELECT COALESCE(cwd, ''), git_remote, redact_rule_id IS NOT NULL FROM agent_sessions
+             WHERE agent = ?2 AND session_id = ?1",
+            params![session_id, AGENT],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?)
@@ -162,8 +169,8 @@ pub fn place(
 pub fn get_watermark(conn: &Connection) -> Result<i64> {
     Ok(conn
         .query_row(
-            "SELECT last_event_id FROM claude_ingest WHERE id = 1",
-            [],
+            "SELECT last_event_id FROM agent_ingest WHERE agent = ?1",
+            [AGENT],
             |r| r.get(0),
         )
         .optional()?
@@ -172,18 +179,19 @@ pub fn get_watermark(conn: &Connection) -> Result<i64> {
 
 pub fn set_watermark(conn: &Connection, last_id: i64) -> Result<()> {
     conn.execute(
-        "INSERT INTO claude_ingest(id, last_event_id) VALUES (1, ?1)
-         ON CONFLICT(id) DO UPDATE SET last_event_id = excluded.last_event_id",
-        params![last_id],
+        "INSERT INTO agent_ingest(agent, last_event_id) VALUES (?2, ?1)
+         ON CONFLICT(agent) DO UPDATE SET last_event_id = excluded.last_event_id",
+        params![last_id, AGENT],
     )?;
     Ok(())
 }
 
 /// Sessions whose last event is at or after `since_ms`.
 pub fn sessions_ended_since(conn: &Connection, since_ms: i64) -> Result<Vec<String>> {
-    let mut stmt = conn.prepare("SELECT session_id FROM claude_sessions WHERE ended_at >= ?1")?;
+    let mut stmt = conn
+        .prepare("SELECT session_id FROM agent_sessions WHERE agent = ?2 AND ended_at_ts >= ?1")?;
     let ids = stmt
-        .query_map(params![since_ms], |r| r.get(0))?
+        .query_map(params![since_ms, AGENT], |r| r.get(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(ids)
 }
@@ -192,8 +200,8 @@ pub fn sessions_ended_since(conn: &Connection, since_ms: i64) -> Result<Vec<Stri
 pub fn stored_branch(conn: &Connection, session_id: &str) -> Result<Option<String>> {
     Ok(conn
         .query_row(
-            "SELECT branch FROM claude_sessions WHERE session_id = ?1",
-            params![session_id],
+            "SELECT branch FROM agent_sessions WHERE agent = ?2 AND session_id = ?1",
+            params![session_id, AGENT],
             |r| r.get(0),
         )
         .optional()?
@@ -204,8 +212,8 @@ pub fn stored_branch(conn: &Connection, session_id: &str) -> Result<Option<Strin
 pub fn stored_rule(conn: &Connection, session_id: &str) -> Result<Option<i64>> {
     Ok(conn
         .query_row(
-            "SELECT rule_id FROM claude_sessions WHERE session_id = ?1",
-            params![session_id],
+            "SELECT rule_id FROM agent_sessions WHERE agent = ?2 AND session_id = ?1",
+            params![session_id, AGENT],
             |r| r.get(0),
         )
         .optional()?
@@ -215,17 +223,17 @@ pub fn stored_rule(conn: &Connection, session_id: &str) -> Result<Option<i64>> {
 /// Replace one session's row and all of its turns.
 pub fn replace_session(conn: &Connection, s: &Session, turns: &[Turn]) -> Result<()> {
     conn.execute(
-        "DELETE FROM claude_turns WHERE session_id = ?1",
-        params![s.session_id],
+        "DELETE FROM agent_turns WHERE agent = ?2 AND session_id = ?1",
+        params![s.session_id, AGENT],
     )?;
     conn.execute(
-        "INSERT OR REPLACE INTO claude_sessions
-         (session_id, cwd, branch, started_at, ended_at, active_seconds, title,
+        "INSERT OR REPLACE INTO agent_sessions
+         (agent, session_id, cwd, branch, started_at_ts, ended_at_ts, active_ms, title,
           git_remote, topic_id, rule_id, redact_rule_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+         VALUES (?12, ?1, ?2, ?3, ?4, ?5, ?6 * 1000, ?7, ?8, ?9, ?10, ?11)",
         params![
             s.session_id,
-            s.cwd,
+            (!s.cwd.is_empty()).then_some(&s.cwd),
             s.branch,
             s.started_at.utc.as_millisecond(),
             s.ended_at.utc.as_millisecond(),
@@ -234,18 +242,18 @@ pub fn replace_session(conn: &Connection, s: &Session, turns: &[Turn]) -> Result
             s.git_remote,
             s.topic_id,
             s.rule_id,
-            s.redact_rule_id
+            s.redact_rule_id,
+            AGENT
         ],
     )?;
     let mut stmt = conn.prepare(
-        "INSERT INTO claude_turns(session_id, cwd, branch, start, end, utc_offset, source)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        "INSERT INTO agent_turns(agent, session_id, start_ts, end_ts, utc_offset, source)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
     )?;
     for t in turns {
         stmt.execute(params![
+            AGENT,
             s.session_id,
-            s.cwd,
-            s.branch,
             t.start.utc.as_millisecond(),
             t.end.utc.as_millisecond(),
             t.start.offset.seconds(),
@@ -258,13 +266,13 @@ pub fn replace_session(conn: &Connection, s: &Session, turns: &[Turn]) -> Result
 /// Turns overlapping `[from, to)`, with their session's title.
 pub fn turns_between(conn: &Connection, from_ms: i64, to_ms: i64) -> Result<Vec<StoredTurn>> {
     let mut stmt = conn.prepare(
-        "SELECT t.session_id, t.cwd, t.branch, s.title, t.start, t.end, t.utc_offset, t.source,
-                s.topic_id, s.rule_id, s.redact_rule_id IS NOT NULL
-         FROM claude_turns t LEFT JOIN claude_sessions s USING (session_id)
-         WHERE t.end > ?1 AND t.start < ?2 ORDER BY t.start",
+        "SELECT t.session_id, COALESCE(s.cwd, ''), s.branch, s.title, t.start_ts, t.end_ts,
+                t.utc_offset, t.source, s.topic_id, s.rule_id, s.redact_rule_id IS NOT NULL
+         FROM agent_turns t LEFT JOIN agent_sessions s USING (agent, session_id)
+         WHERE t.agent = ?3 AND t.end_ts > ?1 AND t.start_ts < ?2 ORDER BY t.start_ts",
     )?;
     let rows = stmt
-        .query_map(params![from_ms, to_ms], |r| {
+        .query_map(params![from_ms, to_ms, AGENT], |r| {
             let off: i32 = r.get(6)?;
             let src: String = r.get(7)?;
             let tags = (

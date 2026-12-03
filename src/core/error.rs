@@ -17,6 +17,10 @@ pub enum Error {
     },
     /// Neither the XDG variable nor `HOME` is set.
     NoHome,
+    /// A database from a dev build before v0.2.0; never migrated, never touched.
+    PreRelease(std::path::PathBuf),
+    /// A database written by a newer lazytrack.
+    NewerSchema(std::path::PathBuf),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -35,6 +39,16 @@ impl fmt::Display for Error {
             Self::NoHome => write!(
                 f,
                 "cannot locate home: neither XDG variable nor HOME is set"
+            ),
+            Self::PreRelease(p) => write!(
+                f,
+                "{} is a pre-release database; move it aside and run lazytrack again",
+                p.display()
+            ),
+            Self::NewerSchema(p) => write!(
+                f,
+                "{} was written by a newer lazytrack; upgrade lazytrack",
+                p.display()
             ),
         }
     }

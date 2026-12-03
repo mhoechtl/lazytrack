@@ -414,14 +414,17 @@ mod tests {
 
     fn put(c: &Connection, ts: i64, data: &str) {
         c.execute(
-            "INSERT INTO events(ts, utc_offset, source, kind, data_json) VALUES (?1, 0, 'claude', 'k', ?2)",
+            "INSERT INTO events(ts, utc_offset, source, kind, stream, data_json, dedup) \
+             VALUES (?1, 0, 'claude', 'k', \
+               CASE WHEN json_valid(?2) THEN json_extract(?2, '$.session_id') END, ?2, \
+               (SELECT COALESCE(MAX(id), 0) + 1 FROM events))",
             rusqlite::params![ts, data],
         )
         .unwrap();
     }
 
     fn rows(c: &Connection) -> Vec<(i64, i64, String)> {
-        c.prepare("SELECT start, end, source FROM claude_turns ORDER BY start")
+        c.prepare("SELECT start_ts, end_ts, source FROM agent_turns ORDER BY start_ts")
             .unwrap()
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .unwrap()
@@ -474,7 +477,7 @@ mod tests {
 
     fn session(c: &Connection) -> SessionRow {
         c.query_row(
-            "SELECT cwd, title, branch, topic_id, rule_id, redact_rule_id FROM claude_sessions",
+            "SELECT COALESCE(cwd, ''), title, branch, topic_id, rule_id, redact_rule_id FROM agent_sessions",
             [],
             |r| {
                 Ok((
@@ -491,8 +494,10 @@ mod tests {
     }
 
     fn topics(c: &Connection) {
-        c.execute_batch("INSERT INTO topics(project) VALUES ('Acme'), ('Private')")
-            .unwrap();
+        c.execute_batch(
+            "INSERT INTO topics(name, created_at_ts) VALUES ('Acme', 0), ('Private', 0)",
+        )
+        .unwrap();
     }
 
     #[test]
@@ -566,10 +571,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(leaks, 0, "stored events lose their text too");
-        let turn_cwd: String = c
-            .query_row("SELECT cwd FROM claude_turns", [], |r| r.get(0))
+        let cwd: Option<String> = c
+            .query_row("SELECT cwd FROM agent_sessions", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(turn_cwd, "");
+        assert_eq!(cwd, None);
     }
 
     #[test]
@@ -650,7 +655,7 @@ mod tests {
         tx.commit().unwrap();
         c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
         let titles: Vec<Option<String>> = c
-            .prepare("SELECT title FROM claude_sessions ORDER BY session_id")
+            .prepare("SELECT title FROM agent_sessions ORDER BY session_id")
             .unwrap()
             .query_map([], |r| r.get(0))
             .unwrap()
@@ -695,13 +700,13 @@ mod tests {
         assert_eq!(rows(&c), want);
         let (branch, title, active): (Option<String>, Option<String>, i64) = c
             .query_row(
-                "SELECT branch, title, active_seconds FROM claude_sessions",
+                "SELECT branch, title, active_ms FROM agent_sessions",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .unwrap();
         assert_eq!(branch.as_deref(), Some("main"), "kept when git fails");
         assert_eq!(title.as_deref(), Some("t"));
-        assert_eq!(active, 30);
+        assert_eq!(active, 30_000);
     }
 }

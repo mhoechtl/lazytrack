@@ -5,7 +5,7 @@ use rusqlite::{Connection, Row, params};
 use super::model::{Rule, RuleKind};
 use crate::core::error::Result;
 
-const COLS: &str = "id, kind, pattern, topic_id, redact, non_work, confirmed_at";
+const COLS: &str = "id, kind, pattern, topic_id, redact, non_work, confirmed_at_ts";
 
 fn rule_row(r: &Row<'_>) -> rusqlite::Result<Option<Rule>> {
     let kind: String = r.get(1)?;
@@ -54,7 +54,7 @@ pub struct Fields<'a> {
 
 pub fn insert(conn: &Connection, f: &Fields<'_>, now_ms: i64) -> Result<i64> {
     conn.execute(
-        "INSERT INTO rules(kind, pattern, topic_id, redact, non_work, created_at, confirmed_at)
+        "INSERT INTO rules(kind, pattern, topic_id, redact, non_work, created_at_ts, confirmed_at_ts)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
         params![
             f.kind.as_str(),
@@ -72,7 +72,7 @@ pub fn insert(conn: &Connection, f: &Fields<'_>, now_ms: i64) -> Result<i64> {
 pub fn update(conn: &Connection, id: i64, f: &Fields<'_>, now_ms: i64) -> Result<()> {
     conn.execute(
         "UPDATE rules SET kind = ?2, pattern = ?3, topic_id = ?4, redact = ?5, non_work = ?6,
-         confirmed_at = ?7 WHERE id = ?1",
+         confirmed_at_ts = ?7 WHERE id = ?1",
         params![
             id,
             f.kind.as_str(),
@@ -111,10 +111,10 @@ pub fn upsert_topic_rule(
     now_ms: i64,
 ) -> Result<i64> {
     Ok(conn.query_row(
-        "INSERT INTO rules(kind, pattern, topic_id, created_at, confirmed_at)
+        "INSERT INTO rules(kind, pattern, topic_id, created_at_ts, confirmed_at_ts)
          VALUES (?1, ?2, ?3, ?4, ?4)
          ON CONFLICT(kind, pattern) DO UPDATE
-           SET topic_id = excluded.topic_id, confirmed_at = excluded.confirmed_at
+           SET topic_id = excluded.topic_id, confirmed_at_ts = excluded.confirmed_at_ts
          RETURNING id",
         params![kind.as_str(), pattern, topic_id, now_ms],
         |r| r.get(0),
@@ -122,7 +122,8 @@ pub fn upsert_topic_rule(
 }
 
 pub fn record_hits(conn: &Connection, ids: &[i64], now_ms: i64) -> Result<()> {
-    let mut st = conn.prepare("UPDATE rules SET hits = hits + 1, last_hit = ?2 WHERE id = ?1")?;
+    let mut st =
+        conn.prepare("UPDATE rules SET hits = hits + 1, last_hit_ts = ?2 WHERE id = ?1")?;
     for id in ids {
         st.execute(params![id, now_ms])?;
     }

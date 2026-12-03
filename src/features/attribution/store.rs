@@ -21,7 +21,7 @@ pub fn replace_day(
     conn.execute("DELETE FROM allocations WHERE day = ?1", [&d])?;
     conn.execute("DELETE FROM blocks WHERE day = ?1", [&d])?;
     let mut a = conn.prepare(
-        "INSERT INTO allocations(day, slice_start, slice_end, utc_offset, topic_id, share_seconds, agent_only, evidence) \
+        "INSERT INTO allocations(day, slice_start_ts, slice_end_ts, utc_offset, topic_id, share_s, agent_only, evidence) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
     )?;
     for x in allocs.iter().filter(|x| x.day == day) {
@@ -37,7 +37,7 @@ pub fn replace_day(
         ])?;
     }
     let mut b = conn.prepare(
-        "INSERT INTO blocks(day, start_ts, end_ts, utc_offset, topic_id, share_seconds, agent_only) \
+        "INSERT INTO blocks(day, start_ts, end_ts, utc_offset, topic_id, share_s, agent_only) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
     )?;
     for x in blocks.iter().filter(|x| x.day == day) {
@@ -64,7 +64,7 @@ fn instant(ms: i64, off: i32) -> Result<Instant> {
 /// Blocks of days `from..=to`, ordered by start.
 pub fn blocks(conn: &Connection, from: Day, to: Day) -> Result<Vec<Block>> {
     let mut st = conn.prepare(
-        "SELECT day, start_ts, end_ts, utc_offset, topic_id, share_seconds, agent_only \
+        "SELECT day, start_ts, end_ts, utc_offset, topic_id, share_s, agent_only \
          FROM blocks WHERE day >= ?1 AND day <= ?2 ORDER BY start_ts, topic_id IS NULL, topic_id",
     )?;
     let rows = st

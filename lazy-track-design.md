@@ -158,10 +158,7 @@ Claude Code exposes no ready-made "working time" parameter: hooks carry no durat
 
 **Stored**
 
-| Table | Fields |
-|---|---|
-| `claude_turns` | `session_id, cwd, branch, start, end, source` (the data everything else uses) |
-| `claude_sessions` | `session_id, cwd, started_at, ended_at, active_seconds, title` (derived: `active_seconds` = sum of turn durations) |
+`agent_turns` (the data everything else uses) and `agent_sessions` (derived; active time = sum of turn durations), keyed by `(agent, session_id)`. Columns: [`migrations/001_initial.sql`](migrations/001_initial.sql).
 
 - `branch` comes from running git in `cwd`; the hook does not provide it.
 - `title`: last `custom-title` line, else last `ai-title` line, read from the transcript tail only. It is a model summary of the user's prompts, so it is treated like prompt text: used for local matching (§5.5), never exported, never sent to an LLM, and not stored when `cwd` matches a redact rule.
@@ -211,10 +208,12 @@ Window titles and Claude session titles are good matching input (`title_regex` a
 
 | Layer | Tables | Mutable? |
 |---|---|---|
-| Events | `events(id, ts, utc_offset, mono_ts, boot_id, duration, source, kind, data_json, redacted)` · `claude_turns` · `spool_offsets(file, offset)` | Append-only, except the private scrub (D9) |
-| Matching | `rules(id, kind, pattern…, topic_id, flags, priority, created_at, last_hit, hits)` · `overrides(start, end, topic_id/flag, created_at)` · `topics(id, tracker, workspace_id, external_id, client, project, active)` | Edited by the user |
-| Derived | `allocations(…)` · `blocks(day, start, end, topic_id, share_seconds, rule_id, confidence, evidence_ids, description, state)` · `claude_sessions` | Rebuilt by `lazytrack reprocess` for days that are not approved |
-| Entries | `entries(id, day, start, duration, topic_id, description, billable, tags, approved_at)` · `outbox(entry_id, state, external_id, attempts, last_error)` | Changed only by re-opening a day |
+| Events | `events` · `agent_turns` · `spool_offsets` | Append-only, except the private scrub (D9) |
+| User input | `manual_events` · `notes` · `rules` · `overrides` · `batches` · `topics` · `agent_session_topics` | Edited by the user |
+| Derived | `allocations` · `blocks` · `agent_sessions` | Cache, rebuilt for days that are not approved |
+| Entries (later) | `entries` · `outbox` | Changed only by re-opening a day |
+
+Columns live in [`migrations/001_initial.sql`](migrations/001_initial.sql); the layering and open decisions in [docs/tickets/db-layout.md](docs/tickets/db-layout.md).
 
 - **User edits survive reprocessing** because they are stored as time-range overrides and applied last, not as labels on blocks whose boundaries can move.
 - **Approved days are frozen.** New rules re-apply to open days only.

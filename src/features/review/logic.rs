@@ -18,7 +18,7 @@ pub fn closed(intervals: &[TimerInterval], now: Instant) -> Vec<Span> {
         .collect()
 }
 
-/// Lay `overrides` over `spans`, oldest first by `(created_at, id)`.
+/// Lay `overrides` over `spans`, oldest first by `(batch, id)`.
 ///
 /// Each override cuts its range out of the current spans (outside pieces stay),
 /// then `Topic`/`Break` fill the range; `Delete` leaves it empty. Adjacent
@@ -26,7 +26,7 @@ pub fn closed(intervals: &[TimerInterval], now: Instant) -> Vec<Span> {
 #[must_use]
 pub fn apply_overrides(spans: &[Span], overrides: &[Override]) -> Vec<Span> {
     let mut ordered: Vec<&Override> = overrides.iter().collect();
-    ordered.sort_by_key(|o| (o.created_at, o.id));
+    ordered.sort_by_key(|o| (o.batch, o.id));
     let mut out: Vec<Span> = spans.to_vec();
     for o in ordered {
         if o.action == Action::DropAgent {
@@ -94,7 +94,7 @@ mod tests {
             start: at(s),
             end: at(e),
             action,
-            created_at: jiff::Timestamp::from_millisecond(created).unwrap(),
+            batch: created,
         }
     }
 

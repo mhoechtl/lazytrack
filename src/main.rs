@@ -9,7 +9,18 @@ use lazytrack::core::db;
 use lazytrack::core::time::SystemClock;
 use lazytrack::features::{claude, matching, report, spool, tracking};
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            // One line, prefixed once; e.g. a refused pre-release database.
+            eprintln!("lazytrack: {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     // Hooks call this; it must not depend on config, and only reads the DB.
     if let Some(Command::Event { source }) = &cli.command {

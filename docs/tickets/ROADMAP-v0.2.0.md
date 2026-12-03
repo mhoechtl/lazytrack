@@ -125,6 +125,7 @@ Gotchas:
 - **Status today shows only the timer** (`src/features/tracking/cmd.rs:47-66`). Status already drains the spool first (`src/main.rs:33-67`), so the last Claude event time is fresh.
 - **Hot path test:** the read-only open has a short busy timeout (`READ_ONLY_BUSY_TIMEOUT` in `src/core/db.rs`). Time a cold start with a missing DB and a locked DB as the ticket says.
 - **Manifest version:** `claude-plugin/.claude-plugin/plugin.json` has no `version` field yet. Add it and the check task in `mise.toml`, next to the existing `rust-version` task.
+- **Unknown sources are dropped silently** (ticket 23): `lazytrack event <unknown>` writes nothing and exits 0. A newer plugin sending a source an older binary does not register loses events without a trace, so the hook-version check must cover a newer plugin against an older binary.
 - No `shellcheck` on this machine. If the plan wants it, pin it via mise (toolchain.md) and log the decision; otherwise keep the wrapper small and test it from `cargo test`.
 
 ### 4.4 Ticket 24: `/track` slash command
@@ -275,6 +276,13 @@ Entries D1–D9 were made while writing this roadmap. The workflow agent appends
 | D8 | 2026-12-03 | 30 | When to bump to 0.2.0 | In release prep after the Fable review, not inside ticket 30 | The release commit must be the reviewed state | roadmap |
 | D9 | 2026-12-03 | branching | Ticket branches merge into `main` per version-control.md | Merge them into `release-v0.2.0` with fast-forward; `release-v0.2.0` goes to `main` after the final review. version-control.md stays unchanged | One release branch is reviewed as a whole; fast-forward keeps history linear and avoids merge commits that are not Conventional Commits | roadmap |
 | D10 | 2026-12-03 | 0 | Resume point and real DB baseline | Started at step 0. sha256 of `~/.local/share/lazytrack/`: `lazytrack.db` 89a2318c…8362, `lazytrack.db-shm` f9260d20…faae, `lazytrack.db-wal` 0d620e3e…b3a2. Backup copied to `backup-pre-v0.2.0/` at step 0 (identical hashes) | Baseline for the final unchanged-originals check; the installed `lt` hook may still touch `-shm`/`-wal` outside this workflow | workflow |
+| D11 | 2026-12-03 | 23 | `topics.project` column name | Options: rename to `name` / keep `project`. Chosen: rename to `name` | Squash is the free moment; with `topic_links` (17) `project` would mean the tracker's project. 26 uses `topics.name` | mediator |
+| D12 | 2026-12-03 | 23 | Unused `tracker`, `workspace_id`, `external_id`; unique key | Options: drop / keep; key with or without client. Chosen: drop all three; `UNIQUE (lower(name))` without client | No v0.2.0 code writes them; 17 replaces them with `topic_links`. 26 merge detection is name-only; an index swap later needs no copy | mediator |
+| D13 | 2026-12-03 | 23 | Undo batch key | Options: `batch_id` now / keep `created_at` ms / defer. Chosen: `batches(id AUTOINCREMENT, created_at_ts)`, `overrides.batch_id NOT NULL`, nullable `manual_events.batch_id` | NOT NULL later costs a table copy; one allocator spans tables for 25 (timer + overrides) and 15 (rules, nullable `rules.batch_id`). Undo = delete `MAX(batches.id)` rows everywhere in one tx | mediator |
+| D14 | 2026-12-03 | 23 | `created_at` on `manual_events` | Options: add NOT NULL now / wait for 25. Chosen: add now, owner copy fills from `ts` | NOT NULL fact of every row; later backfill would invent values. Audit only, never the undo key | mediator |
+| D15 | 2026-12-03 | 23 | `UNIQUE(agent, session_id, start_ts)` on turns | Options: add / plain index. Chosen: plain index | Turns are replaced per session in one call; the constraint could only abort ingest on an unverified hook/transcript collision. Addable later as an index | mediator |
+| D16 | 2026-12-03 | 23 | `cwd` nullability; cwd/branch on turns | Options: nullable vs `''` sentinel; keep vs drop on turns. Chosen: `agent_sessions.cwd` nullable; drop `cwd`, `branch` from `agent_turns` | NOT NULL→nullable is a copy later; turn copies duplicate raw text with no extra information (rule 2). Read via the session join | mediator |
+| D17 | 2026-12-03 | 23 | `notes.origin` column from the review | Options: keep with default `user` / drop. Chosen: drop | No v0.2.0 code reads it; agent-authored notes arrive with 31 as an additive nullable column | driver (plan review) |
 
 ## Context: Fable DB review
 
