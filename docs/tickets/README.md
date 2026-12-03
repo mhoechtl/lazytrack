@@ -66,7 +66,7 @@ The release also includes 24–27 from P7. The full order (22 → 23 → 29 → 
 - [x] [22 Rename binary to `lazytrack`](22-rename-binary.md) · S
 - [x] [23 Initial schema: generic agent tables, one migration](23-agent-tables.md) · L
 - [x] [29 Claude hook works out of the box](29-hook-hardening.md) · M
-- [ ] [28 User privacy doc](28-privacy-doc.md) · S
+- [x] [28 User privacy doc](28-privacy-doc.md) · S
 - [ ] [30 Release: binaries, installer, plugin marketplace, install docs](30-release.md) · M
 
 Target DB layout for all planned tickets: [db-layout.md](db-layout.md).
