@@ -284,6 +284,7 @@ Entries D1–D9 were made while writing this roadmap. The workflow agent appends
 | D16 | 2026-12-03 | 23 | `cwd` nullability; cwd/branch on turns | Options: nullable vs `''` sentinel; keep vs drop on turns. Chosen: `agent_sessions.cwd` nullable; drop `cwd`, `branch` from `agent_turns` | NOT NULL→nullable is a copy later; turn copies duplicate raw text with no extra information (rule 2). Read via the session join | mediator |
 | D17 | 2026-12-03 | 23 | `notes.origin` column from the review | Options: keep with default `user` / drop. Chosen: drop | No v0.2.0 code reads it; agent-authored notes arrive with 31 as an additive nullable column | driver (plan review) |
 | D18 | 2026-12-03 | 23 | Spool files of unknown sources and a typo'd `event <source>` | Options: (a) status names the spool dir; (b) drain deletes unregistered files after the rotation grace; (c) `event <unknown>` prints one stderr line, exits 0; (d) leave as is. Chosen: (b) + (c) | (b) is the only option with no user step and removes possibly raw third-party text from disk; the status line becomes transient. (c) makes a typo findable at no cost; the line names only the source, never payload | mediator |
+| D19 | 2026-12-03 | 29 | How the plugin tells the binary its hook version | Options: `--hook-version` flag / env var `LAZYTRACK_HOOK_VERSION`. Chosen: env var; flag dropped | An older binary rejects an unknown flag with a usage error and records nothing; it ignores an unknown env var, so the event is still recorded | driver (code review) |
 
 ## Context: Fable DB review
 

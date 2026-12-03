@@ -58,9 +58,6 @@ pub enum Command {
     Event {
         /// Spool name: letters, digits, `_` or `-`.
         source: String,
-        /// Hook contract version the caller speaks; see `claude::HOOK_VERSION`.
-        #[arg(long)]
-        hook_version: Option<u32>,
         /// Ignored: a newer plugin may pass flags this binary does not know, and a
         /// usage error (exit 2) would block the user's prompt (D7).
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]

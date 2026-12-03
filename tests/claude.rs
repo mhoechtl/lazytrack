@@ -102,30 +102,31 @@ fn hook_keeps_no_prompt_and_reads_transcript_tail() {
 }
 
 #[test]
-fn hook_version_and_extra_args_are_accepted_and_unknown_fields_dropped() {
+fn hook_version_env_and_extra_args_are_accepted_and_unknown_fields_dropped() {
     let dir = fresh_dir("ver");
     let input = r#"{"session_id":"s1","cwd":"/nowhere","hook_event_name":"UserPromptSubmit","prompt":"LTMARKER-29","future_field":{"a":1}}"#;
-    for args in [
-        &[
-            "event",
-            "claude",
-            "--hook-version",
-            "9",
-            "--future-flag",
-            "x",
-        ][..],
-        &["event", "claude", "--x", "--hook-version", "1"][..],
-    ] {
-        let out = lazytrack(&dir, args, input.as_bytes());
-        assert!(
-            out.status.success(),
-            "{args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert_eq!(String::from_utf8_lossy(&out.stderr), "");
-    }
+    let mut c = Command::new(env!("CARGO_BIN_EXE_lazytrack"))
+        .args(["event", "claude", "--future-flag", "x"])
+        .env("HOME", &dir)
+        .env("XDG_DATA_HOME", dir.join("data"))
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("XDG_STATE_HOME", dir.join("state"))
+        .env("LAZYTRACK_HOOK_VERSION", "9")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    let out = c.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
     let s = spool(&dir);
-    assert_eq!(s.lines().count(), 2, "{s}");
+    assert_eq!(s.lines().count(), 1, "{s}");
     assert!(s.contains(r#""hook_version":9"#), "{s}");
     assert!(
         !s.contains("LTMARKER") && !s.contains("future_field"),
@@ -134,7 +135,10 @@ fn hook_version_and_extra_args_are_accepted_and_unknown_fields_dropped() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// Hot path (ticket 07 rules): the hook never waits on the write busy timeout.
+/// Hot path (ticket 07 rules): the hook never waits on the write busy timeout. The
+/// bound sits far above `READ_ONLY_BUSY_TIMEOUT` (50 ms) to absorb a loaded CI machine,
+/// and below the write `BUSY_TIMEOUT` (5 s, `src/core/db.rs`), so waiting on the
+/// write lock fails it.
 #[test]
 fn hook_is_fast_without_db_and_with_locked_db() {
     let dir = fresh_dir("hot");

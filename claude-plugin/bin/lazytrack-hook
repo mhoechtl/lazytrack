@@ -6,10 +6,17 @@
 
 PATH="${PATH:+$PATH:}/usr/bin:/bin"
 state="${XDG_STATE_HOME:-$HOME/.local/state}/lazytrack"
-. "${0%/*}/lazytrack-find.sh"
+lib="${0%/*}/lazytrack-find.sh"
+if [ ! -r "$lib" ]; then
+    # Called through a symlink or by bare name: nothing to find with; never fail Claude.
+    cat >/dev/null 2>/dev/null
+    exit 0
+fi
+. "$lib"
 
 if bin=$(lazytrack_find); then
-    "$bin" event claude --hook-version 1 >/dev/null 2>&1
+    # Version in the environment: older binaries ignore it but reject unknown flags (D19).
+    LAZYTRACK_HOOK_VERSION=1 "$bin" event claude >/dev/null 2>&1
     if [ $? -ne 0 ]; then
         # Too old for this plugin, or broken; `lazytrack status` reports it.
         mkdir -p "$state" 2>/dev/null

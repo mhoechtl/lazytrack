@@ -15,7 +15,7 @@
   - Found: run it with `event claude`; stdin passes through unchanged. (Clarified in the plan: not `exec`, the wrapper keeps the exit code and always exits 0, per roadmap D7.)
   - Not found: drains stdin, writes a marker file under `$XDG_STATE_HOME/lazytrack/` (fallback `~/.local/state/lazytrack/`), exits 0. Never blocks Claude.
 - **One notice when missing:** on `SessionStart`, if the binary is not found, show the user one line with the install URL, at most once per day (marker date). Use the hook output field that shows a message to the user, not one that adds text to Claude's context. First step: check which field does that in the current Claude Code docs.
-- **Version contract:** the wrapper passes `--hook-version N`. The binary ignores unknown hook fields and accepts older versions. A newer plugin with an older binary still records events, and `lazytrack status` says to update. Bump `N` only for a breaking hook change (version-control.md).
+- **Version contract:** the wrapper passes `N` in the environment variable `LAZYTRACK_HOOK_VERSION` (roadmap D19: an older binary ignores it but would reject a flag). The binary ignores unknown hook fields and accepts older versions. A newer plugin with an older binary still records events, and `lazytrack status` says to update. Bump `N` only for a breaking hook change (version-control.md).
 - **Hot path budget:** `lazytrack event claude` stays fast (ticket 07 rules). Add a test that times a cold start against a missing DB and a locked DB.
 - **`lazytrack status`** shows the hook state in one line: last Claude event time, or "no Claude events yet", or "hook could not find lazytrack" (from the marker).
 - The plugin manifest version follows `Cargo.toml` (a check in `mise run check` fails if they differ).

@@ -15,7 +15,10 @@ const MAX_HOOK_BYTES: u64 = 64 * 1024 * 1024;
 /// Append the filtered hook event to the claude spool. Prints nothing; every error is
 /// swallowed so a broken `lazytrack` never blocks Claude Code. `redact` gives the redact rule
 /// for a `cwd`, best effort (the drain redacts again before anything is stored).
-pub fn event(hook_version: Option<u32>, redact: &dyn Fn(&str) -> Option<i64>) {
+pub fn event(redact: &dyn Fn(&str) -> Option<i64>) {
+    let hook_version = std::env::var(super::HOOK_VERSION_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok());
     let Some(input) = spool::cmd::read_stdin(MAX_HOOK_BYTES) else {
         return;
     };
