@@ -20,7 +20,7 @@ Design: [lazy-track-design.md](lazy-track-design.md)
 
 Early development, version 0.x. The manual timer, breaks, notes, reports, the TUI and the Claude Code hook work. Directory rules for Claude sessions work. The window watcher and Toggl sync are not built yet.
 
-The roadmap, build order and progress are in [docs/tickets/README.md](docs/tickets/README.md).
+What is planned next, and how to suggest something: [ROADMAP.md](ROADMAP.md). Bugs, ideas and questions go to [GitHub issues](https://github.com/mhoechtl/lazytrack/issues/new/choose).
 
 ## Install
 
@@ -120,13 +120,13 @@ Commit and branch conventions are in [docs/dev/version-control.md](docs/dev/vers
 |---|---|
 | [lazy-track-design.md](lazy-track-design.md) | product design, decisions, data model |
 | [docs/privacy.md](docs/privacy.md) | what lazytrack reads and stores, how to delete it |
-| [docs/tickets/README.md](docs/tickets/README.md) | roadmap and ticket status |
+| [ROADMAP.md](ROADMAP.md) | direction, planned work, how feature requests get in |
 | [docs/dev/architecture.md](docs/dev/architecture.md) | repo layout, feature layers, dependency rules |
 | [docs/dev/code-rules.md](docs/dev/code-rules.md) | Rust rules: errors, printing, SQL, privacy |
 | [docs/dev/dependencies.md](docs/dev/dependencies.md) | crate policy and ledger |
 | [docs/dev/toolchain.md](docs/dev/toolchain.md) | mise, lints, CI, graphify |
 | [docs/dev/version-control.md](docs/dev/version-control.md) | commits, branches, SemVer, releases |
-| [docs/dev/workflow.md](docs/dev/workflow.md) | per-ticket workflow: plan, TDD, verify, prune |
+| [docs/dev/workflow.md](docs/dev/workflow.md) | per-issue workflow: plan, TDD, verify, prune |
 
 AI coding agents read [CLAUDE.md](CLAUDE.md) for their rules.
 

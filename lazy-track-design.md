@@ -315,7 +315,7 @@ First terminal of the day prints one line (`lazytrack: yesterday 7h12 sorted, 2 
 **In V1:** manual timer and breaks · notes · reports · Claude hook with turns, sessions, titles · rules engine with weighted split · Hyprland watcher · shell hook · TUI inbox · Toggl import/export.
 **After V1:** Waybar module, git descriptions, LLM descriptions, calendar sensor, browser extension (Firefox + Chromium), AW importer, other compositors, other agents.
 
-Each phase ends with a tool that is usable by itself. Tickets are in `docs/tickets/`.
+Each phase ends with a tool that is usable by itself. What is left and in which order: [ROADMAP.md](ROADMAP.md).
 
 | Phase | Deliverable | Done when |
 |---|---|---|

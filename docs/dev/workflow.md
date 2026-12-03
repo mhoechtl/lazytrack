@@ -1,19 +1,21 @@
 # Workflow
 
-## Workflow per ticket
+## Workflow per issue
 
-1. Read the ticket and the design sections it names.
-2. Plan with superpowers: `superpowers:brainstorming` if the ticket leaves a product question open, then `superpowers:writing-plans`. Do not write code before the plan exists.
+Work is tracked in GitHub issues; [ROADMAP.md](../../ROADMAP.md) says which come next.
+
+1. Read the issue, its roadmap entry and the design sections they name.
+2. Plan with superpowers: `superpowers:brainstorming` if the issue leaves a product question open, then `superpowers:writing-plans`. Do not write code before the plan exists.
 3. Build with `superpowers:test-driven-development`. Write whatever tests help you build.
-4. Verify with `superpowers:verification-before-completion`: run `mise run check` and the ticket's acceptance checks, and show the output.
+4. Verify with `superpowers:verification-before-completion`: run `mise run check` and the issue's acceptance checks, and show the output.
 5. **Prune** (next section).
-6. Mark the ticket done in `docs/tickets/README.md`. If the build changed a design decision, update `lazy-track-design.md` in the same commit.
+6. Close the issue from the commit or pull request (`Fixes #N`). If the work finishes a roadmap item, update `ROADMAP.md` in the same commit. If the build changed a design decision, update `lazy-track-design.md` in the same commit.
 
-One ticket per branch. Do not start work from a later ticket inside an earlier one.
+One issue per branch. Do not start work from a later issue inside an earlier one.
 
-## Prune after a ticket is fully implemented
+## Prune after an issue is fully implemented
 
-TDD leaves scaffolding tests behind. Once the ticket's acceptance checks pass, go through every test the ticket added and delete the ones that no longer earn their keep. This is a required step, done as its own commit: `test: prune <ticket id>`.
+TDD leaves scaffolding tests behind. Once the issue's acceptance checks pass, go through every test the issue added and delete the ones that no longer earn their keep. This is a required step, done as its own commit: `test: prune #<issue>`.
 
 **Delete**
 
