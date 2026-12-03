@@ -30,9 +30,15 @@ pub fn all_topics(conn: &Connection) -> Result<Vec<Topic>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// `(id, name, active)` of every topic, oldest first.
+/// `(id, name, active)` of every topic, oldest first. A merged-away name maps to its
+/// target's id and state (D21) and comes after every real topic, so an id-to-name
+/// lookup finds the target's own name first.
 pub fn topic_index(conn: &Connection) -> Result<Vec<(TopicId, String, bool)>> {
-    let mut st = conn.prepare("SELECT id, name, active FROM topics ORDER BY id")?;
+    let mut st = conn.prepare(
+        "SELECT COALESCE(t.merged_into, t.id), t.name, COALESCE(m.active, t.active) \
+         FROM topics t LEFT JOIN topics m ON m.id = t.merged_into \
+         ORDER BY t.merged_into IS NOT NULL, t.id",
+    )?;
     let rows = st.query_map([], |r| Ok((TopicId(r.get(0)?), r.get(1)?, r.get(2)?)))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }

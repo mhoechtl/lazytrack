@@ -100,6 +100,11 @@ pub enum Error {
     NoSuchTopic(String),
     /// Renaming onto another topic's name without confirming the merge.
     NameTaken(String),
+    /// Renaming a merged-away topic, or onto a name merged into the topic itself.
+    MergedInto {
+        name: String,
+        into: String,
+    },
 }
 
 impl fmt::Display for Error {
@@ -128,6 +133,12 @@ impl fmt::Display for Error {
             Self::NotRunning => write!(f, "no timer running"),
             Self::EmptyName => write!(f, "the new topic name is empty"),
             Self::NoSuchTopic(n) => write!(f, "no topic named `{n}`"),
+            Self::MergedInto { name, into } => {
+                write!(
+                    f,
+                    "`{name}` was merged into `{into}`; rename `{into}` instead"
+                )
+            }
             Self::NameTaken(n) => write!(
                 f,
                 "`{n}` exists; not renamed. Run it in a terminal and answer y to merge"

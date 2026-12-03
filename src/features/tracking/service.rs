@@ -98,7 +98,10 @@ pub fn start(ctx: &mut Ctx, typed: Option<&str>) -> Result<Started, Error> {
         ),
         Some(t) => {
             let topics = store::topics(&tx)?;
+            // An exact archived or merged-away name wins over a prefix of an active one.
+            let archived = store::find_topic(&tx, t)?.filter(|f| !topics.contains(f));
             match logic::resolve(t, &topics) {
+                _ if archived.is_some() => named(&tx, t, now.utc)?,
                 Resolve::Found(found) => (found.clone(), Named::Existing),
                 Resolve::Ambiguous(hits) => {
                     return Err(Error::Ambiguous {
@@ -125,7 +128,8 @@ pub fn start(ctx: &mut Ctx, typed: Option<&str>) -> Result<Started, Error> {
         None if how == Named::New => Started::New(target.clone()),
         None => Started::Resumed(target.clone()),
     };
-    // One notice instead of a prompt: the typed name was merged away (D21).
+    // One notice instead of a prompt: the typed name was merged away (D21). It wins
+    // over the switch message; the notice names the topic now running.
     let result = match how {
         Named::Merged(from) => Started::Merged {
             from,
@@ -346,6 +350,7 @@ pub fn named(
     };
     if let Some(into) = store::merged_into(conn, old.id)? {
         store::set_active(conn, into, true)?;
+        // Same fallback as `load`; the FK keeps the row in practice.
         let target = store::topic(conn, into)?.unwrap_or(Topic {
             id: into,
             name: format!("#{}", into.0),
@@ -399,7 +404,29 @@ pub fn rename(
     }
     let tx = ctx.db.conn_mut().transaction()?;
     let from = load(&tx, id)?.name;
-    let out = match (store::name_taken(&tx, new, id)?, merge) {
+    // A merged-away topic is only a name for its target now (D21).
+    if let Some(root) = store::merged_into(&tx, id)? {
+        return Err(Error::MergedInto {
+            name: from,
+            into: load(&tx, root)?.name,
+        });
+    }
+    // The merge target, and whether it takes `new`: a merged-away name belongs to its
+    // target, which keeps its own name (the merged row still holds `new` in the index).
+    let target = match store::name_taken(&tx, new, id)? {
+        None => None,
+        Some(taken) => match store::merged_into(&tx, taken.id)? {
+            Some(root) if root == id => {
+                return Err(Error::MergedInto {
+                    name: taken.name,
+                    into: from,
+                });
+            }
+            Some(root) => Some((load(&tx, root)?, false)),
+            None => Some((taken, true)),
+        },
+    };
+    let out = match (target, merge) {
         (None, _) => {
             store::rename_topic(&tx, id, new)?;
             Renamed::Renamed {
@@ -410,25 +437,16 @@ pub fn rename(
                 },
             }
         }
-        (Some(into), None) => return Ok(Renamed::Conflict { into }),
-        (Some(taken), Some(merge)) => {
-            // A merged-away name belongs to its target; that target keeps its name,
-            // since `taken` still holds `new` in the unique index.
-            let into = if let Some(root) = store::merged_into(&tx, taken.id)? {
-                load(&tx, root)?
-            } else {
-                store::rename_topic(&tx, taken.id, new)?;
-                Topic {
-                    id: taken.id,
-                    name: new.to_owned(),
-                }
-            };
-            if into.id != id {
-                store::move_events(&tx, id, into.id)?;
-                merge(&tx, id, into.id)?;
-                store::set_active(&tx, id, false)?;
-                store::set_merged(&tx, id, into.id)?;
+        (Some((into, _)), None) => return Ok(Renamed::Conflict { into }),
+        (Some((mut into, takes_name)), Some(merge)) => {
+            if takes_name {
+                store::rename_topic(&tx, into.id, new)?;
+                new.clone_into(&mut into.name);
             }
+            store::move_events(&tx, id, into.id)?;
+            merge(&tx, id, into.id)?;
+            store::set_active(&tx, id, false)?;
+            store::set_merged(&tx, id, into.id)?;
             store::set_active(&tx, into.id, true)?;
             Renamed::Merged { from, into }
         }
@@ -753,11 +771,14 @@ mod tests {
     }
 
     fn names(ctx: &Ctx) -> Vec<(String, bool)> {
-        store::topic_index(ctx.db.conn())
+        let c = ctx.db.conn();
+        let mut st = c
+            .prepare("SELECT name, active FROM topics ORDER BY id")
+            .unwrap();
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
             .unwrap()
-            .into_iter()
-            .map(|(_, n, a)| (n, a))
-            .collect()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
     }
 
     #[test]
@@ -844,5 +865,31 @@ mod tests {
                 ("B".to_owned(), true)
             ]
         );
+        // An exact merged name beats a prefix of an active topic.
+        ensure_topic(&mut ctx, "xyz").unwrap();
+        assert!(matches!(
+            start(&mut ctx, Some("x")).unwrap(),
+            Started::Merged { .. }
+        ));
+        // A merged-away topic cannot be renamed, nor can b take a name merged into it.
+        assert!(matches!(
+            rename(&mut ctx, x.id, "fresh", None),
+            Err(Error::MergedInto { .. })
+        ));
+        assert!(matches!(
+            rename(&mut ctx, b.id, "a", None),
+            Err(Error::MergedInto { .. })
+        ));
+        // Merging into a merged-away name asks about, and lands on, its target.
+        let c = ensure_topic(&mut ctx, "c").unwrap();
+        let Renamed::Conflict { into } = rename(&mut ctx, c.id, "x", None).unwrap() else {
+            panic!()
+        };
+        assert_eq!(into.id, b.id);
+        rename(&mut ctx, c.id, "x", Some(&no_refs)).unwrap();
+        // Rules files resolve merged names to the target.
+        let idx = topic_index(ctx.db.conn()).unwrap();
+        assert!(idx.contains(&(b.id, "a".to_owned(), true)));
+        assert_eq!(idx.iter().find(|t| t.0 == b.id).unwrap().1, "B");
     }
 }
