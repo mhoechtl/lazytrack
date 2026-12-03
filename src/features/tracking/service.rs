@@ -182,6 +182,12 @@ pub fn stop(ctx: &mut Ctx) -> Result<Stopped, Error> {
     })
 }
 
+/// Store a `Stop` event at `now` inside `tx`, part of undo batch `batch`.
+pub fn stop_in(tx: &Connection, now: Instant, batch: i64) -> Result<(), Error> {
+    store::insert_event(tx, now, TimerKind::Stop, now.utc, Some(batch))?;
+    Ok(())
+}
+
 /// End the running timer at `at` (a past moment), as a backdated `Stop` event.
 pub fn stop_at(ctx: &mut Ctx, at: Instant) -> Result<Stopped, Error> {
     let now = ctx.clock.now();

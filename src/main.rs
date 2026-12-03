@@ -94,7 +94,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 &review::service::start_at,
             )?;
         }
-        Command::Stop => tracking::cmd::stop(&mut ctx)?,
+        Command::Stop => tracking::cmd::stop(review::service::stop(&mut ctx)?),
         Command::Status => {
             tracking::cmd::status(&ctx, review::service::status(&ctx)?);
             claude::cmd::status(ctx.db.conn(), ctx.clock.now().offset);

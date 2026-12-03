@@ -17,12 +17,68 @@ pub fn spans(ctx: &Ctx) -> Result<Vec<Span>, Error> {
     Ok(apply_overrides(&base, &store::all(conn)?))
 }
 
+/// Start of the `start --at` backdate that ends at the running timer's start event
+/// `since` on topic `topic`, if any (latest one wins).
+fn backdated_start(ctx: &Ctx, topic: TopicId, since: Instant) -> Result<Option<Instant>, Error> {
+    Ok(store::all(ctx.db.conn())?
+        .iter()
+        .rfind(|o| o.action == Action::Timer(topic) && o.end.utc == since.utc)
+        .map(|o| o.start))
+}
+
+/// `stop` with the elapsed time counted from a backdated start.
+pub fn stop(ctx: &mut Ctx) -> Result<tracking::service::Stopped, Error> {
+    let since = match status(ctx)? {
+        Some(tracking::service::Status::Running { since, .. }) => Some(since),
+        _ => None,
+    };
+    let mut stopped = tracking::service::stop(ctx)?;
+    if let (tracking::service::Stopped::Stopped { elapsed, .. }, Some(since)) =
+        (&mut stopped, since)
+    {
+        *elapsed = since.utc.duration_until(ctx.clock.now().utc);
+    }
+    Ok(stopped)
+}
+
+/// End the running timer at `at`. Inside a backdated start (before the timer event),
+/// one batch deletes `[at, now]` and stops the timer now, which ends it at `at`.
+pub fn stop_at(ctx: &mut Ctx, at: Instant) -> Result<tracking::service::Stopped, Error> {
+    let raw = tracking::service::status(ctx)?;
+    let (
+        Some(tracking::service::Status::Running {
+            since: raw_since, ..
+        }),
+        Some(tracking::service::Status::Running { topic, since, .. }),
+    ) = (raw, status(ctx)?)
+    else {
+        return Ok(tracking::service::stop_at(ctx, at)?);
+    };
+    if at.utc > raw_since.utc || at.utc <= since.utc {
+        return Ok(tracking::service::stop_at(ctx, at)?);
+    }
+    let now = ctx.clock.now();
+    let tx = ctx.db.conn_mut().transaction()?;
+    let batch = store::new_batch(&tx, now.utc)?;
+    store::insert(&tx, at, now, Action::Delete, batch)?;
+    tracking::service::stop_in(&tx, now, batch)?;
+    tx.commit()?;
+    Ok(tracking::service::Stopped::Stopped {
+        topic,
+        elapsed: since.utc.duration_until(at.utc),
+    })
+}
+
 /// Today's spans with a backdated start shown as one row with the timer (see
 /// [`join_at`]).
 pub fn rows(ctx: &Ctx) -> Result<Vec<Span>, Error> {
     let spans = spans(ctx)?;
     Ok(match tracking::service::status(ctx)? {
-        Some(tracking::service::Status::Running { since, .. }) => join_at(&spans, since),
+        Some(tracking::service::Status::Running { topic, since, .. })
+            if backdated_start(ctx, topic.id, since)?.is_some() =>
+        {
+            join_at(&spans, since)
+        }
         _ => spans,
     })
 }
@@ -35,10 +91,14 @@ pub fn status(ctx: &Ctx) -> Result<Option<tracking::service::Status>, Error> {
         return Ok(status);
     };
     let now = ctx.clock.now();
-    let since = spans(ctx)?
-        .iter()
-        .rfind(|s| s.what == Slot::Topic(topic.id) && s.end.utc == since.utc)
-        .map_or(since, |s| s.start);
+    let since = if backdated_start(ctx, topic.id, since)?.is_some() {
+        spans(ctx)?
+            .iter()
+            .rfind(|s| s.what == Slot::Topic(topic.id) && s.end.utc == since.utc)
+            .map_or(since, |s| s.start)
+    } else {
+        since
+    };
     Ok(Some(tracking::service::Status::Running {
         topic,
         since,
@@ -378,6 +438,41 @@ mod tests {
         };
         assert_eq!(since, at(9 * H));
         assert_eq!(elapsed, jiff::SignedDuration::from_hours(2));
+    }
+
+    #[test]
+    fn stop_counts_from_the_backdated_start_and_stop_at_may_end_inside_it() {
+        let mut ctx = ctx_at(10 * H);
+        start_at(&mut ctx, Some("a"), at(9 * H)).unwrap();
+        set_now(&mut ctx, 11 * H);
+        let tracking::service::Stopped::Stopped { elapsed, .. } = stop(&mut ctx).unwrap() else {
+            panic!()
+        };
+        assert_eq!(elapsed, jiff::SignedDuration::from_hours(2));
+        let mut ctx = ctx_at(10 * H);
+        start_at(&mut ctx, Some("a"), at(9 * H)).unwrap();
+        set_now(&mut ctx, 11 * H);
+        stop_at(&mut ctx, at(9 * H + 30 * MIN)).unwrap();
+        assert_eq!(rows(&ctx), vec![("a".into(), 9 * H, 9 * H + 30 * MIN)]);
+        assert!(undo(&mut ctx).unwrap());
+        assert_eq!(running_name(&ctx).as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn status_ignores_an_earlier_reassigned_span_of_the_same_topic() {
+        let mut ctx = ctx_at(9 * H);
+        tracking::service::start(&mut ctx, Some("b")).unwrap();
+        set_now(&mut ctx, 10 * H);
+        tracking::service::start(&mut ctx, Some("a")).unwrap();
+        let a = tracking::service::find_topic(ctx.db.conn(), "a")
+            .unwrap()
+            .id;
+        set_now(&mut ctx, 11 * H);
+        set_slot(&mut ctx, at(9 * H), at(10 * H), Slot::Topic(a)).unwrap();
+        let Some(tracking::service::Status::Running { since, .. }) = status(&ctx).unwrap() else {
+            panic!()
+        };
+        assert_eq!(since, at(10 * H));
     }
 
     #[test]

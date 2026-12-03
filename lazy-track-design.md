@@ -180,7 +180,7 @@ One line in the shell rc, added by `lazytrack setup`: on each prompt, append `{t
 
 Implementation choices (code: [`src/features/attribution/logic.rs`](src/features/attribution/logic.rs), inputs gathered in [`src/compose.rs`](src/compose.rs)):
 - **Unsorted.** A turn whose session has no topic claims as unsorted; it is never dropped or given a made-up topic.
-- **Overrides last.** Per slice, oldest first: a topic override gives the whole slice to that topic and drops agent time; delete empties it; a break override removes only the foreground, so agent time becomes agent-only; `drop_agent` (the `d` key on an agent-only row) removes only agent time. Leftover seconds go to the foreground topic.
+- **Overrides last.** Per slice, oldest first: a topic override gives the whole slice to that topic and drops agent time; a timer override (`start --at`, insert) sets the foreground topic and keeps agent time; delete empties it; a break override removes only the foreground, so agent time becomes agent-only; `drop_agent` (the `d` key on an agent-only row) removes only agent time. Leftover seconds go to the foreground topic.
 - **Rebuilt, never stale.** Allocations and blocks for today and yesterday are rebuilt after every ingest, and a report or the Today view rebuilds its days before reading. Nothing to run by hand.
 
 Examples:

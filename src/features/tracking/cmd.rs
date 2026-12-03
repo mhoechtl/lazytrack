@@ -46,14 +46,14 @@ pub fn start(
     Ok(())
 }
 
-pub fn stop(ctx: &mut Ctx) -> Result<(), Error> {
-    match service::stop(ctx)? {
+/// Print the result of a stop (`review::service::stop`, which sees backdated starts).
+pub fn stop(stopped: Stopped) {
+    match stopped {
         Stopped::Stopped { topic, elapsed } => {
             println!("stopped {} {}", topic.name, format_elapsed(elapsed));
         }
         Stopped::NothingRunning => println!("no timer running"),
     }
-    Ok(())
 }
 
 /// `HH:MM` today, or with the weekday and date when `at` is on another tracking day.

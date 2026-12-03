@@ -363,13 +363,14 @@ fn edit_effect(ctx: &mut Ctx, effect: Effect) -> Result<String, String> {
             let (s, e) = text
                 .split_once('-')
                 .ok_or_else(|| format!("`{text}` is not HH:MM-HH:MM"))?;
-            let s = logic::parse_clock(s, now).map_err(|e| err(&e))?;
+            let s = logic::parse_past(s, now, ctx.config.day_cutoff).map_err(|e| err(&e))?;
             let e = logic::parse_clock_after(e, s, now).map_err(|e| err(&e))?;
             review::service::edit(ctx, &span, s, e).map_err(|e| err(&e))?;
             Ok("edited".to_owned())
         }
         Effect::EndAt(text) => {
-            let Some(Status::Running { since, .. }) = service::status(ctx).map_err(|e| err(&e))?
+            let Some(Status::Running { since, .. }) =
+                review::service::status(ctx).map_err(|e| err(&e))?
             else {
                 return Err("no timer running".to_owned());
             };
@@ -379,7 +380,7 @@ fn edit_effect(ctx: &mut Ctx, effect: Effect) -> Result<String, String> {
                     .map_err(|e| err(&e))?
                     .ok_or_else(|| "type the end time, e.g. 18:30".to_owned())?,
             };
-            service::stop_at(ctx, at).map_err(|e| err(&e))?;
+            review::service::stop_at(ctx, at).map_err(|e| err(&e))?;
             Ok(format!(
                 "ended at {}",
                 at.offset.to_datetime(at.utc).strftime("%H:%M")
