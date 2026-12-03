@@ -13,7 +13,7 @@ fn fresh_dir(name: &str) -> PathBuf {
 }
 
 fn spawn_event(dir: &Path, data: &Path, input: &[u8]) -> Child {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_lt"))
+    let mut c = Command::new(env!("CARGO_BIN_EXE_lazytrack"))
         .args(["event", "test"])
         .env("HOME", dir)
         .env("XDG_DATA_HOME", data)
@@ -38,7 +38,7 @@ fn assert_silent_ok(out: &Output) {
 }
 
 fn status(dir: &Path) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_lt"))
+    Command::new(env!("CARGO_BIN_EXE_lazytrack"))
         .args(["--db", dir.join("t.db").to_str().unwrap(), "status"])
         .env("HOME", dir)
         .env("XDG_DATA_HOME", dir.join("data"))

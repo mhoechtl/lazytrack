@@ -1,4 +1,4 @@
-//! Printing for `lt start`, `lt stop`, `lt status`, `lt break`, `lt note`.
+//! Printing for `lazytrack start`, `lazytrack stop`, `lazytrack status`, `lazytrack break`, `lazytrack note`.
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
 use super::logic::{self, format_elapsed};

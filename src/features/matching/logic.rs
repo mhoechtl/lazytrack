@@ -303,7 +303,7 @@ pub fn parse_rules(
                 Some((_, t)) => d.topic = Some(t.clone()),
                 None => errors.push(err(
                     n,
-                    format!("unknown topic \"{name}\"; start it once with `lt start` first"),
+                    format!("unknown topic \"{name}\"; start it once with `lazytrack start` first"),
                 )),
             }
         }

@@ -7,7 +7,7 @@ license = "MIT"
 publish = false
 
 [[bin]]
-name = "lt"
+name = "lazytrack"
 path = "src/main.rs"
 
 [dependencies]

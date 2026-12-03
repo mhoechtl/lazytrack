@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand, ValueEnum};
 
 #[derive(Debug, Parser)]
-#[command(name = "lt", version)]
+#[command(name = "lazytrack", version)]
 pub struct Cli {
     /// Use this database file instead of the default location.
     #[arg(long, global = true)]

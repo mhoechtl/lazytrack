@@ -19,7 +19,7 @@ pub enum TimerKind {
     Stop,
     BreakStart,
     BreakEnd,
-    /// A whole break recorded after the fact (`lt break --for`), as one event so it
+    /// A whole break recorded after the fact (`lazytrack break --for`), as one event so it
     /// never pairs with other break rows. The event's `at` is its start.
     Break {
         end: Instant,
@@ -34,7 +34,7 @@ pub enum Slot {
 }
 
 /// A free-text remark attached to a moment (`kind = "note"`).
-/// Printed only by `lt report`; never logged or sent anywhere.
+/// Printed only by `lazytrack report`; never logged or sent anywhere.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Note {
     pub seq: i64,
@@ -69,7 +69,7 @@ impl TimerInterval {
 /// Every failure the tracking feature can report.
 pub enum Error {
     Core(crate::core::error::Error),
-    /// `lt start` with no argument and no history.
+    /// `lazytrack start` with no argument and no history.
     NoLastTopic,
     /// Typed text matched several topics by prefix; names listed.
     Ambiguous {
@@ -84,9 +84,9 @@ pub enum Error {
     BeforeBreakStart,
     /// A recorded break would end after now.
     Future,
-    /// `lt break --for` while a break is open.
+    /// `lazytrack break --for` while a break is open.
     AlreadyOnBreak,
-    /// `lt note` with no text.
+    /// `lazytrack note` with no text.
     EmptyNote,
     /// Ending the timer at a time after now.
     FutureEnd,
@@ -102,7 +102,7 @@ impl fmt::Display for Error {
             Self::Core(e) => e.fmt(f),
             Self::NoLastTopic => write!(
                 f,
-                "no topic to resume: run `lt start <topic>`, e.g. `lt start acme`"
+                "no topic to resume: run `lazytrack start <topic>`, e.g. `lazytrack start acme`"
             ),
             Self::Ambiguous { typed, names } => {
                 write!(f, "`{typed}` matches {}; type more", names.join(", "))
@@ -114,9 +114,9 @@ impl fmt::Display for Error {
             Self::BeforeBreakStart => write!(f, "a break cannot end before it started"),
             Self::Future => write!(f, "that break would end in the future"),
             Self::AlreadyOnBreak => {
-                write!(f, "already on break; run `lt break` to end it")
+                write!(f, "already on break; run `lazytrack break` to end it")
             }
-            Self::EmptyNote => write!(f, "note text is empty: `lt note fixed login bug`"),
+            Self::EmptyNote => write!(f, "note text is empty: `lazytrack note fixed login bug`"),
             Self::FutureEnd => write!(f, "the timer cannot end in the future"),
             Self::BeforeStart => write!(f, "the timer cannot end before it started"),
             Self::NotRunning => write!(f, "no timer running"),

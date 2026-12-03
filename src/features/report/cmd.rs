@@ -1,4 +1,4 @@
-//! Printing for `lt report`.
+//! Printing for `lazytrack report`.
 #![allow(clippy::print_stdout)]
 
 use super::logic;

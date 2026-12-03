@@ -1,4 +1,4 @@
 {
   "name": "lazytrack",
-  "description": "Records Claude Code session activity for lazytrack via `lt event claude`. Prompts are never read."
+  "description": "Records Claude Code session activity for lazytrack via `lazytrack event claude`. Prompts are never read."
 }

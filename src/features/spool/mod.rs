@@ -1,4 +1,4 @@
-//! JSONL spool: `lt event <source>` appends without the DB; every DB-opening run drains it into `events`.
+//! JSONL spool: `lazytrack event <source>` appends without the DB; every DB-opening run drains it into `events`.
 
 pub mod cmd;
 mod logic;

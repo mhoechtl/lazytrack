@@ -47,7 +47,7 @@ fn topic_spans(sorted: &[&TimerEvent]) -> Vec<(TopicId, Instant, Option<Instant>
 /// - A `Break` event (retroactive) is a span by itself and never pairs with other rows.
 /// - `break_start`/`break_end` pair in (utc, seq) order. `break_start` while a break is open is ignored; `break_end` with none open is ignored.
 /// - An open break ends at the first Start/Stop recorded after it (higher seq), so
-///   `lt start` while on break caps it, but a retroactive break written later is not
+///   `lazytrack start` while on break caps it, but a retroactive break written later is not
 ///   cut by switches recorded before it.
 fn break_spans(sorted: &[&TimerEvent]) -> Vec<(Instant, Option<Instant>)> {
     let mut out = Vec::new();
@@ -156,7 +156,7 @@ pub fn running_topic(events: &[TimerEvent], now: Instant) -> Option<(TopicId, In
         .map(|(t, s, _)| (t, s))
 }
 
-/// Topic of the most recent Start, for `lt start` with no argument.
+/// Topic of the most recent Start, for `lazytrack start` with no argument.
 #[must_use]
 pub fn last_topic(events: &[TimerEvent]) -> Option<TopicId> {
     events

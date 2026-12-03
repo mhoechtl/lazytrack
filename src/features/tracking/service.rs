@@ -230,7 +230,7 @@ fn shift(i: Instant, d: SignedDuration) -> Result<Instant, Error> {
     })
 }
 
-/// `lt break`: toggle at `at` (default now), or record a closed span of `length`
+/// `lazytrack break`: toggle at `at` (default now), or record a closed span of `length`
 /// (`[now - length, now]`, or `[at, at + length]` with `at`).
 pub fn take_break(
     ctx: &mut Ctx,

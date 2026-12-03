@@ -34,33 +34,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let now = ctx.clock.now().utc;
         match matching::service::load(ctx.db.conn(), &home) {
             // Without rules a drain could store a private title: skip it this run.
-            Err(e) => eprintln!("lt: rules unreadable, spool not drained: {e}"),
+            Err(e) => eprintln!("lazytrack: rules unreadable, spool not drained: {e}"),
             Ok((m, skipped)) => {
                 if skipped > 0 {
-                    eprintln!("lt: skipped {skipped} rules that do not compile");
+                    eprintln!("lazytrack: skipped {skipped} rules that do not compile");
                 }
                 let r = rules::of(&m);
                 let scrub = rules::drain_scrub(&r);
                 if let Err(e) = spool::service::drain(ctx.db.conn_mut(), &dir, now, &scrub) {
-                    eprintln!("lt: spool drain failed: {e}");
+                    eprintln!("lazytrack: spool drain failed: {e}");
                 }
                 match claude::service::ingest(ctx.db.conn_mut(), now, &r) {
                     Ok(s) => {
                         if s.corrupt > 0 {
-                            eprintln!("lt: skipped {} bad claude events", s.corrupt);
+                            eprintln!("lazytrack: skipped {} bad claude events", s.corrupt);
                         }
                         let ms = now.as_millisecond();
                         if let Err(e) =
                             matching::service::record_hits(ctx.db.conn(), &s.hit_rules, ms)
                         {
-                            eprintln!("lt: rule hits not recorded: {e}");
+                            eprintln!("lazytrack: rule hits not recorded: {e}");
                         }
                     }
-                    Err(e) => eprintln!("lt: claude ingest failed: {e}"),
+                    Err(e) => eprintln!("lazytrack: claude ingest failed: {e}"),
                 }
                 let days = rules::open_days(&ctx);
                 if let Err(e) = rules::refresh(&mut ctx, &days) {
-                    eprintln!("lt: attribution rebuild failed: {e}");
+                    eprintln!("lazytrack: attribution rebuild failed: {e}");
                 }
             }
         }

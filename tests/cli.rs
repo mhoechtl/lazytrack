@@ -11,7 +11,7 @@ fn fresh_dir(name: &str) -> PathBuf {
 }
 
 fn run(dir: &std::path::Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_lt"))
+    Command::new(env!("CARGO_BIN_EXE_lazytrack"))
         .args(args)
         .env("HOME", dir)
         .env("XDG_DATA_HOME", dir.join("data"))
@@ -25,8 +25,17 @@ fn version_creates_nothing() {
     let dir = fresh_dir("version");
     let out = run(&dir, &["--version"]);
     assert!(out.status.success());
-    assert!(String::from_utf8_lossy(&out.stdout).starts_with("lt "));
+    assert!(String::from_utf8_lossy(&out.stdout).starts_with("lazytrack "));
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn help_names_lazytrack() {
+    let dir = fresh_dir("help");
+    let out = run(&dir, &["--help"]);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Usage: lazytrack"));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -73,7 +82,7 @@ fn start_without_history_fails() {
     let out = run(&dir, &["--db", &db, "start"]);
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("lt start <topic>"), "stderr: {err}");
+    assert!(err.contains("lazytrack start <topic>"), "stderr: {err}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -149,7 +158,7 @@ fn report_csv_one_row_per_topic() {
 fn rules_edit_with_closed_stdin_applies_nothing() {
     let dir = fresh_dir("rules-eof");
     let db = dir.join("t.db");
-    let out = Command::new(env!("CARGO_BIN_EXE_lt"))
+    let out = Command::new(env!("CARGO_BIN_EXE_lazytrack"))
         .args(["--db", db.to_str().unwrap(), "rules", "edit"])
         .env("HOME", &dir)
         .env("XDG_DATA_HOME", dir.join("data"))

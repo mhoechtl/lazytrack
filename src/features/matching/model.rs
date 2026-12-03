@@ -70,7 +70,7 @@ pub struct Matcher {
     pub(super) active: HashSet<i64>,
 }
 
-/// A rule as written in the `lt rules edit` file. `topic` is a topic name.
+/// A rule as written in the `lazytrack rules edit` file. `topic` is a topic name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuleDoc {

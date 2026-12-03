@@ -11,8 +11,8 @@ fn fresh_dir(name: &str) -> PathBuf {
     dir
 }
 
-fn lt(dir: &Path, args: &[&str], input: &[u8]) -> Output {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_lt"))
+fn lazytrack(dir: &Path, args: &[&str], input: &[u8]) -> Output {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_lazytrack"))
         .args(args)
         .env("HOME", dir)
         .env("XDG_DATA_HOME", dir.join("data"))
@@ -27,7 +27,7 @@ fn lt(dir: &Path, args: &[&str], input: &[u8]) -> Output {
 }
 
 fn hook(dir: &Path, input: &str) {
-    let out = lt(dir, &["event", "claude"], input.as_bytes());
+    let out = lazytrack(dir, &["event", "claude"], input.as_bytes());
     assert!(out.status.success());
     assert_eq!(String::from_utf8_lossy(&out.stdout), "");
     assert_eq!(String::from_utf8_lossy(&out.stderr), "");
@@ -76,7 +76,7 @@ fn hook_keeps_no_prompt_and_reads_transcript_tail() {
     assert!(s.contains(r#""title":"Synthetic title""#));
 
     let db = dir.join("t.db");
-    let out = lt(&dir, &["--db", db.to_str().unwrap(), "status"], b"");
+    let out = lazytrack(&dir, &["--db", db.to_str().unwrap(), "status"], b"");
     assert!(
         out.status.success(),
         "{}",

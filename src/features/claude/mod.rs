@@ -1,4 +1,4 @@
-//! Claude Code sessions: `lt event claude` hook input, turns and sessions derived on ingest, and the Today lane.
+//! Claude Code sessions: `lazytrack event claude` hook input, turns and sessions derived on ingest, and the Today lane.
 
 pub mod cmd;
 mod logic;

@@ -1,4 +1,4 @@
-//! `lt event <source>`: silent, never fails, never touches the DB.
+//! `lazytrack event <source>`: silent, never fails, never touches the DB.
 
 use std::io::Read;
 

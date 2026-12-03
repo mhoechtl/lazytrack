@@ -1,4 +1,4 @@
-//! Topics, the manual timer, breaks and notes: `lt start`, `lt stop`, `lt status`, `lt break`, `lt note`.
+//! Topics, the manual timer, breaks and notes: `lazytrack start`, `lazytrack stop`, `lazytrack status`, `lazytrack break`, `lazytrack note`.
 
 pub mod cmd;
 pub mod logic;

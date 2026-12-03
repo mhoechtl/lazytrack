@@ -1,4 +1,4 @@
-//! `lt rules edit`: dump rules into `$EDITOR`, validate, show the diff, apply on Enter.
+//! `lazytrack rules edit`: dump rules into `$EDITOR`, validate, show the diff, apply on Enter.
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
 use std::fs::{self, DirBuilder, OpenOptions};
@@ -64,7 +64,7 @@ fn run_editor(path: &Path) -> Result<bool> {
     let status = Command::new("sh")
         .arg("-c")
         .arg(format!("{editor} \"$1\""))
-        .arg("lt-rules")
+        .arg("lazytrack-rules")
         .arg(path)
         .status()?;
     Ok(status.success())
@@ -129,7 +129,7 @@ pub fn edit(ctx: &mut Ctx, after: &dyn Fn(&Connection, bool) -> Result<usize>) -
             Ok(p) => p,
             Err(errors) => {
                 for e in &errors {
-                    eprintln!("lt: {e}");
+                    eprintln!("lazytrack: {e}");
                 }
                 text = logic::with_errors(&edited, &errors);
                 continue;

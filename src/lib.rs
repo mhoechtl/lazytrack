@@ -1,4 +1,4 @@
-//! lazytrack library: everything the `lt` binary dispatches to.
+//! lazytrack library: everything the `lazytrack` binary dispatches to.
 
 pub mod cli;
 pub mod compose;

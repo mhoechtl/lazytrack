@@ -1,4 +1,4 @@
-//! `lt event claude`: silent, never fails, keeps only whitelisted hook fields.
+//! `lazytrack event claude`: silent, never fails, keeps only whitelisted hook fields.
 
 use std::path::Path;
 
@@ -13,7 +13,7 @@ use crate::features::spool;
 const MAX_HOOK_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Append the filtered hook event to the claude spool. Prints nothing; every error is
-/// swallowed so a broken `lt` never blocks Claude Code. `redact` gives the redact rule
+/// swallowed so a broken `lazytrack` never blocks Claude Code. `redact` gives the redact rule
 /// for a `cwd`, best effort (the drain redacts again before anything is stored).
 pub fn event(redact: &dyn Fn(&str) -> Option<i64>) {
     let Some(input) = spool::cmd::read_stdin(MAX_HOOK_BYTES) else {

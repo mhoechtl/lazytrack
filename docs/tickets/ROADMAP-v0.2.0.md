@@ -274,6 +274,7 @@ Entries D1–D9 were made while writing this roadmap. The workflow agent appends
 | D7 | 2026-12-03 | 29 | Wrapper exit code | Wrapper always exits 0; `event` accepts unknown trailing arguments | Exit code 2 from clap would block the user's prompt | roadmap |
 | D8 | 2026-12-03 | 30 | When to bump to 0.2.0 | In release prep after the Fable review, not inside ticket 30 | The release commit must be the reviewed state | roadmap |
 | D9 | 2026-12-03 | branching | Ticket branches merge into `main` per version-control.md | Merge them into `release-v0.2.0` with fast-forward; `release-v0.2.0` goes to `main` after the final review. version-control.md stays unchanged | One release branch is reviewed as a whole; fast-forward keeps history linear and avoids merge commits that are not Conventional Commits | roadmap |
+| D10 | 2026-12-03 | 0 | Resume point and real DB baseline | Started at step 0. sha256 of `~/.local/share/lazytrack/`: `lazytrack.db` 89a2318c…8362, `lazytrack.db-shm` f9260d20…faae, `lazytrack.db-wal` 0d620e3e…b3a2. Backup copied to `backup-pre-v0.2.0/` at step 0 (identical hashes) | Baseline for the final unchanged-originals check; the installed `lt` hook may still touch `-shm`/`-wal` outside this workflow | workflow |
 
 ## Context: Fable DB review
 

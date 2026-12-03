@@ -11,8 +11,8 @@ fn fresh_dir(name: &str) -> PathBuf {
     dir
 }
 
-fn lt(dir: &Path, args: &[&str], input: &[u8]) -> Output {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_lt"))
+fn lazytrack(dir: &Path, args: &[&str], input: &[u8]) -> Output {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_lazytrack"))
         .args(args)
         .env("HOME", dir)
         .env("XDG_DATA_HOME", dir.join("data"))
@@ -45,7 +45,7 @@ fn report_counts_agent_only_turn() {
         )
     };
     assert!(
-        lt(
+        lazytrack(
             &dir,
             &["event", "claude"],
             ev("UserPromptSubmit").as_bytes()
@@ -62,12 +62,12 @@ fn report_counts_agent_only_turn() {
     )
     .unwrap();
     assert!(
-        lt(&dir, &["event", "claude"], ev("Stop").as_bytes())
+        lazytrack(&dir, &["event", "claude"], ev("Stop").as_bytes())
             .status
             .success()
     );
     let db = dir.join("t.db");
-    let out = lt(
+    let out = lazytrack(
         &dir,
         &["--db", db.to_str().unwrap(), "report", "today"],
         b"",
