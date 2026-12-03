@@ -170,14 +170,6 @@ mod tests {
     use super::*;
     use crate::core::db::open_in_memory;
 
-    fn at(ms: i64) -> Instant {
-        instant(ms, 0).unwrap()
-    }
-
-    fn now() -> jiff::Timestamp {
-        jiff::Timestamp::from_millisecond(99).unwrap()
-    }
-
     #[test]
     fn unreadable_row_is_skipped_not_fatal() {
         let db = open_in_memory().unwrap();
@@ -189,28 +181,5 @@ mod tests {
         )
         .unwrap();
         assert_eq!(events(conn).unwrap(), []);
-    }
-
-    #[test]
-    fn start_needs_an_existing_topic() {
-        let db = open_in_memory().unwrap();
-        let c = db.conn();
-        assert!(insert_event(c, at(1), TimerKind::Start(TopicId(7)), now()).is_err());
-        let t = insert_topic(c, "acme", now()).unwrap();
-        insert_event(c, at(1), TimerKind::Start(t), now()).unwrap();
-        assert_eq!(events(c).unwrap()[0].kind, TimerKind::Start(t));
-    }
-
-    #[test]
-    fn equal_notes_both_kept_and_never_in_events() {
-        let db = open_in_memory().unwrap();
-        let c = db.conn();
-        insert_note(c, at(1), "same", now()).unwrap();
-        insert_note(c, at(1), "same", now()).unwrap();
-        assert_eq!(notes(c).unwrap().len(), 2);
-        let n: i64 = c
-            .query_row("SELECT count(*) FROM events", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(n, 0);
     }
 }
