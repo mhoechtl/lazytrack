@@ -90,6 +90,10 @@ pub enum Error {
     EmptyNote,
     /// Ending the timer at a time after now.
     FutureEnd,
+    /// `start --at` later than now.
+    StartFuture,
+    /// `start --at` before the previous tracking day's start.
+    StartTooEarly,
     /// Ending the timer at or before its start.
     BeforeStart,
     /// Ending the timer while none runs.
@@ -129,6 +133,10 @@ impl fmt::Display for Error {
             }
             Self::EmptyNote => write!(f, "note text is empty: `lazytrack note fixed login bug`"),
             Self::FutureEnd => write!(f, "the timer cannot end in the future"),
+            Self::StartFuture => write!(f, "cannot start in the future"),
+            Self::StartTooEarly => {
+                write!(f, "cannot start before the previous day began")
+            }
             Self::BeforeStart => write!(f, "the timer cannot end before it started"),
             Self::NotRunning => write!(f, "no timer running"),
             Self::EmptyName => write!(f, "the new topic name is empty"),

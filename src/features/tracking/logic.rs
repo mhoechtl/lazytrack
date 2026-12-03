@@ -3,7 +3,7 @@
 use jiff::SignedDuration;
 
 use super::model::{Error, Note, Slot, TimerEvent, TimerInterval, TimerKind, Topic, TopicId};
-use crate::core::time::Instant;
+use crate::core::time::{Cutoff, Instant, day_of};
 
 /// Topic intervals from start/stop only (breaks not applied).
 ///
@@ -201,6 +201,40 @@ pub fn parse_clock(text: &str, now: Instant) -> Result<Instant, Error> {
         utc,
         offset: now.offset,
     })
+}
+
+/// `HH:MM` for `lazytrack start --at`: that clock time on `now`'s local date. A time later
+/// than now means yesterday only while `now` is still before the day cutoff (the same
+/// tracking day, after midnight); otherwise it is the future and rejected, unlike
+/// [`parse_clock`], which silently wraps 24 hours.
+pub fn parse_start_at(text: &str, now: Instant, cutoff: Cutoff) -> Result<Instant, Error> {
+    let time = parse_hm(text)?;
+    let local = now.offset.to_datetime(now.utc);
+    let mut utc = now.offset.to_timestamp(local.date().to_datetime(time))?;
+    if utc > now.utc && local.time() < cutoff.0 {
+        utc = utc.checked_sub(SignedDuration::from_hours(24))?;
+    }
+    let at = Instant {
+        utc,
+        offset: now.offset,
+    };
+    check_start_at(at, now, cutoff)?;
+    Ok(at)
+}
+
+/// A backdated start must lie between the previous tracking day's start and now.
+pub fn check_start_at(at: Instant, now: Instant, cutoff: Cutoff) -> Result<(), Error> {
+    if at.utc > now.utc {
+        return Err(Error::StartFuture);
+    }
+    let today = day_of(now, cutoff).0;
+    let earliest = now
+        .offset
+        .to_timestamp(today.yesterday()?.to_datetime(cutoff.0))?;
+    if at.utc < earliest {
+        return Err(Error::StartTooEarly);
+    }
+    Ok(())
 }
 
 /// First occurrence of `HH:MM` strictly after `after` (in `after`'s offset).
@@ -525,6 +559,36 @@ mod tests {
         // now 00:10 local on 03-10; 23:50 means 03-09 23:50 local.
         let r = parse_clock("23:50", local("2026-03-09T23:10:00Z")).unwrap();
         assert_eq!(r, local("2026-03-09T22:50:00Z"));
+    }
+
+    #[test]
+    fn start_at_today_and_after_midnight() {
+        let cutoff = crate::core::time::DEFAULT_DAY_CUTOFF;
+        // 10:30 local; 9:30 is today.
+        let now = local("2026-03-10T09:30:00Z");
+        let r = parse_start_at("9:30", now, cutoff).unwrap();
+        assert_eq!(r, local("2026-03-10T08:30:00Z"));
+        // 00:30 local, still yesterday's tracking day: 23:00 is yesterday.
+        let now = local("2026-03-09T23:30:00Z");
+        let r = parse_start_at("23:00", now, cutoff).unwrap();
+        assert_eq!(r, local("2026-03-09T22:00:00Z"));
+    }
+
+    #[test]
+    fn start_at_rejects_future_and_too_early() {
+        let cutoff = crate::core::time::DEFAULT_DAY_CUTOFF;
+        // 23:00 at 10:30 is the future, not yesterday 23:00.
+        let now = local("2026-03-10T09:30:00Z");
+        assert!(matches!(
+            parse_start_at("23:00", now, cutoff),
+            Err(Error::StartFuture)
+        ));
+        // Previous tracking day starts 03-09 04:00 local.
+        assert!(check_start_at(local("2026-03-09T03:00:00Z"), now, cutoff).is_ok());
+        assert!(matches!(
+            check_start_at(local("2026-03-09T02:59:00Z"), now, cutoff),
+            Err(Error::StartTooEarly)
+        ));
     }
 
     #[test]
