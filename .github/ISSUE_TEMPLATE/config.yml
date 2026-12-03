@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Roadmap
+    url: https://github.com/mhoechtl/lazytrack/blob/main/ROADMAP.md
+    about: What is planned, what is not, and how a request gets onto the roadmap.
+  - name: What lazytrack stores
+    url: https://github.com/mhoechtl/lazytrack/blob/main/docs/privacy.md
+    about: What each source reads and stores, and how to delete it.

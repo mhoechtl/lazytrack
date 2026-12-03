@@ -1,0 +1,44 @@
+name: Feature request
+description: Suggest something that makes time tracking lazier
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Check the [roadmap](https://github.com/mhoechtl/lazytrack/blob/main/ROADMAP.md) and [existing requests](https://github.com/mhoechtl/lazytrack/issues?q=is%3Aissue+label%3Aenhancement) first. If one matches, add a 👍 to its first post instead of opening a new one or commenting "+1".
+
+        **The one rule: every feature must make time tracking lazier.** A request that removes a step has the best chance. One that adds a step, a prompt, a setting or something to remember needs a strong reason.
+
+        Requests are reviewed with every release, sorted by 👍 count. Upvoted requests that fit the rule are considered for the roadmap. Raw activity (window titles, URLs, prompts) never leaves the machine, so requests that need it to are declined.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: What do you do by hand today?
+      description: The step, correction or reminder that costs you time. Describe your situation, not only the solution.
+    validations:
+      required: true
+
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would lazytrack do instead?
+      description: How it would work from your side. Fewer keys and fewer decisions are better.
+    validations:
+      required: true
+
+  - type: textarea
+    id: lazier
+    attributes:
+      label: Why is this lazier?
+      description: Which step goes away, and does anything new appear (a setting, a prompt, a command to remember)?
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I searched the roadmap and existing issues.
+          required: true
