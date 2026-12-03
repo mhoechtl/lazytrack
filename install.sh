@@ -1,0 +1,112 @@
+#!/bin/sh
+# lazytrack installer: curl -fsSL <release>/install.sh | sh
+#
+# Downloads the release tarball for this machine, checks it against SHA256SUMS and
+# installs ~/.local/bin/lazytrack. No sudo. Re-running upgrades in place. Never touches
+# the database or the config.
+#
+# LAZYTRACK_BASE_URL overrides where the release files come from (any URL curl or
+# wget can fetch, file:// included). LAZYTRACK_TTY overrides the terminal the alias
+# question is read from (tests).
+#
+# Everything is inside main, so a download cut short runs nothing.
+
+set -eu
+
+main() {
+    base=${LAZYTRACK_BASE_URL:-https://github.com/mhoechtl/lazytrack/releases/latest/download}
+    bindir="$HOME/.local/bin"
+    dest="$bindir/lazytrack"
+
+    [ "$(uname -s)" = Linux ] || die "only Linux is supported, this is $(uname -s)"
+    machine=$(uname -m)
+    case "$machine" in
+        x86_64 | amd64) arch=x86_64 ;;
+        aarch64 | arm64) arch=aarch64 ;;
+        *) die "no prebuilt binary for $machine; build from source, see the README" ;;
+    esac
+    tarball="lazytrack-$arch-unknown-linux-musl.tar.gz"
+
+    need tar
+    if command -v curl >/dev/null 2>&1; then
+        fetch() { curl -fsSL -o "$2" "$1"; }
+    elif command -v wget >/dev/null 2>&1; then
+        fetch() { wget -q -O "$2" "$1"; }
+    else
+        die "needs curl or wget"
+    fi
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha() { sha256sum "$1"; }
+    elif command -v shasum >/dev/null 2>&1; then
+        sha() { shasum -a 256 "$1"; }
+    else
+        die "needs sha256sum or shasum"
+    fi
+
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    trap 'exit 1' HUP INT TERM
+    fetch "$base/$tarball" "$tmp/$tarball" || die "download failed: $base/$tarball"
+    fetch "$base/SHA256SUMS" "$tmp/SHA256SUMS" || die "download failed: $base/SHA256SUMS"
+
+    want=$(awk -v f="$tarball" '$2 == f || $2 == "*" f { print $1 }' "$tmp/SHA256SUMS")
+    got=$(sha "$tmp/$tarball" | awk '{ print $1 }')
+    [ -n "$want" ] && [ "$want" = "$got" ] ||
+        die "checksum mismatch for $tarball, nothing installed"
+
+    tar -xzf "$tmp/$tarball" -C "$tmp" lazytrack || die "cannot unpack $tarball"
+
+    first=yes
+    [ -e "$dest" ] && first=no
+    mkdir -p "$bindir"
+    cp "$tmp/lazytrack" "$bindir/.lazytrack.new.$$"
+    chmod 755 "$bindir/.lazytrack.new.$$"
+    mv -f "$bindir/.lazytrack.new.$$" "$dest"
+    echo "installed $("$dest" --version 2>/dev/null || echo lazytrack) to $dest"
+
+    [ "$first" = yes ] && alias_lt
+
+    case ":${PATH:-}:" in
+        *":$bindir:"*) ;;
+        *) echo "$bindir is not on your PATH; add it in your shell profile to run lazytrack" ;;
+    esac
+}
+
+# Offers the short command `lt` (a symlink) on a first install. Asked once, on the
+# terminal, default yes. Skipped without a terminal. An existing `lt` that is not ours
+# is never touched.
+alias_lt() {
+    link="$bindir/lt"
+    if [ -e "$link" ] || [ -L "$link" ]; then
+        [ "$(readlink "$link" 2>/dev/null)" = lazytrack ] && return 0
+        echo "lt already exists at $link, left alone"
+        return 0
+    fi
+    other=$(command -v lt 2>/dev/null || true)
+    if [ -n "$other" ]; then
+        echo "lt already exists at $other, left alone"
+        return 0
+    fi
+    tty=${LAZYTRACK_TTY:-/dev/tty}
+    (: <"$tty") 2>/dev/null || return 0
+    printf 'Also install the short command lt? [Y/n] ' >&2
+    answer=
+    read -r answer <"$tty" || true
+    case "$answer" in
+        "" | y | Y | yes | Yes | YES) ;;
+        *) return 0 ;;
+    esac
+    ln -s lazytrack "$link"
+    echo "installed lt -> lazytrack"
+}
+
+need() {
+    command -v "$1" >/dev/null 2>&1 || die "needs $1"
+}
+
+die() {
+    echo "lazytrack install: $*" >&2
+    exit 1
+}
+
+main "$@"
