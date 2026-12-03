@@ -321,13 +321,16 @@ pub enum Resolve<'a> {
 /// else a unique case-insensitive prefix, else none (caller creates the topic).
 #[must_use]
 pub fn resolve<'a>(typed: &str, topics: &'a [Topic]) -> Resolve<'a> {
-    let typed = typed.to_lowercase();
-    if let Some(t) = topics.iter().find(|t| t.name.to_lowercase() == typed) {
+    let typed = crate::core::fold_name(typed);
+    if let Some(t) = topics
+        .iter()
+        .find(|t| crate::core::fold_name(&t.name) == typed)
+    {
         return Resolve::Found(t);
     }
     let mut hits: Vec<&Topic> = topics
         .iter()
-        .filter(|t| t.name.to_lowercase().starts_with(&typed))
+        .filter(|t| crate::core::fold_name(&t.name).starts_with(&typed))
         .collect();
     match hits.len() {
         0 => Resolve::New,
@@ -353,11 +356,11 @@ pub fn format_elapsed(d: SignedDuration) -> String {
 /// An empty query keeps every topic.
 #[must_use]
 pub fn rank_topics<'a>(query: &str, topics: &'a [Topic], recent: &[TopicId]) -> Vec<&'a Topic> {
-    let q = query.trim().to_lowercase();
+    let q = crate::core::fold_name(query.trim());
     let mut ranked: Vec<(u8, usize, String, &Topic)> = topics
         .iter()
         .filter_map(|t| {
-            let name = t.name.to_lowercase();
+            let name = crate::core::fold_name(&t.name);
             let group = if q.is_empty() || name == q {
                 0
             } else if name.starts_with(&q) {

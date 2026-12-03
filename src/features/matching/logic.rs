@@ -298,8 +298,11 @@ pub fn parse_rules(
             }
         }
         if let Some(name) = &d.topic {
-            let lower = name.trim().to_lowercase();
-            match topics.iter().find(|(_, t)| t.to_lowercase() == lower) {
+            let lower = crate::core::fold_name(name.trim());
+            match topics
+                .iter()
+                .find(|(_, t)| crate::core::fold_name(t) == lower)
+            {
                 Some((_, t)) => d.topic = Some(t.clone()),
                 None => errors.push(err(
                     n,

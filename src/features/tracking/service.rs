@@ -353,10 +353,7 @@ pub fn ensure_topic_in(
 ) -> Result<Topic, Error> {
     let name = name.trim();
     let topics = store::topics(conn)?;
-    if let Some(t) = topics
-        .iter()
-        .find(|t| t.name.to_lowercase() == name.to_lowercase())
-    {
+    if let Some(t) = topics.iter().find(|t| t.name.eq_ignore_ascii_case(name)) {
         return Ok(t.clone());
     }
     Ok(named(conn, name, now)?.0)
@@ -876,6 +873,24 @@ mod tests {
         assert_eq!(names(&ctx)[0], ("a".to_owned(), false));
     }
 
+    /// D30: names fold ASCII-only like SQLite `lower()`, so `Übung` and `übung`
+    /// are two topics while `Acme` and `acme` stay one.
+    #[test]
+    fn topic_names_fold_ascii_only_like_sqlite() {
+        let mut ctx = ctx_at(0);
+        let upper = ensure_topic(&mut ctx, "Übung").unwrap();
+        let lower = ensure_topic(&mut ctx, "übung").unwrap();
+        assert_ne!(upper.id, lower.id);
+        assert_eq!(lower.name, "übung");
+        let acme = ensure_topic(&mut ctx, "Acme").unwrap();
+        assert_eq!(ensure_topic(&mut ctx, "acme").unwrap().id, acme.id);
+        start(&mut ctx, Some("übung")).unwrap();
+        let topics = store::topics(ctx.db.conn()).unwrap();
+        assert!(
+            matches!(logic::resolve("übung", &topics), logic::Resolve::Found(t) if t.id == lower.id)
+        );
+    }
+
     /// D21: a merged-away name starts its merge target, also through a chain
     /// (x into a, then a into b).
     #[test]
@@ -893,7 +908,7 @@ mod tests {
             };
             assert_eq!(
                 (from.as_str(), to.id),
-                (typed.to_lowercase().as_str(), b.id)
+                (typed.to_ascii_lowercase().as_str(), b.id)
             );
             stop(&mut ctx).unwrap();
         }

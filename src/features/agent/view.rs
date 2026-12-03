@@ -122,11 +122,11 @@ fn on_key(state: &mut State, key: KeyEvent) -> Effect {
                 Effect::AssignSession { session, topic }
             }
             KeyCode::Tab => {
-                let typed = input.trim().to_lowercase();
+                let typed = crate::core::fold_name(input.trim());
                 if let Some(t) = state
                     .topics
                     .iter()
-                    .find(|t| t.to_lowercase().starts_with(&typed))
+                    .find(|t| crate::core::fold_name(t).starts_with(&typed))
                 {
                     input.clone_from(t);
                 }

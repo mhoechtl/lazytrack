@@ -103,7 +103,7 @@ pub fn apply(
         d.topic.as_ref().and_then(|n| {
             topics
                 .iter()
-                .find(|(_, t, _)| t.to_lowercase() == n.to_lowercase())
+                .find(|(_, t, _)| t.eq_ignore_ascii_case(n))
                 .map(|(id, _, _)| *id)
         })
     };

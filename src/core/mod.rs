@@ -12,6 +12,16 @@ use std::path::{Path, PathBuf};
 
 use error::{Error, Result};
 
+/// Fold a topic name for case-insensitive matching.
+///
+/// Must match SQLite `lower()`, which backs the unique index on topic names:
+/// it folds ASCII only. Unicode folding here would treat `Übung` and `übung`
+/// as one topic while the database stores them as two.
+#[must_use]
+pub fn fold_name(name: &str) -> String {
+    name.to_ascii_lowercase()
+}
+
 /// Resolve an XDG base directory without reading the environment.
 ///
 /// Callers pass the values of the XDG variable and `HOME`. An empty or relative

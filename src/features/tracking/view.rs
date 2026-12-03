@@ -266,7 +266,7 @@ fn picker_rows<'a>(today: Option<&'a Today>, input: &'a str) -> Vec<Row<'a>> {
     let typed = input.trim();
     let exact = rows
         .iter()
-        .any(|r| matches!(r, Row::Topic(t) if t.name.to_lowercase() == typed.to_lowercase()));
+        .any(|r| matches!(r, Row::Topic(t) if t.name.eq_ignore_ascii_case(typed)));
     if !typed.is_empty() && !exact {
         rows.push(Row::New(typed));
     }
