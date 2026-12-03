@@ -801,7 +801,9 @@ pub fn draw(state: &State, frame: &mut Frame, area: Rect) {
         Mode::RenameTopic { input, .. } => draw_input(frame, area, input, " Rename topic "),
         Mode::ConfirmMerge { into, .. } => {
             let confirm = TextInput {
-                error: Some("y = merge both topics, any other key = cancel".to_owned()),
+                error: Some(
+                    "y = merge both topics (cannot be undone), any other key = cancel".to_owned(),
+                ),
                 ..TextInput::new(String::new())
             };
             draw_input(

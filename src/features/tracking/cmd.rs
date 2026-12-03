@@ -133,7 +133,7 @@ pub fn rename(ctx: &mut Ctx, old: &str, new: &str, merge: &MergeFn<'_>) -> Resul
     let mut out = service::rename(ctx, id, new, None)?;
     if let Renamed::Conflict { into } = &out {
         print!(
-            "\"{}\" exists. Merge \"{}\" into it? [y/N] ",
+            "\"{}\" exists. Merge \"{}\" into it (cannot be undone)? [y/N] ",
             into.name, found.name
         );
         let _ = std::io::Write::flush(&mut std::io::stdout());

@@ -299,6 +299,7 @@ fn topic_rename_and_merge_on_yes() {
     assert!(r.contains(",Acme Corp,") && r.contains(",b,"), "{r}");
     let out = run_with_stdin(&dir, &["topic", "rename", "b", "acme corp"], "\n");
     assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("cannot be undone"));
     assert_eq!(report(&dir), r);
     let out = run_with_stdin(&dir, &["topic", "rename", "b", "acme corp"], "");
     assert!(
