@@ -45,6 +45,32 @@ Sizes: S = up to half a day, M = about a day, L = two to three days. Split an L 
 
 - [ ] [20 `lt setup`, `lt doctor`, first-terminal line](20-setup-doctor.md) · M
 
+## P6 Product feedback
+
+- [ ] [21 Local usage counters (opt-in)](21-usage-counters.md) · M
+
+## P7 Polish
+
+- [ ] [24 `/track` slash command](24-track-command.md) · S
+- [ ] [25 Start at a past time and insert a past entry](25-start-at-insert.md) · M
+- [ ] [26 Rename a topic](26-rename-topic.md) · S
+- [ ] [27 Notes shown inline in Today](27-inline-notes.md) · S
+- [ ] [31 Agent report and cleanup: `/track-report`, `lazytrack propose`](31-agent-report.md) · L
+
+## v0.2.0 release (first public, installable)
+
+Do these before anything else left above. Order: 22 → 23 → 29 → 28 → 30.
+
+The release also includes 24–27 from P7. The full order (22 → 23 → 29 → 24 → 26 → 27 → 25 → 28 → 30) lives in [ROADMAP-v0.2.0.md](ROADMAP-v0.2.0.md).
+
+- [ ] [22 Rename binary to `lazytrack`](22-rename-binary.md) · S
+- [ ] [23 Initial schema: generic agent tables, one migration](23-agent-tables.md) · L
+- [ ] [29 Claude hook works out of the box](29-hook-hardening.md) · M
+- [ ] [28 User privacy doc](28-privacy-doc.md) · S
+- [ ] [30 Release: binaries, installer, plugin marketplace, install docs](30-release.md) · M
+
+Target DB layout for all planned tickets: [db-layout.md](db-layout.md).
+
 ## Ticket format
 
 Goal · Design refs · Scope · Out of scope · Acceptance · Tests worth keeping after prune · Depends on.
