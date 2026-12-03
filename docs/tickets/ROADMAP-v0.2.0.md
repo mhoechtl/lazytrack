@@ -172,7 +172,7 @@ Gotchas:
 
 Gotchas:
 - **`parse_clock` never returns the future.** It moves a later time back 24 hours (`src/features/tracking/logic.rs:193-204`). `--at 23:00` at 10:30 means yesterday 23:00, not an error. The ticket wants "future" rejected and "before the previous day start" rejected; both need an explicit check, with the day start taken from the config cutoff.
-- **Undo removes overrides only**, keyed by `created_at` (`src/features/review/service.rs:121-129`, `src/features/review/store.rs:86-94`). `start --at` writes a timer start and an override. One `u` must undo both, so the batch must span both tables.
+- **Undo** deletes the newest `batches` id from `overrides` and `manual_events` (`delete_batch` in `src/features/review/store.rs`, D13). `start --at` writes a timer start and an override: give both the same `batch_id` so one `u` undoes both.
 - **Key `i`** is free in Normal mode (`src/features/tracking/view.rs:271-299`).
 - Reuse the existing time-range edit path from ticket 06 for "new range wins"; do not write a second overlap algorithm.
 
