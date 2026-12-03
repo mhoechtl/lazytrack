@@ -9,7 +9,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
 
 use super::logic::{format_elapsed, parse_hm, rank_topics};
-use super::model::Topic;
+use super::model::{Topic, TopicId};
 use super::service::{Status, Today, TodayRow};
 use crate::core::time::Instant;
 
@@ -49,6 +49,17 @@ pub enum Mode {
     /// `HH:MM` to split the selected row at.
     Cut {
         input: TextInput,
+    },
+    /// New name for a topic, opened with F2 on a picker row.
+    RenameTopic {
+        id: TopicId,
+        input: TextInput,
+    },
+    /// The new name belongs to `into`: `y` merges, any other key cancels.
+    ConfirmMerge {
+        id: TopicId,
+        name: String,
+        into: String,
     },
     /// End the running timer: Enter on empty uses `hint`.
     EndAt {
@@ -126,6 +137,10 @@ fn valid_range(text: &str) -> bool {
         .is_some_and(|(a, b)| valid_clock(a) && valid_clock(b))
 }
 
+fn valid_name(text: &str) -> bool {
+    !text.is_empty()
+}
+
 fn any_text(_: &str) -> bool {
     true
 }
@@ -143,6 +158,12 @@ pub enum Msg {
     Loaded(Today),
     Done(String),
     Failed(String),
+    /// A rename hit an existing name; ask before merging.
+    ConfirmMerge {
+        id: TopicId,
+        name: String,
+        into: String,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -180,6 +201,12 @@ pub enum Effect {
     /// End the running timer at a typed `HH:MM`; `None` = at the hint.
     EndAt(Option<String>),
     Undo,
+    /// Rename a topic; `merge` = merge into the topic that has the name.
+    RenameTopic {
+        id: TopicId,
+        name: String,
+        merge: bool,
+    },
 }
 
 impl Default for State {
@@ -232,6 +259,20 @@ fn picker_rows<'a>(today: Option<&'a Today>, input: &'a str) -> Vec<Row<'a>> {
     rows
 }
 
+/// F2 in a picker: rename the highlighted topic. `Char` keys stay text, so the key
+/// must not be a letter. Returns false on the "create" row.
+fn rename_mode(state: &mut State, input: &str, selected: usize) -> bool {
+    let picked = match picker_rows(state.today.as_ref(), input).get(selected) {
+        Some(Row::Topic(t)) => (t.id, t.name.clone()),
+        _ => return false,
+    };
+    state.mode = Mode::RenameTopic {
+        id: picked.0,
+        input: TextInput::new(picked.1),
+    };
+    true
+}
+
 /// Tab in a picker: copy the highlighted topic's name into the input
 /// without picking it, so it can be edited before Enter.
 fn fill(today: Option<&Today>, input: &mut String, selected: &mut usize) {
@@ -256,6 +297,10 @@ pub fn update(state: &mut State, msg: Msg) -> Effect {
                 state.selected
             };
             state.today = Some(today);
+            Effect::None
+        }
+        Msg::ConfirmMerge { id, name, into } => {
+            state.mode = Mode::ConfirmMerge { id, name, into };
             Effect::None
         }
         Msg::Done(m) | Msg::Failed(m) => {
@@ -341,6 +386,7 @@ fn reassign_key(
             selected = 0;
         }
         KeyCode::Tab => fill(state.today.as_ref(), &mut input, &mut selected),
+        KeyCode::F(2) if rename_mode(state, &input, selected) => return Effect::None,
         KeyCode::Up => selected = selected.saturating_sub(1),
         KeyCode::Down => {
             let len = picker_rows(state.today.as_ref(), &input).len();
@@ -375,6 +421,7 @@ fn edit_key(state: &mut State, mode: Mode, key: KeyEvent) -> Effect {
                 Effect::None
             }
         },
+        m @ (Mode::RenameTopic { .. } | Mode::ConfirmMerge { .. }) => rename_key(state, m, key),
         Mode::Cut { mut input } => {
             match text_key(&mut input, key, valid_clock, "use HH:MM, e.g. 12:30") {
                 Some(at) => match state.selected_row() {
@@ -422,6 +469,7 @@ fn edit_key(state: &mut State, mode: Mode, key: KeyEvent) -> Effect {
                     selected = 0;
                 }
                 KeyCode::Tab => fill(state.today.as_ref(), &mut input, &mut selected),
+                KeyCode::F(2) if rename_mode(state, &input, selected) => return Effect::None,
                 KeyCode::Up => selected = selected.saturating_sub(1),
                 KeyCode::Down => {
                     let len = picker_rows(state.today.as_ref(), &input).len();
@@ -432,6 +480,38 @@ fn edit_key(state: &mut State, mode: Mode, key: KeyEvent) -> Effect {
             state.mode = Mode::Picker { input, selected };
             Effect::None
         }
+        other => {
+            state.mode = other;
+            Effect::None
+        }
+    }
+}
+
+/// Keys for the topic rename input and the merge question.
+fn rename_key(state: &mut State, mode: Mode, key: KeyEvent) -> Effect {
+    match mode {
+        Mode::RenameTopic { id, mut input } => {
+            match text_key(&mut input, key, valid_name, "type a name") {
+                Some(name) => Effect::RenameTopic {
+                    id,
+                    name,
+                    merge: false,
+                },
+                None if key.code == KeyCode::Esc => Effect::None,
+                None => {
+                    state.mode = Mode::RenameTopic { id, input };
+                    Effect::None
+                }
+            }
+        }
+        Mode::ConfirmMerge { id, name, .. } => match key.code {
+            KeyCode::Char('y' | 'Y') => Effect::RenameTopic {
+                id,
+                name,
+                merge: true,
+            },
+            _ => Effect::None,
+        },
         other => {
             state.mode = other;
             Effect::None
@@ -634,7 +714,7 @@ pub fn draw(state: &State, frame: &mut Frame, area: Rect) {
             area,
             input,
             *selected,
-            " Start (Tab = fill, Enter on empty = last topic) ",
+            " Start (Tab = fill, F2 = rename, Enter on empty = last topic) ",
         ),
         Mode::Reassign { input, selected } => draw_picker(
             state,
@@ -642,11 +722,24 @@ pub fn draw(state: &State, frame: &mut Frame, area: Rect) {
             area,
             input,
             *selected,
-            " Reassign (Tab = fill, Enter on empty = break) ",
+            " Reassign (Tab = fill, F2 = rename, Enter on empty = break) ",
         ),
         Mode::Note { input } => draw_input(frame, area, input, " Note "),
         Mode::EditTime { input } => draw_input(frame, area, input, " Edit HH:MM-HH:MM "),
         Mode::Cut { input } => draw_input(frame, area, input, " Cut at HH:MM "),
+        Mode::RenameTopic { input, .. } => draw_input(frame, area, input, " Rename topic "),
+        Mode::ConfirmMerge { into, .. } => {
+            let confirm = TextInput {
+                error: Some("y = merge both topics, any other key = cancel".to_owned()),
+                ..TextInput::new(String::new())
+            };
+            draw_input(
+                frame,
+                area,
+                &confirm,
+                &format!(" \"{into}\" exists. Merge into it? "),
+            );
+        }
         Mode::EndAt { input, hint } => {
             let title = match hint {
                 Some(h) => format!(" End at HH:MM (Enter = {}) ", hhmm(*h)),
@@ -841,6 +934,50 @@ mod tests {
         assert_eq!(
             update(&mut s, key(KeyCode::Enter)),
             Effect::Start(Some("acme2".to_owned()))
+        );
+    }
+
+    /// Ticket 26: F2 renames from the picker; letters stay text; a conflict asks.
+    #[test]
+    fn picker_f2_renames_and_conflict_asks_before_merge() {
+        let mut s = loaded(0, None, None);
+        let id = super::super::model::TopicId(1);
+        s.today.as_mut().unwrap().topics = vec![Topic {
+            id,
+            name: "acme".to_owned(),
+        }];
+        update(&mut s, key(KeyCode::Char('s')));
+        update(&mut s, key(KeyCode::Char('r')));
+        assert!(matches!(&s.mode, Mode::Picker { input, .. } if input == "r"));
+        update(&mut s, key(KeyCode::Backspace));
+        update(&mut s, key(KeyCode::F(2)));
+        update(&mut s, key(KeyCode::Char('X')));
+        let e = update(&mut s, key(KeyCode::Enter));
+        let name = "acmeX".to_owned();
+        assert_eq!(
+            e,
+            Effect::RenameTopic {
+                id,
+                name: name.clone(),
+                merge: false
+            }
+        );
+        let ask = || Msg::ConfirmMerge {
+            id,
+            name: name.clone(),
+            into: "AcmeX".to_owned(),
+        };
+        update(&mut s, ask());
+        assert_eq!(update(&mut s, key(KeyCode::Char('n'))), Effect::None);
+        assert!(matches!(s.mode, Mode::Normal));
+        update(&mut s, ask());
+        assert_eq!(
+            update(&mut s, key(KeyCode::Char('y'))),
+            Effect::RenameTopic {
+                id,
+                name: name.clone(),
+                merge: true
+            }
         );
     }
 

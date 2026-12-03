@@ -371,6 +371,25 @@ fn edit_effect(ctx: &mut Ctx, effect: Effect) -> Result<String, String> {
     }
 }
 
+/// Rename from the picker; a taken name comes back as a merge question.
+fn rename_effect(ctx: &mut Ctx, id: TopicId, name: &str, merge: bool) -> Msg {
+    let merge_fn: Option<&service::MergeFn<'_>> = merge.then_some(&compose::merge_topic);
+    match service::rename(ctx, id, name, merge_fn) {
+        Ok(service::Renamed::Renamed { from, to }) => {
+            Msg::Done(format!("renamed {from} → {}", to.name))
+        }
+        Ok(service::Renamed::Merged { from, into }) => {
+            Msg::Done(format!("merged {from} into {}", into.name))
+        }
+        Ok(service::Renamed::Conflict { into }) => Msg::ConfirmMerge {
+            id,
+            name: name.to_owned(),
+            into: into.name,
+        },
+        Err(e) => Msg::Failed(e.to_string()),
+    }
+}
+
 fn run_effect(ctx: &mut Ctx, effect: Effect) -> Msg {
     let done = match effect {
         Effect::None => return Msg::Done(String::new()),
@@ -390,6 +409,7 @@ fn run_effect(ctx: &mut Ctx, effect: Effect) -> Msg {
             Breaked::Recorded { .. } => "break recorded".to_owned(),
         }),
         Effect::Note(t) => service::note(ctx, None, &t).map(|_| "note saved".to_owned()),
+        Effect::RenameTopic { id, name, merge } => return rename_effect(ctx, id, &name, merge),
         other => {
             return match edit_effect(ctx, other) {
                 Ok(m) => Msg::Done(m),
@@ -466,6 +486,7 @@ fn draw_help(frame: &mut Frame) {
         "d      delete row",
         "m      merge row with the next",
         "c      cut row at HH:MM",
+        "F2     in a picker: rename the topic (same name = merge)",
         "u      undo last edit",
         "E      end running timer at last activity or HH:MM",
         "Tab    switch Today / Week (or 2, 3)",
