@@ -132,12 +132,14 @@ pub fn move_events(conn: &Connection, from: TopicId, to: TopicId) -> Result<()> 
     Ok(())
 }
 
-/// Store one timer event at `at`; `now` is when the user entered it.
+/// Store one timer event at `at`; `now` is when the user entered it. `batch` makes it
+/// part of an undo batch (`None` = not undoable).
 pub fn insert_event(
     conn: &Connection,
     at: Instant,
     kind: TimerKind,
     now: jiff::Timestamp,
+    batch: Option<i64>,
 ) -> Result<()> {
     let (k, topic, end) = match kind {
         TimerKind::Start(t) => ("start", Some(t.0), None),
@@ -147,8 +149,8 @@ pub fn insert_event(
         TimerKind::Break { end } => ("break", None, Some(end.utc.as_millisecond())),
     };
     conn.execute(
-        "INSERT INTO manual_events(ts, utc_offset, kind, topic_id, end_ts, created_at_ts) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT INTO manual_events(ts, utc_offset, kind, topic_id, end_ts, created_at_ts, batch_id) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         (
             at.utc.as_millisecond(),
             at.offset.seconds(),
@@ -156,6 +158,7 @@ pub fn insert_event(
             topic,
             end,
             now.as_millisecond(),
+            batch,
         ),
     )?;
     Ok(())

@@ -7,7 +7,30 @@ use super::service::{self, Breaked, MergeFn, Renamed, Started, Status, Stopped};
 use crate::core::ctx::Ctx;
 use crate::core::time::{Instant, day_of};
 
-pub fn start(ctx: &mut Ctx, topic: Option<&str>) -> Result<(), Error> {
+/// Backdated start, supplied by `main` (it lives in `review`, which owns undo batches).
+pub type StartAtFn = dyn Fn(&mut Ctx, Option<&str>, Instant) -> Result<Started, Error>;
+
+/// `lazytrack start [TOPIC] [--at HH:MM]`.
+pub fn start(
+    ctx: &mut Ctx,
+    topic: Option<&str>,
+    at: Option<&str>,
+    start_at: &StartAtFn,
+) -> Result<(), Error> {
+    if let Some(text) = at {
+        let at = logic::parse_start_at(text, ctx.clock.now(), ctx.config.day_cutoff)?;
+        match start_at(ctx, topic, at)? {
+            Started::Merged { from, to } => {
+                println!(
+                    "{from} was merged into {0}, {0} since {1}",
+                    to.name,
+                    hhmm(at)
+                );
+            }
+            s => println!("{} since {}", s.topic().name, hhmm(at)),
+        }
+        return Ok(());
+    }
     match service::start(ctx, topic)? {
         Started::New(t) => println!("started {} (new topic)", t.name),
         Started::Merged { from, to } => {

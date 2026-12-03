@@ -27,6 +27,18 @@ pub enum Started {
     },
 }
 
+impl Started {
+    /// The topic running (or kept running) afterwards.
+    #[must_use]
+    pub fn topic(&self) -> &Topic {
+        match self {
+            Self::New(t) | Self::Resumed(t) => t,
+            Self::Switched { to, .. } | Self::Merged { to, .. } => to,
+            Self::AlreadyRunning { topic, .. } => topic,
+        }
+    }
+}
+
 pub enum Stopped {
     Stopped {
         topic: Topic,
@@ -87,21 +99,33 @@ fn load(conn: &Connection, id: TopicId) -> Result<Topic, Error> {
 pub fn start(ctx: &mut Ctx, typed: Option<&str>) -> Result<Started, Error> {
     let now = ctx.clock.now();
     let tx = ctx.db.conn_mut().transaction()?;
-    let events = store::events(&tx)?;
+    let result = start_in(&tx, typed, now, None)?;
+    tx.commit()?;
+    Ok(result)
+}
+
+/// [`start`] inside the caller's transaction; the start event joins undo `batch`.
+pub fn start_in(
+    tx: &Connection,
+    typed: Option<&str>,
+    now: Instant,
+    batch: Option<i64>,
+) -> Result<Started, Error> {
+    let events = store::events(tx)?;
     let current = logic::running_topic(&events, now);
     let on_break = open_break(&events, now).is_some();
     let typed = typed.map(str::trim).filter(|t| !t.is_empty());
     let (target, how) = match typed {
         None => (
-            load(&tx, logic::last_topic(&events).ok_or(Error::NoLastTopic)?)?,
+            load(tx, logic::last_topic(&events).ok_or(Error::NoLastTopic)?)?,
             Named::Existing,
         ),
         Some(t) => {
-            let topics = store::topics(&tx)?;
+            let topics = store::topics(tx)?;
             // An exact archived or merged-away name wins over a prefix of an active one.
-            let archived = store::find_topic(&tx, t)?.filter(|f| !topics.contains(f));
+            let archived = store::find_topic(tx, t)?.filter(|f| !topics.contains(f));
             match logic::resolve(t, &topics) {
-                _ if archived.is_some() => named(&tx, t, now.utc)?,
+                _ if archived.is_some() => named(tx, t, now.utc)?,
                 Resolve::Found(found) => (found.clone(), Named::Existing),
                 Resolve::Ambiguous(hits) => {
                     return Err(Error::Ambiguous {
@@ -109,7 +133,7 @@ pub fn start(ctx: &mut Ctx, typed: Option<&str>) -> Result<Started, Error> {
                         names: hits.into_iter().map(|h| h.name.clone()).collect(),
                     });
                 }
-                Resolve::New => named(&tx, t, now.utc)?,
+                Resolve::New => named(tx, t, now.utc)?,
             }
         }
     };
@@ -122,7 +146,7 @@ pub fn start(ctx: &mut Ctx, typed: Option<&str>) -> Result<Started, Error> {
         }
         Some((t, _)) if t == target.id => Started::Resumed(target.clone()),
         Some((t, _)) => Started::Switched {
-            from: load(&tx, t)?,
+            from: load(tx, t)?,
             to: target.clone(),
         },
         None if how == Named::New => Started::New(target.clone()),
@@ -137,8 +161,7 @@ pub fn start(ctx: &mut Ctx, typed: Option<&str>) -> Result<Started, Error> {
         },
         _ => result,
     };
-    store::insert_event(&tx, now, TimerKind::Start(target.id), now.utc)?;
-    tx.commit()?;
+    store::insert_event(tx, now, TimerKind::Start(target.id), now.utc, batch)?;
     Ok(result)
 }
 
@@ -150,7 +173,7 @@ pub fn stop(ctx: &mut Ctx) -> Result<Stopped, Error> {
         return Ok(Stopped::NothingRunning);
     };
     // Also ends an open break (see `logic::intervals`).
-    store::insert_event(&tx, now, TimerKind::Stop, now.utc)?;
+    store::insert_event(&tx, now, TimerKind::Stop, now.utc, None)?;
     let topic = load(&tx, id)?;
     tx.commit()?;
     Ok(Stopped::Stopped {
@@ -172,7 +195,7 @@ pub fn stop_at(ctx: &mut Ctx, at: Instant) -> Result<Stopped, Error> {
     if at.utc <= since.utc {
         return Err(Error::BeforeStart);
     }
-    store::insert_event(&tx, at, TimerKind::Stop, now.utc)?;
+    store::insert_event(&tx, at, TimerKind::Stop, now.utc, None)?;
     let topic = load(&tx, id)?;
     tx.commit()?;
     Ok(Stopped::Stopped {
@@ -263,14 +286,14 @@ pub fn take_break(
         if end.utc > now.utc {
             return Err(Error::Future);
         }
-        store::insert_event(&tx, start, TimerKind::Break { end }, now.utc)?;
+        store::insert_event(&tx, start, TimerKind::Break { end }, now.utc, None)?;
         Breaked::Recorded { start, end }
     } else if let Some(since) = open {
         let at = at.unwrap_or(now);
         if at.utc < since.utc {
             return Err(Error::BeforeBreakStart);
         }
-        store::insert_event(&tx, at, TimerKind::BreakEnd, now.utc)?;
+        store::insert_event(&tx, at, TimerKind::BreakEnd, now.utc, None)?;
         Breaked::Ended {
             at,
             resumed: paused_topic(&tx, &events, now)?,
@@ -278,7 +301,7 @@ pub fn take_break(
         }
     } else {
         let at = at.unwrap_or(now);
-        store::insert_event(&tx, at, TimerKind::BreakStart, now.utc)?;
+        store::insert_event(&tx, at, TimerKind::BreakStart, now.utc, None)?;
         Breaked::Started {
             at,
             paused: paused_topic(&tx, &events, now)?,
@@ -565,9 +588,9 @@ mod tests {
         let c = ctx.db.conn();
         let t = store::insert_topic(c, "acme", at(0).utc).unwrap().id;
         for _ in 0..2 {
-            store::insert_event(c, at(1000), TimerKind::Start(t), at(1000).utc).unwrap();
+            store::insert_event(c, at(1000), TimerKind::Start(t), at(1000).utc, None).unwrap();
         }
-        store::insert_event(c, at(5000), TimerKind::Stop, at(5000).utc).unwrap();
+        store::insert_event(c, at(5000), TimerKind::Stop, at(5000).utc, None).unwrap();
         let got = history(c, at(9000)).unwrap();
         assert_eq!(got.len(), 1, "{got:?}");
     }

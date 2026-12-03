@@ -120,6 +120,27 @@ pub fn edit(ctx: &mut Ctx, span: &Span, start: Instant, end: Instant) -> Result<
     )
 }
 
+/// `lazytrack start TOPIC --at AT`: the timer runs `typed` from now on and a `Topic`
+/// override puts it over `[at, now]` (new range wins). The start event and the override
+/// share one batch, so one undo removes both. `None` resumes the last topic.
+pub fn start_at(
+    ctx: &mut Ctx,
+    typed: Option<&str>,
+    at: Instant,
+) -> Result<tracking::service::Started, tracking::Error> {
+    let now = ctx.clock.now();
+    tracking::logic::check_start_at(at, now, ctx.config.day_cutoff)?;
+    if at.utc == now.utc {
+        return tracking::service::start(ctx, typed);
+    }
+    let tx = ctx.db.conn_mut().transaction()?;
+    let batch = store::new_batch(&tx, now.utc)?;
+    let started = tracking::service::start_in(&tx, typed, now, Some(batch))?;
+    store::insert(&tx, at, now, Action::Topic(started.topic().id), batch)?;
+    tx.commit()?;
+    Ok(started)
+}
+
 /// Remove the newest edit. `false` when there is nothing to undo.
 pub fn undo(ctx: &mut Ctx) -> Result<bool, Error> {
     let tx = ctx.db.conn_mut().transaction()?;
@@ -260,6 +281,107 @@ mod tests {
         set_now(&mut ctx, 11 * H);
         assert!(tracking::service::status(&ctx).unwrap().is_none());
         assert_eq!(ms(&spans(&ctx).unwrap()), vec![]);
+    }
+
+    const MIN: i64 = 60_000;
+
+    fn rows(ctx: &Ctx) -> Vec<(String, i64, i64)> {
+        let names = tracking::service::topics(ctx.db.conn()).unwrap();
+        spans(ctx)
+            .unwrap()
+            .iter()
+            .map(|s| {
+                let name = match s.what {
+                    Slot::Topic(id) => names.iter().find(|t| t.id == id).unwrap().name.clone(),
+                    Slot::Break => "break".to_owned(),
+                };
+                (
+                    name,
+                    s.start.utc.as_millisecond(),
+                    s.end.utc.as_millisecond(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn start_at_trims_running_and_undo_restores() {
+        let mut ctx = ctx_at(10 * H);
+        tracking::service::start(&mut ctx, Some("acme")).unwrap();
+        set_now(&mut ctx, 10 * H + 30 * MIN);
+        start_at(&mut ctx, Some("beta"), at(9 * H + 30 * MIN)).unwrap();
+        assert_eq!(
+            rows(&ctx),
+            vec![("beta".into(), 9 * H + 30 * MIN, 10 * H + 30 * MIN)]
+        );
+        assert_eq!(running_name(&ctx).as_deref(), Some("beta"));
+        // Known seam: the timer grows as its own row from the start event on.
+        set_now(&mut ctx, 11 * H);
+        assert_eq!(
+            rows(&ctx),
+            vec![
+                ("beta".into(), 9 * H + 30 * MIN, 10 * H + 30 * MIN),
+                ("beta".into(), 10 * H + 30 * MIN, 11 * H),
+            ]
+        );
+        assert!(undo(&mut ctx).unwrap());
+        assert_eq!(running_name(&ctx).as_deref(), Some("acme"));
+        assert_eq!(rows(&ctx), vec![("acme".into(), 10 * H, 11 * H)]);
+        assert!(!undo(&mut ctx).unwrap());
+    }
+
+    #[test]
+    fn start_at_keeps_earlier_part_and_resumes_last_topic() {
+        let mut ctx = ctx_at(8 * H);
+        tracking::service::start(&mut ctx, Some("acme")).unwrap();
+        set_now(&mut ctx, 9 * H);
+        tracking::service::stop(&mut ctx).unwrap();
+        set_now(&mut ctx, 10 * H);
+        start_at(&mut ctx, None, at(8 * H + 30 * MIN)).unwrap();
+        assert_eq!(
+            rows(&ctx),
+            vec![
+                ("acme".into(), 8 * H, 8 * H + 30 * MIN),
+                ("acme".into(), 8 * H + 30 * MIN, 10 * H)
+            ]
+        );
+        assert_eq!(running_name(&ctx).as_deref(), Some("acme"));
+    }
+
+    #[test]
+    fn start_at_during_break_covers_it() {
+        let mut ctx = ctx_at(9 * H);
+        tracking::service::start(&mut ctx, Some("acme")).unwrap();
+        set_now(&mut ctx, 10 * H);
+        tracking::service::take_break(&mut ctx, None, None).unwrap();
+        set_now(&mut ctx, 11 * H);
+        start_at(&mut ctx, Some("beta"), at(10 * H + 30 * MIN)).unwrap();
+        assert_eq!(
+            rows(&ctx),
+            vec![
+                ("acme".into(), 9 * H, 10 * H),
+                ("break".into(), 10 * H, 10 * H + 30 * MIN),
+                ("beta".into(), 10 * H + 30 * MIN, 11 * H),
+            ]
+        );
+    }
+
+    #[test]
+    fn start_at_now_same_topic_leaves_no_batch() {
+        let mut ctx = ctx_at(9 * H);
+        tracking::service::start(&mut ctx, Some("acme")).unwrap();
+        set_now(&mut ctx, 10 * H);
+        start_at(&mut ctx, Some("acme"), at(10 * H)).unwrap();
+        assert!(!undo(&mut ctx).unwrap());
+    }
+
+    #[test]
+    fn start_at_rejects_future() {
+        let mut ctx = ctx_at(10 * H);
+        assert!(matches!(
+            start_at(&mut ctx, Some("beta"), at(11 * H)),
+            Err(tracking::Error::StartFuture)
+        ));
     }
 
     #[test]

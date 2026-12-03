@@ -20,6 +20,9 @@ pub enum Command {
     Start {
         /// Topic name; several words are joined with spaces.
         topic: Vec<String>,
+        /// Started earlier today, e.g. 9:30; the topic wins over whatever ran since.
+        #[arg(long)]
+        at: Option<String>,
     },
     /// Stop the running timer.
     Stop,

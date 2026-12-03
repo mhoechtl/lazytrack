@@ -7,7 +7,7 @@ use lazytrack::core::config;
 use lazytrack::core::ctx::Ctx;
 use lazytrack::core::db;
 use lazytrack::core::time::SystemClock;
-use lazytrack::features::{claude, matching, report, spool, tracking};
+use lazytrack::features::{claude, matching, report, review, spool, tracking};
 
 fn main() -> std::process::ExitCode {
     match run() {
@@ -85,9 +85,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return lazytrack::tui::run(&mut ctx);
     };
     match command {
-        Command::Start { topic } => {
+        Command::Start { topic, at } => {
             let joined = topic.join(" ");
-            tracking::cmd::start(&mut ctx, Some(joined.as_str()).filter(|s| !s.is_empty()))?;
+            tracking::cmd::start(
+                &mut ctx,
+                Some(joined.as_str()).filter(|s| !s.is_empty()),
+                at.as_deref(),
+                &review::service::start_at,
+            )?;
         }
         Command::Stop => tracking::cmd::stop(&mut ctx)?,
         Command::Status => {
