@@ -160,6 +160,11 @@ pub fn add_repo_rule(
     store::upsert_topic_rule(conn, kind, &pattern, topic_id, now_ms)
 }
 
+/// Topic merge: point every rule of `from` at `to`.
+pub fn move_topic(conn: &Connection, from: i64, to: i64) -> Result<()> {
+    store::move_topic(conn, from, to)
+}
+
 /// Count a match for each rule id and stamp it.
 pub fn record_hits(conn: &Connection, ids: &[i64], now_ms: i64) -> Result<()> {
     store::record_hits(conn, ids, now_ms)

@@ -54,6 +54,13 @@ pub fn replace_day(
     Ok(())
 }
 
+/// Drop the whole cache; readers rebuild the days they show before reading.
+pub fn clear(conn: &Connection) -> Result<()> {
+    conn.execute("DELETE FROM allocations", [])?;
+    conn.execute("DELETE FROM blocks", [])?;
+    Ok(())
+}
+
 fn instant(ms: i64, off: i32) -> Result<Instant> {
     Ok(Instant {
         utc: jiff::Timestamp::from_millisecond(ms)?,

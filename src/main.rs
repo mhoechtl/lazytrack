@@ -1,7 +1,7 @@
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
 use clap::Parser;
-use lazytrack::cli::{Cli, Command, FormatArg, RulesCommand};
+use lazytrack::cli::{Cli, Command, FormatArg, RulesCommand, TopicCommand};
 use lazytrack::compose as rules;
 use lazytrack::core::config;
 use lazytrack::core::ctx::Ctx;
@@ -120,6 +120,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 rules::after_rules_change(conn, &home, now, scrub)
             })?;
         }
+        Command::Topic {
+            command: TopicCommand::Rename { old, new },
+        } => tracking::cmd::rename(&mut ctx, &old, &new, &rules::merge_topic)?,
         Command::Event { .. } => {}
     }
     Ok(())

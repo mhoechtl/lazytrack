@@ -35,6 +35,12 @@ pub fn rebuild(
     Ok(())
 }
 
+/// Drop every cached allocation and block, e.g. after a topic merge. Cheaper and
+/// safer than patching: every reader rebuilds the days it shows first.
+pub fn clear(conn: &Connection) -> Result<()> {
+    store::clear(conn)
+}
+
 /// Stored blocks of days `from..=to`, ordered by start.
 pub fn blocks(conn: &Connection, from: Day, to: Day) -> Result<Vec<Block>> {
     store::blocks(conn, from, to)

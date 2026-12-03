@@ -3,7 +3,7 @@
 
 use super::logic::{self, format_elapsed};
 use super::model::Error;
-use super::service::{self, Breaked, Started, Status, Stopped};
+use super::service::{self, Breaked, MergeFn, Renamed, Started, Status, Stopped};
 use crate::core::ctx::Ctx;
 use crate::core::time::{Instant, day_of};
 
@@ -95,5 +95,33 @@ pub fn note(ctx: &mut Ctx, at: Option<&str>, text: &str) -> Result<(), Error> {
         .transpose()?;
     let at = service::note(ctx, at, text)?;
     println!("noted {}", hhmm(at));
+    Ok(())
+}
+
+/// `lazytrack topic rename OLD NEW`. A name taken by another topic asks once on stdin;
+/// only `y` merges.
+pub fn rename(ctx: &mut Ctx, old: &str, new: &str, merge: &MergeFn<'_>) -> Result<(), Error> {
+    let id = service::find_topic(ctx.db.conn(), old)?.id;
+    let mut out = service::rename(ctx, id, new, None)?;
+    if let Renamed::Conflict { into } = &out {
+        print!(
+            "\"{}\" exists. Merge \"{}\" into it? [y/N] ",
+            into.name,
+            old.trim()
+        );
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        let mut answer = String::new();
+        let _ = std::io::stdin().read_line(&mut answer);
+        if !matches!(answer.trim().to_lowercase().as_str(), "y" | "yes") {
+            eprintln!("not renamed");
+            return Ok(());
+        }
+        out = service::rename(ctx, id, new, Some(merge))?;
+    }
+    match out {
+        Renamed::Renamed { from, to } => println!("renamed {from} -> {}", to.name),
+        Renamed::Merged { from, into } => println!("merged {from} into {}", into.name),
+        Renamed::Conflict { .. } => {}
+    }
     Ok(())
 }

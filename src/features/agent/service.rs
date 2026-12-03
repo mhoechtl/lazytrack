@@ -21,6 +21,11 @@ pub fn assign(
     store::set_manual_topic(conn, agent, session_id, topic_id, now_ms)
 }
 
+/// Topic merge: point every session and manual pick of `from` at `to`.
+pub fn move_topic(conn: &Connection, from: i64, to: i64) -> Result<()> {
+    store::move_topic(conn, from, to)
+}
+
 /// `(cwd, git_remote, private)` of a session, for a repo rule.
 pub fn place(
     conn: &Connection,

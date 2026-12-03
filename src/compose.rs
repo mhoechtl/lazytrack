@@ -100,6 +100,20 @@ pub fn after_rules_change(
     Ok(n)
 }
 
+/// Topic merge step for `tracking::service::rename`: move every reference of `from`
+/// held by other features to `into`, and drop the attribution cache (rebuilt on read).
+pub fn merge_topic(
+    conn: &Connection,
+    from: crate::features::tracking::TopicId,
+    into: crate::features::tracking::TopicId,
+) -> Result<()> {
+    review::service::move_topic(conn, from, into)?;
+    matching::service::move_topic(conn, from.0, into.0)?;
+    agent::service::move_topic(conn, from.0, into.0)?;
+    attribution::service::clear(conn)?;
+    Ok(())
+}
+
 /// Widest gap between two UTC offsets (-12:00 to +14:00). Inputs are read this far
 /// beyond the day window, since a slice's day uses its own offset, not the current one;
 /// `rebuild` keeps only the requested days.
@@ -359,5 +373,83 @@ mod tests {
             .map(|b| b.share_seconds)
             .sum();
         assert_eq!(total, 40 * 60);
+    }
+
+    fn count(c: &Connection, sql: &str) -> i64 {
+        c.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    /// Ticket 26: a merge moves every reference and the report sums both topics.
+    #[test]
+    fn merge_into_existing_moves_every_reference_and_sums_report() {
+        let mut ctx = Ctx {
+            db: open_in_memory().unwrap(),
+            clock: Box::new(FixedClock(at(T))),
+            config: Config::default(),
+        };
+        tracking::service::start(&mut ctx, Some("acme")).unwrap();
+        ctx.clock = Box::new(FixedClock(at(T + 30 * MIN)));
+        tracking::service::start(&mut ctx, Some("acme corp")).unwrap();
+        ctx.clock = Box::new(FixedClock(at(T + 60 * MIN)));
+        tracking::service::stop(&mut ctx).unwrap();
+        let old = tracking::service::find_topic(ctx.db.conn(), "acme corp")
+            .unwrap()
+            .id;
+        review::service::set_slot(
+            &mut ctx,
+            at(T + 10 * MIN),
+            at(T + 20 * MIN),
+            Slot::Topic(old),
+        )
+        .unwrap();
+        let c = ctx.db.conn();
+        c.execute(
+            "INSERT INTO rules(kind, pattern, topic_id, created_at_ts, confirmed_at_ts) \
+             VALUES ('cwd', '/x', ?1, 0, 0)",
+            [old.0],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO agent_sessions(agent, session_id, started_at_ts, ended_at_ts, active_ms, topic_id) \
+             VALUES ('claude', 's', 0, 1, 1, ?1)",
+            [old.0],
+        )
+        .unwrap();
+        agent::service::assign(c, agent::Agent::Claude, "s", old.0, 0).unwrap();
+        let days = open_days(&ctx);
+        refresh(&mut ctx, &days).unwrap();
+
+        let r = tracking::service::rename(&mut ctx, old, "Acme", None).unwrap();
+        assert!(matches!(r, tracking::service::Renamed::Conflict { .. }));
+        let r = tracking::service::rename(&mut ctx, old, "Acme", Some(&merge_topic)).unwrap();
+        assert!(matches!(r, tracking::service::Renamed::Merged { .. }));
+
+        let c = ctx.db.conn();
+        for table in [
+            "manual_events",
+            "overrides",
+            "rules",
+            "agent_sessions",
+            "agent_session_topics",
+            "allocations",
+            "blocks",
+        ] {
+            let n = count(
+                c,
+                &format!("SELECT count(*) FROM {table} WHERE topic_id = {}", old.0),
+            );
+            assert_eq!(n, 0, "{table}");
+        }
+        assert_eq!(count(c, "SELECT count(*) FROM topics WHERE active = 1"), 1);
+        let day = day_of(at(T), ctx.config.day_cutoff);
+        let rep = report(&mut ctx, report::Range::Day(day)).unwrap();
+        let totals: Vec<(String, i64)> = rep[0]
+            .topics
+            .iter()
+            .map(|t| (t.topic.clone(), t.seconds))
+            .collect();
+        assert_eq!(totals.len(), 1);
+        assert_eq!(totals[0].0, "Acme");
+        assert_eq!(rep[0].tracked_seconds, 60 * 60);
     }
 }

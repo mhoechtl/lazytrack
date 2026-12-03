@@ -93,6 +93,15 @@ pub fn all(conn: &Connection) -> Result<Vec<Override>> {
 
 /// Delete one batch: its rows in every table that carries `batch_id`, then the batch.
 /// Returns how many rows went.
+/// Point every override of topic `from` at `to`.
+pub fn move_topic(conn: &Connection, from: TopicId, to: TopicId) -> Result<()> {
+    conn.execute(
+        "UPDATE overrides SET topic_id = ?2 WHERE topic_id = ?1",
+        (from.0, to.0),
+    )?;
+    Ok(())
+}
+
 pub fn delete_batch(conn: &Connection, batch: i64) -> Result<usize> {
     let n = conn.execute("DELETE FROM overrides WHERE batch_id = ?1", [batch])?
         + conn.execute("DELETE FROM manual_events WHERE batch_id = ?1", [batch])?;

@@ -94,6 +94,10 @@ pub enum Error {
     BeforeStart,
     /// Ending the timer while none runs.
     NotRunning,
+    /// Renaming a topic to an empty name.
+    EmptyName,
+    /// No topic has this name.
+    NoSuchTopic(String),
 }
 
 impl fmt::Display for Error {
@@ -120,6 +124,8 @@ impl fmt::Display for Error {
             Self::FutureEnd => write!(f, "the timer cannot end in the future"),
             Self::BeforeStart => write!(f, "the timer cannot end before it started"),
             Self::NotRunning => write!(f, "no timer running"),
+            Self::EmptyName => write!(f, "the new topic name is empty"),
+            Self::NoSuchTopic(n) => write!(f, "no topic named `{n}`"),
         }
     }
 }

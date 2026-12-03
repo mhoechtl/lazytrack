@@ -317,6 +317,80 @@ pub fn ensure_topic(ctx: &mut Ctx, name: &str) -> Result<Topic, Error> {
     })
 }
 
+/// Outcome of a topic rename.
+pub enum Renamed {
+    Renamed {
+        from: String,
+        to: Topic,
+    },
+    /// `from` was archived and its history now belongs to `into`.
+    Merged {
+        from: String,
+        into: Topic,
+    },
+    /// Another topic already has the name; nothing changed. Ask, then call again
+    /// with a merge.
+    Conflict {
+        into: Topic,
+    },
+}
+
+/// Moves every reference of one topic to another inside the caller's transaction.
+/// Supplied by `compose`, since the references live in other features' tables.
+pub type MergeFn<'a> = dyn Fn(&Connection, TopicId, TopicId) -> crate::core::error::Result<()> + 'a;
+
+/// The topic named exactly `name` (any case), archived ones included.
+pub fn find_topic(conn: &Connection, name: &str) -> Result<Topic, Error> {
+    let name = name.trim();
+    store::find_topic(conn, name)?.ok_or_else(|| Error::NoSuchTopic(name.to_owned()))
+}
+
+/// Rename topic `id` to `new`. History follows the id. When another topic (active or
+/// archived) has that name, `merge: None` reports the conflict; with a merge every
+/// reference moves to it, it takes `new` as typed and is active, and `id` is archived.
+pub fn rename(
+    ctx: &mut Ctx,
+    id: TopicId,
+    new: &str,
+    merge: Option<&MergeFn<'_>>,
+) -> Result<Renamed, Error> {
+    let new = new.trim();
+    if new.is_empty() {
+        return Err(Error::EmptyName);
+    }
+    let tx = ctx.db.conn_mut().transaction()?;
+    let from = load(&tx, id)?.name;
+    let out = match (store::name_taken(&tx, new, id)?, merge) {
+        (None, _) => {
+            store::rename_topic(&tx, id, new)?;
+            Renamed::Renamed {
+                from,
+                to: Topic {
+                    id,
+                    name: new.to_owned(),
+                },
+            }
+        }
+        (Some(into), None) => return Ok(Renamed::Conflict { into }),
+        (Some(into), Some(merge)) => {
+            store::move_events(&tx, id, into.id)?;
+            merge(&tx, id, into.id)?;
+            store::set_active(&tx, id, false)?;
+            store::rename_topic(&tx, into.id, new)?;
+            store::set_active(&tx, into.id, true)?;
+            Renamed::Merged {
+                from,
+                into: Topic {
+                    id: into.id,
+                    name: new.to_owned(),
+                },
+            }
+        }
+    };
+    tx.commit()?;
+    Ok(out)
+}
+
 /// All notes, oldest first.
 pub fn notes(conn: &Connection) -> Result<Vec<Note>, Error> {
     Ok(store::notes(conn)?)
@@ -630,5 +704,64 @@ mod tests {
         let a = t.topics.iter().find(|t| t.name == "a").unwrap().id;
         let b = t.topics.iter().find(|t| t.name == "b").unwrap().id;
         assert_eq!(t.recent, vec![a, b]);
+    }
+
+    fn names(ctx: &Ctx) -> Vec<(String, bool)> {
+        store::topic_index(ctx.db.conn())
+            .unwrap()
+            .into_iter()
+            .map(|(_, n, a)| (n, a))
+            .collect()
+    }
+
+    #[test]
+    fn rename_and_case_only_rename_keep_the_id() {
+        let mut ctx = ctx_at(0);
+        let Started::New(t) = start(&mut ctx, Some("acme")).unwrap() else {
+            panic!()
+        };
+        assert!(matches!(
+            rename(&mut ctx, t.id, "Acme", None).unwrap(),
+            Renamed::Renamed { .. }
+        ));
+        assert!(matches!(
+            rename(&mut ctx, t.id, " Acme Corp ", None).unwrap(),
+            Renamed::Renamed { .. }
+        ));
+        assert_eq!(names(&ctx), [("Acme Corp".to_owned(), true)]);
+        let Some(Status::Running { topic, .. }) = status(&ctx).unwrap() else {
+            panic!()
+        };
+        assert_eq!(topic.name, "Acme Corp");
+        assert!(matches!(
+            rename(&mut ctx, t.id, "  ", None),
+            Err(Error::EmptyName)
+        ));
+    }
+
+    /// The merged-away name stays in the unique index: typing it again reactivates
+    /// the archived topic instead of failing (D21).
+    #[test]
+    fn merge_into_archived_reactivates_and_old_name_is_reusable() {
+        let mut ctx = ctx_at(0);
+        let a = ensure_topic(&mut ctx, "a").unwrap();
+        let b = ensure_topic(&mut ctx, "b").unwrap();
+        store::set_active(ctx.db.conn(), b.id, false).unwrap();
+        assert!(matches!(
+            rename(&mut ctx, a.id, "B", None).unwrap(),
+            Renamed::Conflict { .. }
+        ));
+        assert_eq!(
+            names(&ctx),
+            [("a".to_owned(), true), ("b".to_owned(), false)]
+        );
+        let no_refs = |_: &Connection, _: TopicId, _: TopicId| Ok(());
+        rename(&mut ctx, a.id, "B", Some(&no_refs)).unwrap();
+        assert_eq!(
+            names(&ctx),
+            [("a".to_owned(), false), ("B".to_owned(), true)]
+        );
+        assert_eq!(ensure_topic(&mut ctx, "A").unwrap().id, a.id);
+        assert_eq!(names(&ctx)[0], ("a".to_owned(), true));
     }
 }

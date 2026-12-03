@@ -121,6 +121,15 @@ pub fn upsert_topic_rule(
     )?)
 }
 
+/// Point every rule of topic `from` at `to`.
+pub fn move_topic(conn: &Connection, from: i64, to: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE rules SET topic_id = ?2 WHERE topic_id = ?1",
+        params![from, to],
+    )?;
+    Ok(())
+}
+
 pub fn record_hits(conn: &Connection, ids: &[i64], now_ms: i64) -> Result<()> {
     let mut st =
         conn.prepare("UPDATE rules SET hits = hits + 1, last_hit_ts = ?2 WHERE id = ?1")?;

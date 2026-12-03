@@ -1,5 +1,7 @@
 //! Edit use cases. Each edit is one batch of override rows sharing one `batches` id.
 
+use rusqlite::Connection;
+
 use super::logic::{apply_overrides, closed};
 use super::model::{Action, Error, Span};
 use super::store;
@@ -82,6 +84,12 @@ pub fn drop_agent(ctx: &mut Ctx, start: Instant, end: Instant) -> Result<(), Err
 /// Every stored override, oldest batch first.
 pub fn overrides(ctx: &Ctx) -> Result<Vec<super::model::Override>, Error> {
     Ok(store::all(ctx.db.conn())?)
+}
+
+/// Topic merge: point every override of `from` at `to`. Batches are kept, so undo
+/// still removes a moved override with the rest of its edit.
+pub fn move_topic(conn: &Connection, from: TopicId, to: TopicId) -> crate::core::error::Result<()> {
+    store::move_topic(conn, from, to)
 }
 
 /// Extend `span` over the gap and `next`.

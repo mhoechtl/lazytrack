@@ -47,12 +47,63 @@ pub fn topic(conn: &Connection, id: TopicId) -> Result<Option<Topic>> {
         .optional()?)
 }
 
+/// The topic named `name` (any case), active or not. Compares with SQLite `lower`,
+/// the same function as the unique index `topics_name`.
+pub fn find_topic(conn: &Connection, name: &str) -> Result<Option<Topic>> {
+    Ok(conn
+        .query_row(
+            "SELECT id, name FROM topics WHERE lower(name) = lower(?1)",
+            [name],
+            topic_row,
+        )
+        .optional()?)
+}
+
+/// Another topic than `id` whose name equals `name` in the unique index's sense.
+pub fn name_taken(conn: &Connection, name: &str, id: TopicId) -> Result<Option<Topic>> {
+    Ok(conn
+        .query_row(
+            "SELECT id, name FROM topics WHERE lower(name) = lower(?1) AND id <> ?2",
+            (name, id.0),
+            topic_row,
+        )
+        .optional()?)
+}
+
+/// Create the topic, or reactivate an archived one of the same name: inserting
+/// would collide with it in the unique index.
 pub fn insert_topic(conn: &Connection, name: &str, now: jiff::Timestamp) -> Result<TopicId> {
+    if let Some(t) = find_topic(conn, name)? {
+        set_active(conn, t.id, true)?;
+        return Ok(t.id);
+    }
     conn.execute(
         "INSERT INTO topics(name, created_at_ts) VALUES (?1, ?2)",
         (name, now.as_millisecond()),
     )?;
     Ok(TopicId(conn.last_insert_rowid()))
+}
+
+pub fn rename_topic(conn: &Connection, id: TopicId, name: &str) -> Result<()> {
+    conn.execute("UPDATE topics SET name = ?1 WHERE id = ?2", (name, id.0))?;
+    Ok(())
+}
+
+pub fn set_active(conn: &Connection, id: TopicId, active: bool) -> Result<()> {
+    conn.execute(
+        "UPDATE topics SET active = ?1 WHERE id = ?2",
+        (active, id.0),
+    )?;
+    Ok(())
+}
+
+/// Point every timer event of `from` at `to`.
+pub fn move_events(conn: &Connection, from: TopicId, to: TopicId) -> Result<()> {
+    conn.execute(
+        "UPDATE manual_events SET topic_id = ?2 WHERE topic_id = ?1",
+        (from.0, to.0),
+    )?;
+    Ok(())
 }
 
 /// Store one timer event at `at`; `now` is when the user entered it.

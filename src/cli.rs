@@ -54,6 +54,11 @@ pub enum Command {
         #[command(subcommand)]
         command: RulesCommand,
     },
+    /// Manage topics.
+    Topic {
+        #[command(subcommand)]
+        command: TopicCommand,
+    },
     /// Append stdin JSON to the spool (for hooks). Silent, always exits 0.
     Event {
         /// Spool name: letters, digits, `_` or `-`.
@@ -69,6 +74,18 @@ pub enum Command {
 pub enum RulesCommand {
     /// Edit all rules as TOML in `$EDITOR`; shows the changes before saving.
     Edit,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TopicCommand {
+    /// Rename a topic everywhere, past and future. If NEW already exists, offers to
+    /// merge OLD into it. Quote names with spaces: `topic rename "acme corp" Acme`.
+    Rename {
+        /// Current name, any case.
+        old: String,
+        /// New name. Changing only the case is fine.
+        new: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]

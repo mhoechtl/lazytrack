@@ -246,3 +246,53 @@ fn hook_on_prerelease_db_is_quiet() {
     assert_eq!(std::fs::read(&db).unwrap(), before);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+fn run_with_stdin(dir: &std::path::Path, args: &[&str], stdin: &str) -> Output {
+    use std::io::Write;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lazytrack"))
+        .args(args)
+        .env("HOME", dir)
+        .env("XDG_DATA_HOME", dir.join("data"))
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("XDG_STATE_HOME", dir.join("state"))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+/// Ticket 26: rename shows in the report; a name taken by another topic merges only
+/// after `y`.
+#[test]
+fn topic_rename_and_merge_on_yes() {
+    let dir = fresh_dir("rename");
+    // Blocks need whole seconds to show up in a report.
+    let wait = || std::thread::sleep(std::time::Duration::from_millis(1100));
+    run(&dir, &["start", "acme"]);
+    wait();
+    run(&dir, &["start", "b"]);
+    wait();
+    run(&dir, &["stop"]);
+    let out = run(&dir, &["topic", "rename", "acme", "Acme Corp"]);
+    assert!(out.status.success());
+    let report = |dir| {
+        String::from_utf8_lossy(&run(dir, &["report", "--format", "csv"]).stdout).into_owned()
+    };
+    let r = report(&dir);
+    assert!(r.contains(",Acme Corp,") && r.contains(",b,"), "{r}");
+    let out = run_with_stdin(&dir, &["topic", "rename", "b", "acme corp"], "\n");
+    assert!(out.status.success());
+    assert_eq!(report(&dir), r);
+    run_with_stdin(&dir, &["topic", "rename", "b", "acme corp"], "y\n");
+    let r = report(&dir);
+    assert!(r.contains(",acme corp,") && !r.contains(",b,"), "{r}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

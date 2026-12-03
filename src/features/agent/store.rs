@@ -169,6 +169,18 @@ pub fn set_manual_topic(
     Ok(())
 }
 
+/// Point every session and manual pick of topic `from` at `to`. Sessions are
+/// rebuilt on ingest, but stay stale until then: keep the session update.
+pub fn move_topic(conn: &Connection, from: i64, to: i64) -> Result<()> {
+    for sql in [
+        "UPDATE agent_sessions SET topic_id = ?2 WHERE topic_id = ?1",
+        "UPDATE agent_session_topics SET topic_id = ?2 WHERE topic_id = ?1",
+    ] {
+        conn.execute(sql, params![from, to])?;
+    }
+    Ok(())
+}
+
 /// `(cwd, git_remote, private)` of a session.
 pub fn place(
     conn: &Connection,
