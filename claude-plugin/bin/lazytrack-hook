@@ -1,0 +1,33 @@
+#!/bin/sh
+# Claude Code hook: forwards the hook JSON on stdin to `lazytrack event claude`.
+# Usage: lazytrack-hook <HookEventName>
+# Always exits 0 and prints nothing to stderr: exit 2 would block the user's prompt
+# (roadmap D7), and SessionStart stdout would land in Claude's context.
+
+PATH="${PATH:+$PATH:}/usr/bin:/bin"
+state="${XDG_STATE_HOME:-$HOME/.local/state}/lazytrack"
+. "${0%/*}/lazytrack-find.sh"
+
+if bin=$(lazytrack_find); then
+    "$bin" event claude --hook-version 1 >/dev/null 2>&1
+    if [ $? -ne 0 ]; then
+        # Too old for this plugin, or broken; `lazytrack status` reports it.
+        mkdir -p "$state" 2>/dev/null
+        date +%s >"$state/hook-failed" 2>/dev/null
+    fi
+    exit 0
+fi
+
+cat >/dev/null 2>/dev/null
+mkdir -p "$state" 2>/dev/null
+# First miss in the content, last miss in the mtime.
+[ -e "$state/hook-missing" ] || date +%s >"$state/hook-missing" 2>/dev/null
+touch "$state/hook-missing" 2>/dev/null
+if [ "${1:-}" = SessionStart ]; then
+    today=$(date +%F)
+    if [ "$(cat "$state/hook-notice-day" 2>/dev/null)" != "$today" ]; then
+        printf '%s\n' "$today" >"$state/hook-notice-day" 2>/dev/null
+        printf '%s\n' '{"systemMessage":"lazytrack not found: Claude sessions are not tracked. Install: https://github.com/mhoechtl/lazytrack#install"}'
+    fi
+fi
+exit 0

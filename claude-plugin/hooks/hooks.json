@@ -5,7 +5,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "lazytrack event claude >/dev/null 2>&1 || true",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/lazytrack-hook SessionStart",
             "timeout": 5
           }
         ]
@@ -16,7 +16,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "lazytrack event claude >/dev/null 2>&1 || true",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/lazytrack-hook UserPromptSubmit",
             "timeout": 5
           }
         ]
@@ -27,7 +27,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "lazytrack event claude >/dev/null 2>&1 || true",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/lazytrack-hook Stop",
             "timeout": 5
           }
         ]
@@ -38,7 +38,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "lazytrack event claude >/dev/null 2>&1 || true",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/lazytrack-hook SubagentStop",
             "timeout": 5
           }
         ]
@@ -49,7 +49,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "lazytrack event claude >/dev/null 2>&1 || true",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/lazytrack-hook SessionEnd",
             "timeout": 5
           }
         ]
