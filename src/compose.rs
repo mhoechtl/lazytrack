@@ -10,7 +10,8 @@ use crate::core::ctx::Ctx;
 use crate::core::db;
 use crate::core::error::Result;
 use crate::core::time::{Day, Instant, day_of};
-use crate::features::claude::{self, Assignment, Rules, SessionFacts};
+use crate::features::agent::{self, Assignment, Rules, SessionFacts};
+use crate::features::claude;
 use crate::features::matching::{self, Matcher, Subject};
 use crate::features::spool::SpoolLine;
 use crate::features::tracking::Slot;
@@ -155,17 +156,18 @@ pub fn attribution_inputs(
             Slot::Break => input.breaks.push((a, b)),
         }
     }
-    let turns = claude::service::turns_for_attribution(
+    let turns = agent::service::turns_for_attribution(
         ctx.db.conn(),
         from.as_millisecond(),
         to.as_millisecond(),
     )?;
-    for (session_id, topic, s, e) in turns {
+    for (agent, session_id, topic, s, e) in turns {
         if let Some((start, end)) = clip(s, e, from, to) {
             input.turns.push(attribution::AgentTurn {
                 start,
                 end,
                 topic,
+                agent: agent.as_str().to_owned(),
                 session_id,
             });
         }

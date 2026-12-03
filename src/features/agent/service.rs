@@ -1,0 +1,79 @@
+//! Agent use cases shared by every adapter: manual topic picks, attribution input and
+//! the Today lane.
+
+use rusqlite::Connection;
+
+use super::logic;
+use super::model::{Agent, LaneRow};
+use super::store;
+use crate::core::ctx::Ctx;
+use crate::core::error::Result;
+use crate::core::time::{Day, Instant};
+
+/// Pick a topic for one session by hand. Beats any rule and survives rebuilds.
+pub fn assign(
+    conn: &Connection,
+    agent: Agent,
+    session_id: &str,
+    topic_id: i64,
+    now_ms: i64,
+) -> Result<()> {
+    store::set_manual_topic(conn, agent, session_id, topic_id, now_ms)
+}
+
+/// `(cwd, git_remote, private)` of a session, for a repo rule.
+pub fn place(
+    conn: &Connection,
+    agent: Agent,
+    session_id: &str,
+) -> Result<Option<(String, Option<String>, bool)>> {
+    store::place(conn, agent, session_id)
+}
+
+/// `(agent, session_id, topic_id, start, end)` of one turn.
+pub type TurnSpan = (Agent, String, Option<i64>, Instant, Instant);
+
+/// Turns overlapping `[from_ms, to_ms)` for attribution: session id, topic, start,
+/// end. No title or cwd leaves this feature.
+pub fn turns_for_attribution(conn: &Connection, from_ms: i64, to_ms: i64) -> Result<Vec<TurnSpan>> {
+    let mut out = Vec::new();
+    for &agent in Agent::ALL {
+        out.extend(
+            store::turns_between(conn, agent, from_ms, to_ms)?
+                .into_iter()
+                .map(|t| (t.agent, t.session_id, t.topic_id, t.turn.start, t.turn.end)),
+        );
+    }
+    out.sort_by_key(|t| t.3.utc);
+    Ok(out)
+}
+
+/// Lane rows for `day`, using the day cutoff and the current offset.
+pub fn day(
+    ctx: &Ctx,
+    day: Day,
+    topic_name: &dyn Fn(i64) -> Option<String>,
+) -> Result<Vec<LaneRow>> {
+    let offset = ctx.clock.now().offset;
+    let start = offset.to_timestamp(day.0.to_datetime(ctx.config.day_cutoff.0))?;
+    let end = offset.to_timestamp(
+        day.0
+            .tomorrow()
+            .map_err(crate::core::error::Error::Time)?
+            .to_datetime(ctx.config.day_cutoff.0),
+    )?;
+    let mut turns = Vec::new();
+    for &agent in Agent::ALL {
+        turns.extend(store::turns_between(
+            ctx.db.conn(),
+            agent,
+            start.as_millisecond(),
+            end.as_millisecond(),
+        )?);
+    }
+    let mut rows = logic::lane_rows(&turns, start, end);
+    for r in &mut rows {
+        r.topic = r.topic_id.and_then(topic_name);
+    }
+    Ok(rows)
+}

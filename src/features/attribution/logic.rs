@@ -170,7 +170,7 @@ pub fn allocate(
         let mut bg: BTreeMap<TopicKey, Vec<String>> = BTreeMap::new();
         for t in turns.iter().filter(|t| covers(t.start, t.end, a, b)) {
             let ids = bg.entry(t.topic).or_default();
-            let ev = format!("claude:{}", t.session_id);
+            let ev = format!("agent:{}:{}", t.agent, t.session_id);
             if !ids.contains(&ev) {
                 ids.push(ev);
             }
@@ -280,6 +280,7 @@ mod tests {
             start: i(s),
             end: i(e),
             topic,
+            agent: "claude".to_owned(),
             session_id: id.to_owned(),
         }
     }
@@ -339,7 +340,7 @@ mod tests {
         );
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].share_seconds, 1800);
-        assert_eq!(got[0].evidence, "timer,claude:s1");
+        assert_eq!(got[0].evidence, "timer,agent:claude:s1");
     }
 
     #[test]

@@ -66,6 +66,7 @@ mod tests {
                 start: i(t),
                 end: i(t + 600),
                 topic: None,
+                agent: "claude".to_owned(),
                 session_id: "s".to_owned(),
             }],
             ..Inputs::default()

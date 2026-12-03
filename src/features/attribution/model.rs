@@ -13,12 +13,13 @@ pub struct Interval {
     pub topic: i64,
 }
 
-/// Background time: one Claude turn. `session_id` is opaque; no title or cwd.
+/// Background time: one agent turn. `agent` and `session_id` are opaque; no title or cwd.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentTurn {
     pub start: Instant,
     pub end: Instant,
     pub topic: TopicKey,
+    pub agent: String,
     pub session_id: String,
 }
 
@@ -69,7 +70,7 @@ pub struct Allocation {
     pub share_seconds: i64,
     /// No foreground claimant in this slice.
     pub agent_only: bool,
-    /// `timer`, `override` and/or `claude:<session_id>`, joined with `,`.
+    /// `timer`, `override` and/or `agent:<agent>:<session_id>`, joined with `,`.
     pub evidence: String,
 }
 

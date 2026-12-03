@@ -16,7 +16,8 @@ src/
     error.rs
   features/
     tracking/        # manual timer, breaks, notes
-    claude/          # hook event, turns, sessions, titles
+    agent/           # agent sessions and turns, topic picks, Today lane (generic)
+    claude/          # Claude Code adapter: hook input, transcript tail, ingest
     spool/           # JSONL append + offset-tracked reader
     watch/           # Hyprland socket2, idle, lock, sleep, heartbeat
     matching/        # rules, priority, privacy flags

@@ -13,8 +13,8 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use crate::compose;
 use crate::core::ctx::Ctx;
 use crate::core::time::day_of;
+use crate::features::agent;
 use crate::features::attribution;
-use crate::features::claude;
 use crate::features::matching;
 use crate::features::report;
 use crate::features::review;
@@ -42,7 +42,7 @@ impl Drop for Restore {
 struct App {
     tab: usize,
     today: State,
-    lane: claude::view::State,
+    lane: agent::view::State,
     week: report::view::State,
     help: bool,
 }
@@ -55,7 +55,7 @@ pub fn run(ctx: &mut Ctx) -> Result<(), Box<dyn std::error::Error>> {
     let mut app = App {
         tab: TODAY,
         today: State::new(),
-        lane: claude::view::State::default(),
+        lane: agent::view::State::default(),
         week: report::view::State::default(),
         help: false,
     };
@@ -106,13 +106,13 @@ pub fn run(ctx: &mut Ctx) -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
         if app.lane.focused {
-            let effect = claude::view::update(&mut app.lane, claude::view::Msg::Key(key));
+            let effect = agent::view::update(&mut app.lane, agent::view::Msg::Key(key));
             if !matches!(
                 effect,
-                claude::view::Effect::None | claude::view::Effect::Blur
+                agent::view::Effect::None | agent::view::Effect::Blur
             ) {
                 let msg = run_lane_effect(ctx, effect);
-                claude::view::update(&mut app.lane, msg);
+                agent::view::update(&mut app.lane, msg);
                 reload(ctx, &mut app);
             }
             continue;
@@ -140,19 +140,31 @@ fn at_last_row(today: &State) -> bool {
     today.selected.is_none_or(|i| i + 1 >= len)
 }
 
-fn lane_effect(ctx: &mut Ctx, effect: claude::view::Effect) -> Result<String, String> {
+fn lane_effect(ctx: &mut Ctx, effect: agent::view::Effect) -> Result<String, String> {
     let err = |e: &dyn std::fmt::Display| e.to_string();
     let now = ctx.clock.now().utc;
     match effect {
-        claude::view::Effect::AssignSession { session_id, topic } => {
+        agent::view::Effect::AssignSession {
+            session: (agent, session_id),
+            topic,
+        } => {
             let t = service::ensure_topic(ctx, &topic).map_err(|e| err(&e))?;
-            claude::service::assign(ctx.db.conn(), &session_id, t.id.0, now.as_millisecond())
-                .map_err(|e| err(&e))?;
+            agent::service::assign(
+                ctx.db.conn(),
+                agent,
+                &session_id,
+                t.id.0,
+                now.as_millisecond(),
+            )
+            .map_err(|e| err(&e))?;
             Ok(format!("assigned to {} · r: always for this repo", t.name))
         }
-        claude::view::Effect::RuleForRepo { session_id, topic } => {
+        agent::view::Effect::RuleForRepo {
+            session: (agent, session_id),
+            topic,
+        } => {
             let t = service::ensure_topic(ctx, &topic).map_err(|e| err(&e))?;
-            let (cwd, remote, private) = claude::service::place(ctx.db.conn(), &session_id)
+            let (cwd, remote, private) = agent::service::place(ctx.db.conn(), agent, &session_id)
                 .map_err(|e| err(&e))?
                 .ok_or_else(|| "that session is gone".to_owned())?;
             if private || cwd.is_empty() {
@@ -176,10 +188,10 @@ fn lane_effect(ctx: &mut Ctx, effect: claude::view::Effect) -> Result<String, St
     }
 }
 
-fn run_lane_effect(ctx: &mut Ctx, effect: claude::view::Effect) -> claude::view::Msg {
+fn run_lane_effect(ctx: &mut Ctx, effect: agent::view::Effect) -> agent::view::Msg {
     match lane_effect(ctx, effect) {
-        Ok(m) => claude::view::Msg::Done(m),
-        Err(m) => claude::view::Msg::Failed(m),
+        Ok(m) => agent::view::Msg::Done(m),
+        Err(m) => agent::view::Msg::Failed(m),
     }
 }
 
@@ -221,7 +233,7 @@ fn reload(ctx: &mut Ctx, app: &mut App) {
                     .find(|x| x.id.0 == id)
                     .map(|x| x.name.clone())
             };
-            app.lane.rows = claude::service::day(ctx, day, &names).unwrap_or_default();
+            app.lane.rows = agent::service::day(ctx, day, &names).unwrap_or_default();
             app.lane.topics = t.topics.iter().map(|x| x.name.clone()).collect();
             app.lane.loaded();
             Msg::Loaded(t)
@@ -431,7 +443,7 @@ fn draw(frame: &mut Frame, app: &App) {
         let [rows, lane] =
             Layout::vertical([Constraint::Min(0), Constraint::Length(lane_h)]).areas(body);
         view::draw(&app.today, frame, rows);
-        claude::view::draw(&app.lane, frame, lane);
+        agent::view::draw(&app.lane, frame, lane);
         HINTS
     };
     let all: Vec<(&str, &str)> = view_hints.iter().chain(GLOBAL_HINTS).copied().collect();

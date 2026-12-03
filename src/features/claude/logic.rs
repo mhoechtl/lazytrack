@@ -2,10 +2,9 @@
 
 use serde_json::{Map, Value};
 
-use super::model::{
-    HookEvent, HookInput, HookKind, LaneRow, Session, StoredTurn, TranscriptTail, Turn, TurnSource,
-};
+use super::model::{HookEvent, HookInput, HookKind, TranscriptTail};
 use crate::core::time::Instant;
+use crate::features::agent::{Agent, Session, Turn, TurnSource};
 
 /// A turn without a `Stop` ends this long after its prompt at the latest. Long agent
 /// turns rarely run past an hour; anything longer is more likely a lost `Stop`.
@@ -230,6 +229,7 @@ pub fn summarize_session(
         .map_or_else(String::new, |e| e.cwd.clone());
     let active_ms: i64 = turns.iter().map(|t| ms(t.end) - ms(t.start)).sum();
     Some(Session {
+        agent: Agent::Claude,
         session_id: session_id.to_owned(),
         cwd,
         branch,
@@ -242,66 +242,6 @@ pub fn summarize_session(
         rule_id: None,
         redact_rule_id: events.iter().find_map(|e| e.redact_rule),
     })
-}
-
-fn basename(cwd: &str) -> String {
-    cwd.trim_end_matches('/')
-        .rsplit('/')
-        .next()
-        .filter(|s| !s.is_empty())
-        .unwrap_or(cwd)
-        .to_owned()
-}
-
-/// Lane rows for the window `[from, to)`: turns clipped to it, grouped by session in
-/// order of first turn.
-#[must_use]
-pub fn lane_rows(turns: &[StoredTurn], from: jiff::Timestamp, to: jiff::Timestamp) -> Vec<LaneRow> {
-    let mut rows: Vec<(String, LaneRow)> = Vec::new();
-    let mut sorted: Vec<&StoredTurn> = turns.iter().collect();
-    sorted.sort_by_key(|t| ms(t.turn.start));
-    for t in sorted {
-        let start = t.turn.start.utc.max(from);
-        let end = t.turn.end.utc.min(to);
-        if end <= start {
-            continue;
-        }
-        let span = (
-            Instant {
-                utc: start,
-                offset: t.turn.start.offset,
-            },
-            Instant {
-                utc: end,
-                offset: t.turn.end.offset,
-            },
-        );
-        let secs = (end.as_millisecond() - start.as_millisecond()) / 1000;
-        if let Some((_, row)) = rows.iter_mut().find(|(id, _)| *id == t.session_id) {
-            row.spans.push(span);
-            row.active_seconds += secs;
-        } else {
-            rows.push((
-                t.session_id.clone(),
-                LaneRow {
-                    session_id: t.session_id.clone(),
-                    label: if t.private {
-                        "private".to_owned()
-                    } else {
-                        t.title.clone().unwrap_or_else(|| basename(&t.cwd))
-                    },
-                    topic_id: t.topic_id,
-                    topic: None,
-                    by_rule: t.rule_id.is_some(),
-                    private: t.private,
-                    branch: t.branch.clone(),
-                    spans: vec![span],
-                    active_seconds: secs,
-                },
-            ));
-        }
-    }
-    rows.into_iter().map(|(_, r)| r).collect()
 }
 
 #[cfg(test)]
@@ -631,37 +571,5 @@ mod tests {
         assert_eq!(s.active_seconds, 120);
         assert_eq!(ms(s.started_at), T0);
         assert_eq!(ms(s.ended_at), T0 + 64 * MIN);
-    }
-
-    #[test]
-    fn session_crossing_midnight_shows_on_both_days() {
-        let midnight: jiff::Timestamp = "2027-01-16T00:00:00Z".parse().unwrap();
-        let m = midnight.as_millisecond();
-        let evs = [
-            ev(m - 10 * MIN, HookKind::Prompt),
-            ev(m + 20 * MIN, HookKind::Stop),
-        ];
-        let turns = derive_turns(&evs, ts(m + 30 * MIN));
-        assert_eq!(turns.len(), 1);
-        let stored: Vec<StoredTurn> = turns
-            .iter()
-            .map(|t| StoredTurn {
-                session_id: "s".to_owned(),
-                cwd: "/w/proj/".to_owned(),
-                branch: None,
-                title: None,
-                topic_id: None,
-                rule_id: None,
-                private: false,
-                turn: *t,
-            })
-            .collect();
-        let day = 24 * 60 * MIN;
-        let first = lane_rows(&stored, ts(m - day), midnight);
-        let second = lane_rows(&stored, midnight, ts(m + day));
-        assert_eq!(first[0].active_seconds, 600);
-        assert_eq!(second[0].active_seconds, 1200);
-        assert_eq!(first[0].label, "proj");
-        assert_eq!(ms(second[0].spans[0].0), m);
     }
 }

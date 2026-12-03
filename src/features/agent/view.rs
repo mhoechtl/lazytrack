@@ -1,4 +1,4 @@
-//! Claude lane under the Today view: one line per session. `a` picks a topic for a
+//! Agent lane under the Today view: one line per session. `a` picks a topic for a
 //! session, then `r` makes it a rule for the repo.
 
 use crossterm::event::{KeyCode, KeyEvent};
@@ -8,7 +8,10 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use super::model::LaneRow;
+use super::model::{Agent, LaneRow};
+
+/// A session is named by its agent and the agent's session id.
+pub type SessionKey = (Agent, String);
 use crate::core::time::Instant;
 
 /// Most session lines shown; the rest are summarised in the header.
@@ -20,7 +23,7 @@ pub enum Mode {
     #[default]
     Normal,
     /// Typing a topic name for the selected session.
-    Assign { session_id: String, input: String },
+    Assign { session: SessionKey, input: String },
 }
 
 #[derive(Debug, Default)]
@@ -33,7 +36,7 @@ pub struct State {
     pub selected: usize,
     pub mode: Mode,
     /// Session and topic just assigned; `r` turns it into a repo rule.
-    pub offer: Option<(String, String)>,
+    pub offer: Option<(SessionKey, String)>,
     pub message: Option<String>,
 }
 
@@ -44,12 +47,12 @@ pub enum Effect {
     Blur,
     /// Pick this topic (exact name, or new) for one session.
     AssignSession {
-        session_id: String,
+        session: SessionKey,
         topic: String,
     },
     /// Always use this topic for the session's repo.
     RuleForRepo {
-        session_id: String,
+        session: SessionKey,
         topic: String,
     },
 }
@@ -110,16 +113,13 @@ pub fn update(state: &mut State, msg: Msg) -> Effect {
 fn on_key(state: &mut State, key: KeyEvent) -> Effect {
     let offer = state.offer.take();
     match std::mem::take(&mut state.mode) {
-        Mode::Assign {
-            session_id,
-            mut input,
-        } => match key.code {
+        Mode::Assign { session, mut input } => match key.code {
             KeyCode::Esc => Effect::None,
             KeyCode::Enter if input.trim().is_empty() => Effect::None,
             KeyCode::Enter => {
                 let topic = input.trim().to_owned();
-                state.offer = Some((session_id.clone(), topic.clone()));
-                Effect::AssignSession { session_id, topic }
+                state.offer = Some((session.clone(), topic.clone()));
+                Effect::AssignSession { session, topic }
             }
             KeyCode::Tab => {
                 let typed = input.trim().to_lowercase();
@@ -130,21 +130,21 @@ fn on_key(state: &mut State, key: KeyEvent) -> Effect {
                 {
                     input.clone_from(t);
                 }
-                state.mode = Mode::Assign { session_id, input };
+                state.mode = Mode::Assign { session, input };
                 Effect::None
             }
             KeyCode::Backspace => {
                 input.pop();
-                state.mode = Mode::Assign { session_id, input };
+                state.mode = Mode::Assign { session, input };
                 Effect::None
             }
             KeyCode::Char(c) => {
                 input.push(c);
-                state.mode = Mode::Assign { session_id, input };
+                state.mode = Mode::Assign { session, input };
                 Effect::None
             }
             _ => {
-                state.mode = Mode::Assign { session_id, input };
+                state.mode = Mode::Assign { session, input };
                 Effect::None
             }
         },
@@ -168,20 +168,19 @@ fn on_key(state: &mut State, key: KeyEvent) -> Effect {
             KeyCode::Char('a') => {
                 if let Some(r) = state.rows.get(state.selected) {
                     state.mode = Mode::Assign {
-                        session_id: r.session_id.clone(),
+                        session: (r.agent, r.session_id.clone()),
                         input: String::new(),
                     };
                 }
                 Effect::None
             }
             KeyCode::Char('r') => match offer {
-                Some((session_id, topic))
-                    if state
-                        .rows
-                        .iter()
-                        .any(|r| r.session_id == session_id && !r.private) =>
+                Some((session, topic))
+                    if state.rows.iter().any(|r| {
+                        r.agent == session.0 && r.session_id == session.1 && !r.private
+                    }) =>
                 {
-                    Effect::RuleForRepo { session_id, topic }
+                    Effect::RuleForRepo { session, topic }
                 }
                 _ => Effect::None,
             },

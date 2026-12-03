@@ -1,5 +1,5 @@
-//! Transcript tail reads, git lookups, redaction, ingest after the spool drain, topic
-//! assignment and the Today lane.
+//! Transcript tail reads, git lookups, redaction, and ingest of claude events into agent
+//! sessions after the spool drain.
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
@@ -13,11 +13,13 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::logic;
-use super::model::{HookEvent, HookKind, LaneRow, Rules, SessionFacts, TranscriptTail};
-use super::store::{self, EventRow};
-use crate::core::ctx::Ctx;
+use super::model::{HookEvent, HookKind, TranscriptTail};
 use crate::core::error::Result;
-use crate::core::time::{Day, Instant};
+use crate::features::agent::store::{self, EventRow};
+use crate::features::agent::{Agent, Rules, SessionFacts};
+
+/// This adapter's agent.
+const AGENT: Agent = Agent::Claude;
 
 /// Bytes read from the end of a transcript at `Stop`. A turn's `turn_duration` line is
 /// near the end; large tool outputs between it and the title lines fit well within this.
@@ -178,8 +180,8 @@ fn ingest_with(
     git: &Git<'_>,
 ) -> Result<IngestStats> {
     let tx = conn.transaction()?;
-    let mark = store::get_watermark(&tx)?;
-    let new = store::events_after(&tx, mark)?;
+    let mark = store::get_watermark(&tx, AGENT)?;
+    let new = store::events_after(&tx, AGENT, mark)?;
     let mut stats = IngestStats::default();
     let mut touched: BTreeSet<String> = BTreeSet::new();
     let mut last = mark;
@@ -195,7 +197,7 @@ fn ingest_with(
     // A turn left open (no `Stop`) is emitted only once its cap passes, with no new
     // event to trigger it, so recent sessions are rebuilt too.
     let since = now.as_millisecond() - 2 * logic::TURN_CAP_MS;
-    let recent: BTreeSet<String> = store::sessions_ended_since(&tx, since)?
+    let recent: BTreeSet<String> = store::sessions_ended_since(&tx, AGENT, since)?
         .into_iter()
         .filter(|id| !touched.contains(id))
         .collect();
@@ -205,7 +207,7 @@ fn ingest_with(
     for id in &recent {
         rebuild(&tx, id, now, rules, git, false, &mut stats)?;
     }
-    store::set_watermark(&tx, last)?;
+    store::set_watermark(&tx, AGENT, last)?;
     tx.commit()?;
     Ok(stats)
 }
@@ -232,7 +234,7 @@ fn reassign_with(
     git: &Git<'_>,
 ) -> Result<IngestStats> {
     let mut stats = IngestStats::default();
-    for id in store::all_session_ids(conn)? {
+    for id in store::all_session_ids(conn, AGENT)? {
         rebuild(conn, &id, now, rules, git, false, &mut stats)?;
     }
     Ok(stats)
@@ -250,7 +252,7 @@ fn rebuild(
     fresh: bool,
     stats: &mut IngestStats,
 ) -> Result<()> {
-    let rows = store::session_events(conn, id)?;
+    let rows = store::session_events(conn, AGENT, id)?;
     let parsed: Vec<(&EventRow, HookEvent)> = rows
         .iter()
         .filter_map(|r| parse(r).map(|(_, e)| (r, e)))
@@ -265,7 +267,7 @@ fn rebuild(
     let title = events.iter().rev().find_map(|e| e.title.as_deref());
     let remote = match cwd.and_then(git.remote_of) {
         Some(r) => Some(r),
-        None => store::stored_remote(conn, id)?,
+        None => store::stored_remote(conn, AGENT, id)?,
     };
     let facts = SessionFacts {
         cwd: cwd.unwrap_or(""),
@@ -280,9 +282,9 @@ fn rebuild(
         Some(_) => None,
         None if fresh => match cwd.and_then(git.branch_of) {
             Some(b) => Some(b),
-            None => store::stored_branch(conn, id)?,
+            None => store::stored_branch(conn, AGENT, id)?,
         },
-        None => match store::stored_branch(conn, id)? {
+        None => match store::stored_branch(conn, AGENT, id)? {
             Some(b) => Some(b),
             None => cwd.and_then(git.branch_of),
         },
@@ -291,14 +293,14 @@ fn rebuild(
     let Some(mut s) = logic::summarize_session(id, &events, &turns, branch) else {
         return Ok(());
     };
-    let manual = store::manual_topic(conn, id)?;
+    let manual = store::manual_topic(conn, AGENT, id)?;
     if let Some(rule) = redact {
         // Events stored before the session became private lose their text too.
         for (row, e) in &parsed {
             if e.redact_rule.is_none()
                 && let Ok(Value::Object(m)) = serde_json::from_str::<Value>(&row.data_json)
             {
-                store::rewrite_redacted(conn, row.id, &logic::redact_data(&m, rule))?;
+                store::rewrite_redacted(conn, AGENT, row.id, &logic::redact_data(&m, rule))?;
             }
         }
         s.cwd = String::new();
@@ -324,7 +326,7 @@ fn rebuild(
         }
     }
     // A hit is a rule newly assigning the session, not every rebuild of it.
-    if s.rule_id.is_some() && s.rule_id != store::stored_rule(conn, id)? {
+    if s.rule_id.is_some() && s.rule_id != store::stored_rule(conn, AGENT, id)? {
         stats.hit_rules.extend(s.rule_id);
     }
     store::replace_session(conn, &s, &turns)?;
@@ -339,9 +341,9 @@ fn rebuild(
 pub fn scrub(conn: &Connection, rules: &Rules<'_>) -> Result<usize> {
     let remote_of = cached(&git_remote);
     let mut sessions = BTreeSet::new();
-    for row in store::unredacted_events(conn)? {
+    for row in store::unredacted_events(conn, AGENT)? {
         if let Some(json) = redact_event(&row.data_json, rules, &remote_of) {
-            store::rewrite_redacted(conn, row.id, &json)?;
+            store::rewrite_redacted(conn, AGENT, row.id, &json)?;
             if let Some((id, _)) = parse(&row) {
                 sessions.insert(id);
             }
@@ -350,58 +352,11 @@ pub fn scrub(conn: &Connection, rules: &Rules<'_>) -> Result<usize> {
     Ok(sessions.len())
 }
 
-/// Pick a topic for one session by hand. Beats any rule and survives rebuilds.
-pub fn assign(conn: &Connection, session_id: &str, topic_id: i64, now_ms: i64) -> Result<()> {
-    store::set_manual_topic(conn, session_id, topic_id, now_ms)
-}
-
-/// `(cwd, git_remote, private)` of a session, for a repo rule.
-pub fn place(
-    conn: &Connection,
-    session_id: &str,
-) -> Result<Option<(String, Option<String>, bool)>> {
-    store::place(conn, session_id)
-}
-
-/// `(session_id, topic_id, start, end)` of one turn.
-pub type TurnSpan = (String, Option<i64>, Instant, Instant);
-
-/// Turns overlapping `[from_ms, to_ms)` for attribution: session id, topic, start,
-/// end. No title or cwd leaves this feature.
-pub fn turns_for_attribution(conn: &Connection, from_ms: i64, to_ms: i64) -> Result<Vec<TurnSpan>> {
-    Ok(store::turns_between(conn, from_ms, to_ms)?
-        .into_iter()
-        .map(|t| (t.session_id, t.topic_id, t.turn.start, t.turn.end))
-        .collect())
-}
-
-/// Lane rows for `day`, using the day cutoff and the current offset.
-pub fn day(
-    ctx: &Ctx,
-    day: Day,
-    topic_name: &dyn Fn(i64) -> Option<String>,
-) -> Result<Vec<LaneRow>> {
-    let offset = ctx.clock.now().offset;
-    let start = offset.to_timestamp(day.0.to_datetime(ctx.config.day_cutoff.0))?;
-    let end = offset.to_timestamp(
-        day.0
-            .tomorrow()
-            .map_err(crate::core::error::Error::Time)?
-            .to_datetime(ctx.config.day_cutoff.0),
-    )?;
-    let turns = store::turns_between(ctx.db.conn(), start.as_millisecond(), end.as_millisecond())?;
-    let mut rows = logic::lane_rows(&turns, start, end);
-    for r in &mut rows {
-        r.topic = r.topic_id.and_then(topic_name);
-    }
-    Ok(rows)
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use crate::features::claude::model::Assignment;
+    use crate::features::agent::Assignment;
 
     const T0: i64 = 1_800_000_000_000;
     const MIN: i64 = 60_000;
@@ -519,8 +474,8 @@ mod tests {
         );
         let s = session(&c);
         assert_eq!((s.3, s.4), (Some(1), Some(4)));
-        assign(&c, "s", 2, T0).unwrap();
-        store::set_watermark(&c, 0).unwrap();
+        crate::features::agent::service::assign(&c, AGENT, "s", 2, T0).unwrap();
+        store::set_watermark(&c, AGENT, 0).unwrap();
         ingest_with(&mut c, now(), &rules(), &git(None)).unwrap();
         let s = session(&c);
         assert_eq!((s.3, s.4), (Some(2), None), "manual pick beats the rule");
@@ -692,10 +647,10 @@ mod tests {
         let want = vec![(T0 + 29_000, T0 + 59_000, "transcript".to_owned())];
         assert_eq!(rows(&c), want);
         // Watermark advanced; a rerun and a forced full rebuild give the same rows.
-        assert_eq!(store::get_watermark(&c).unwrap(), 3);
+        assert_eq!(store::get_watermark(&c, AGENT).unwrap(), 3);
         ingest_with(&mut c, now(), &Rules::none(), &git(None)).unwrap();
         assert_eq!(rows(&c), want);
-        store::set_watermark(&c, 0).unwrap();
+        store::set_watermark(&c, AGENT, 0).unwrap();
         ingest_with(&mut c, now(), &Rules::none(), &git(None)).unwrap();
         assert_eq!(rows(&c), want);
         let (branch, title, active): (Option<String>, Option<String>, i64) = c
