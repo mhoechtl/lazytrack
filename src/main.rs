@@ -20,17 +20,25 @@ fn main() -> std::process::ExitCode {
     }
 }
 
+fn event(db: Option<&std::path::Path>, source: &str, hook_version: Option<u32>) {
+    // Claude hook input carries the prompt; only the claude command may write that source.
+    if source.eq_ignore_ascii_case(claude::SOURCE) {
+        claude::cmd::event(hook_version, &|cwd| rules::hook_redact(db, cwd));
+    } else {
+        spool::cmd::event(source, rules::SOURCES);
+    }
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     // Hooks call this; it must not depend on config, and only reads the DB.
-    if let Some(Command::Event { source }) = &cli.command {
-        // Claude hook input carries the prompt; only the claude command may write that source.
-        if source.eq_ignore_ascii_case(claude::SOURCE) {
-            let db = cli.db.clone();
-            claude::cmd::event(&move |cwd| rules::hook_redact(db.as_deref(), cwd));
-        } else {
-            spool::cmd::event(source, rules::SOURCES);
-        }
+    if let Some(Command::Event {
+        source,
+        hook_version,
+        ..
+    }) = &cli.command
+    {
+        event(cli.db.as_deref(), source, *hook_version);
         return Ok(());
     }
     // Read-only: a missing config file yields defaults and creates nothing.

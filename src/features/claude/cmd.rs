@@ -15,11 +15,11 @@ const MAX_HOOK_BYTES: u64 = 64 * 1024 * 1024;
 /// Append the filtered hook event to the claude spool. Prints nothing; every error is
 /// swallowed so a broken `lazytrack` never blocks Claude Code. `redact` gives the redact rule
 /// for a `cwd`, best effort (the drain redacts again before anything is stored).
-pub fn event(redact: &dyn Fn(&str) -> Option<i64>) {
+pub fn event(hook_version: Option<u32>, redact: &dyn Fn(&str) -> Option<i64>) {
     let Some(input) = spool::cmd::read_stdin(MAX_HOOK_BYTES) else {
         return;
     };
-    let Some(line) = encode(&input, redact, SystemClock.now()) else {
+    let Some(line) = encode(&input, hook_version, redact, SystemClock.now()) else {
         return;
     };
     if let Ok(dir) = spool::service::dir() {
@@ -31,6 +31,7 @@ pub fn event(redact: &dyn Fn(&str) -> Option<i64>) {
 /// transcript is never read, so no title reaches the spool.
 fn encode(
     input: &[u8],
+    hook_version: Option<u32>,
     redact: &dyn Fn(&str) -> Option<i64>,
     now: crate::core::time::Instant,
 ) -> Option<Vec<u8>> {
@@ -44,6 +45,9 @@ fn encode(
         out.insert("cwd".into(), Value::String(String::new()));
         out.insert("kind".into(), Value::String(hook.hook_event_name));
         out.insert("redact_rule".into(), rule.into());
+        if let Some(v) = hook_version {
+            out.insert("hook_version".into(), v.into());
+        }
         return spool::encode_line(&serde_json::to_vec(&Value::Object(out)).ok()?, now);
     }
     let kind = super::model::HookKind::from_name(&hook.hook_event_name);
@@ -63,6 +67,9 @@ fn encode(
             }
         }
         out.insert("transcript_path".into(), Value::String(path));
+    }
+    if let Some(v) = hook_version {
+        out.insert("hook_version".into(), v.into());
     }
     spool::encode_line(&serde_json::to_vec(&Value::Object(out)).ok()?, now)
 }
@@ -94,12 +101,15 @@ mod tests {
             t.display()
         );
         let private = |c: &str| c.starts_with("/p").then_some(4);
-        let line = String::from_utf8(encode(input.as_bytes(), &private, now()).unwrap()).unwrap();
+        let line =
+            String::from_utf8(encode(input.as_bytes(), Some(1), &private, now()).unwrap()).unwrap();
         assert!(!line.contains("LTMARKER"), "{line}");
         assert!(!line.contains("/p/x"), "{line}");
         assert!(line.contains(r#""redact_rule":4"#), "{line}");
+        assert!(line.contains(r#""hook_version":1"#), "{line}");
         // No rule (e.g. the DB is missing or locked): the line is still written.
-        let line = String::from_utf8(encode(input.as_bytes(), &|_| None, now()).unwrap()).unwrap();
+        let line =
+            String::from_utf8(encode(input.as_bytes(), None, &|_| None, now()).unwrap()).unwrap();
         assert!(line.contains("LTMARKER-title"));
         std::fs::remove_dir_all(&dir).unwrap();
     }

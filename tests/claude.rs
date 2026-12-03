@@ -99,3 +99,36 @@ fn hook_keeps_no_prompt_and_reads_transcript_tail() {
     assert!(!dump.contains("LTMARKER"));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn hook_version_and_extra_args_are_accepted_and_unknown_fields_dropped() {
+    let dir = fresh_dir("ver");
+    let input = r#"{"session_id":"s1","cwd":"/nowhere","hook_event_name":"UserPromptSubmit","prompt":"LTMARKER-29","future_field":{"a":1}}"#;
+    for args in [
+        &[
+            "event",
+            "claude",
+            "--hook-version",
+            "9",
+            "--future-flag",
+            "x",
+        ][..],
+        &["event", "claude", "--x", "--hook-version", "1"][..],
+    ] {
+        let out = lazytrack(&dir, args, input.as_bytes());
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+    }
+    let s = spool(&dir);
+    assert_eq!(s.lines().count(), 2, "{s}");
+    assert!(s.contains(r#""hook_version":9"#), "{s}");
+    assert!(
+        !s.contains("LTMARKER") && !s.contains("future_field"),
+        "{s}"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}

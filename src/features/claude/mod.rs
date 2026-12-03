@@ -19,4 +19,13 @@ pub const SPOOL_FIELDS: &[&str] = &[
     "turn_ms",
     "title",
     "transcript_path",
+    "hook_version",
 ];
+
+/// Highest hook contract version this binary understands; the plugin wrapper
+/// (`claude-plugin/bin/lazytrack-hook`) passes its own as `--hook-version`. Bump both
+/// only for a breaking hook change (docs/dev/version-control.md), including any new
+/// source the plugin sends: an older binary drops unregistered sources (D18), and
+/// `lazytrack status` says "update" only through this number. New flags go after
+/// `--hook-version`; older binaries ignore trailing arguments.
+pub const HOOK_VERSION: u32 = 1;
