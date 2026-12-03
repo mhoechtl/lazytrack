@@ -246,7 +246,8 @@ fn reload(ctx: &mut Ctx, app: &mut App) {
 /// Today's read model with rows taken from the effective (overridden) spans.
 fn load_today(ctx: &Ctx) -> Result<service::Today, String> {
     let mut today = service::today(ctx).map_err(|e| e.to_string())?;
-    let spans = review::service::spans(ctx).map_err(|e| e.to_string())?;
+    today.status = review::service::status(ctx).map_err(|e| e.to_string())?;
+    let spans = review::service::rows(ctx).map_err(|e| e.to_string())?;
     let cutoff = ctx.config.day_cutoff;
     let day = day_of(today.now, cutoff);
     let running = today.status.is_some();
@@ -297,7 +298,8 @@ fn span_at(
     ctx: &Ctx,
     start: crate::core::time::Instant,
 ) -> Result<(review::Span, Option<review::Span>), String> {
-    let spans = review::service::spans(ctx).map_err(|e| e.to_string())?;
+    // Same rows as Today shows, so an edit acts on the whole visible row.
+    let spans = review::service::rows(ctx).map_err(|e| e.to_string())?;
     let i = spans
         .iter()
         .position(|s| s.start.utc == start.utc)

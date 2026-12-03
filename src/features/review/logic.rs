@@ -63,6 +63,26 @@ pub fn apply_overrides(spans: &[Span], overrides: &[Override]) -> Vec<Span> {
     out
 }
 
+/// Join touching spans of the same slot whose boundary is exactly `seam` (the running
+/// timer's start event), so a backdated start (`timer` override, then the timer event)
+/// reads as one row. Other boundaries stay, so a cut stays visible. Input sorted by start.
+#[must_use]
+pub fn join_at(spans: &[Span], seam: Instant) -> Vec<Span> {
+    let mut out: Vec<Span> = Vec::with_capacity(spans.len());
+    for s in spans {
+        if let Some(last) = out.last_mut()
+            && last.what == s.what
+            && last.end.utc == s.start.utc
+            && s.start.utc == seam.utc
+        {
+            last.end = s.end;
+            continue;
+        }
+        out.push(*s);
+    }
+    out
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -96,6 +116,27 @@ mod tests {
             action,
             batch: created,
         }
+    }
+
+    #[test]
+    fn join_at_joins_only_at_the_seam() {
+        let got = join_at(
+            &[
+                span(A, 8 * H, 9 * H),
+                span(A, 9 * H, 10 * H),
+                span(A, 10 * H, 11 * H),
+                span(B, 11 * H, 12 * H),
+            ],
+            at(10 * H),
+        );
+        assert_eq!(
+            got,
+            vec![
+                span(A, 8 * H, 9 * H),
+                span(A, 9 * H, 11 * H),
+                span(B, 11 * H, 12 * H)
+            ]
+        );
     }
 
     #[test]

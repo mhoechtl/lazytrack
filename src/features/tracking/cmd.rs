@@ -71,8 +71,9 @@ fn hhmm(at: Instant) -> String {
     at.offset.to_datetime(at.utc).strftime("%H:%M").to_string()
 }
 
-pub fn status(ctx: &Ctx) -> Result<(), Error> {
-    match service::status(ctx)? {
+/// Print `status` (from `review::service::status`, which sees backdated starts).
+pub fn status(ctx: &Ctx, status: Option<Status>) {
+    match status {
         None => println!("no timer running"),
         Some(Status::Running {
             topic,
@@ -89,7 +90,6 @@ pub fn status(ctx: &Ctx) -> Result<(), Error> {
             None => println!("on break since {}", when(ctx, since)),
         },
     }
-    Ok(())
 }
 
 pub fn take_break(ctx: &mut Ctx, at: Option<&str>, length: Option<&str>) -> Result<(), Error> {

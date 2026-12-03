@@ -2,7 +2,7 @@
 
 use rusqlite::Connection;
 
-use super::logic::{apply_overrides, closed};
+use super::logic::{apply_overrides, closed, join_at};
 use super::model::{Action, Error, Span};
 use super::store;
 use crate::core::ctx::Ctx;
@@ -15,6 +15,35 @@ pub fn spans(ctx: &Ctx) -> Result<Vec<Span>, Error> {
     let conn = ctx.db.conn();
     let base = closed(&tracking::service::history(conn, now)?, now);
     Ok(apply_overrides(&base, &store::all(conn)?))
+}
+
+/// Today's spans with a backdated start shown as one row with the timer (see
+/// [`join_at`]).
+pub fn rows(ctx: &Ctx) -> Result<Vec<Span>, Error> {
+    let spans = spans(ctx)?;
+    Ok(match tracking::service::status(ctx)? {
+        Some(tracking::service::Status::Running { since, .. }) => join_at(&spans, since),
+        _ => spans,
+    })
+}
+
+/// Timer status with a running timer's start taken from the effective spans, so a
+/// backdated start (`start --at`) counts from the time it was backdated to.
+pub fn status(ctx: &Ctx) -> Result<Option<tracking::service::Status>, Error> {
+    let status = tracking::service::status(ctx)?;
+    let Some(tracking::service::Status::Running { topic, since, .. }) = status else {
+        return Ok(status);
+    };
+    let now = ctx.clock.now();
+    let since = spans(ctx)?
+        .iter()
+        .rfind(|s| s.what == Slot::Topic(topic.id) && s.end.utc == since.utc)
+        .map_or(since, |s| s.start);
+    Ok(Some(tracking::service::Status::Running {
+        topic,
+        since,
+        elapsed: since.utc.duration_until(now.utc),
+    }))
 }
 
 /// Write `rows` as one batch in one transaction.
@@ -336,6 +365,27 @@ mod tests {
         let ovs = overrides(&ctx).unwrap();
         assert_eq!(ovs.len(), 2);
         assert!(ovs.iter().all(|o| matches!(o.action, Action::Timer(_))));
+    }
+
+    #[test]
+    fn status_after_start_at_counts_from_at() {
+        let mut ctx = ctx_at(10 * H);
+        start_at(&mut ctx, Some("a"), at(9 * H)).unwrap();
+        set_now(&mut ctx, 11 * H);
+        let Some(tracking::service::Status::Running { since, elapsed, .. }) = status(&ctx).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(since, at(9 * H));
+        assert_eq!(elapsed, jiff::SignedDuration::from_hours(2));
+    }
+
+    #[test]
+    fn rows_show_a_running_backdated_start_as_one_row() {
+        let mut ctx = ctx_at(10 * H);
+        start_at(&mut ctx, Some("a"), at(9 * H)).unwrap();
+        set_now(&mut ctx, 11 * H);
+        assert_eq!(ms(&super::rows(&ctx).unwrap()), vec![(9 * H, 11 * H)]);
     }
 
     #[test]

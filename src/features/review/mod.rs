@@ -6,5 +6,5 @@ pub mod model;
 pub mod service;
 mod store;
 
-pub use logic::{apply_overrides, closed};
+pub use logic::{apply_overrides, closed, join_at};
 pub use model::{Action, Error, Override, Span};
