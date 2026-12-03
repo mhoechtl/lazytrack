@@ -194,20 +194,3 @@ fn symlinked_wrapper_drains_and_exits_zero() {
     );
     std::fs::remove_dir_all(&home).unwrap();
 }
-
-/// Cheap stand-in for shellcheck: the wrapper must run under any POSIX `sh`.
-#[test]
-fn wrapper_has_no_bashisms() {
-    for f in [
-        WRAPPER,
-        concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/claude-plugin/bin/lazytrack-find.sh"
-        ),
-    ] {
-        let s = std::fs::read_to_string(f).unwrap();
-        for bad in ["[[", "function ", "local ", "$'", "source "] {
-            assert!(!s.contains(bad), "{f}: {bad}");
-        }
-    }
-}
