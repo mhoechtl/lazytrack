@@ -643,7 +643,30 @@ fn header(today: Option<&Today>) -> Line<'static> {
     }
 }
 
-fn timeline(t: &Today) -> Vec<ListItem<'static>> {
+/// `text` cut to at most `room` display columns, ending in `…` when cut.
+fn fit(text: &str, room: usize) -> String {
+    if Span::raw(text).width() <= room {
+        return text.to_owned();
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for c in text.chars() {
+        let w = Span::raw(c.to_string()).width();
+        if used + w + 1 > room {
+            break;
+        }
+        out.push(c);
+        used += w;
+    }
+    if room > 0 {
+        out.push('…');
+    }
+    out
+}
+
+/// One line per row: `HH:MM-HH:MM  topic  length`, then the row's notes dimmed and cut
+/// to `width`. Notes come last so they never move the other columns.
+fn timeline(t: &Today, width: u16) -> Vec<ListItem<'static>> {
     t.rows
         .iter()
         .map(|r| {
@@ -660,15 +683,23 @@ fn timeline(t: &Today) -> Vec<ListItem<'static>> {
                 name.to_owned()
             };
             let len = format_elapsed(r.start.utc.duration_until(r.end.unwrap_or(t.now).utc));
+            let dim = Style::default().add_modifier(Modifier::DIM);
             let style = if r.what.is_none() || r.agent {
-                Style::default().add_modifier(Modifier::DIM)
+                dim
             } else {
                 Style::default()
             };
-            ListItem::new(Line::styled(
-                format!("{}-{}  {what}  {len}", hhmm(r.start), end),
-                style,
-            ))
+            let head = Span::styled(format!("{}-{}  {what}  {len}", hhmm(r.start), end), style);
+            let mut spans = vec![];
+            if !r.notes.is_empty() {
+                let room = usize::from(width).saturating_sub(head.width() + 2);
+                let text = fit(&r.notes.join(" · "), room);
+                if !text.is_empty() {
+                    spans.push(Span::styled(format!("  {text}"), dim));
+                }
+            }
+            spans.insert(0, head);
+            ListItem::new(Line::from(spans))
         })
         .collect()
 }
@@ -694,7 +725,7 @@ pub fn draw(state: &State, frame: &mut Frame, area: Rect) {
     .areas(area);
     frame.render_widget(Paragraph::new(header(state.today.as_ref())), head);
     if let Some(t) = &state.today {
-        let items = timeline(t);
+        let items = timeline(t, body.width);
         let mut list = ListState::default();
         list.select(state.selected.filter(|i| *i < items.len()));
         frame.render_stateful_widget(
@@ -995,5 +1026,35 @@ mod tests {
                 end: at(1500)
             }
         );
+    }
+
+    fn render(notes: &[&str], width: u16) -> String {
+        let mut s = loaded(1, None, None);
+        if let Some(t) = s.today.as_mut() {
+            t.rows[0].notes = notes.iter().map(|n| (*n).to_owned()).collect();
+        }
+        let mut term =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 3)).unwrap();
+        term.draw(|f| draw(&s, f, f.area())).unwrap();
+        let buf = term.backend().buffer().clone();
+        (0..width)
+            .filter_map(|x| buf.cell((x, 1)).map(|c| c.symbol().to_owned()))
+            .collect::<String>()
+            .trim_end()
+            .to_owned()
+    }
+
+    /// Ticket 27: zero, one, several notes; a narrow row cuts wide-char notes by display
+    /// width and leaves the columns in place.
+    #[test]
+    fn today_rows_show_notes_cut_to_width() {
+        let row = "00:00-00:00  break  0m";
+        assert_eq!(render(&[], 60), row);
+        assert_eq!(render(&["fix bug"], 60), format!("{row}  fix bug"));
+        assert_eq!(render(&["a", "b"], 60), format!("{row}  a · b"));
+        // 30 columns leave 6 for notes: two 2-column glyphs and `…`. A wide glyph's second
+        // cell reads back as a space.
+        assert_eq!(render(&["日本語のノート"], 30), format!("{row}  日 本 …"));
+        assert_eq!(render(&["x"], 20), row[..20].trim_end());
     }
 }
