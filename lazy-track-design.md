@@ -160,7 +160,7 @@ Claude Code exposes no ready-made "working time" parameter: hooks carry no durat
 
 `agent_turns` (the data everything else uses) and `agent_sessions` (derived; active time = sum of turn durations), keyed by `(agent, session_id)`. Columns: [`migrations/001_initial.sql`](migrations/001_initial.sql).
 
-- `branch` comes from running git in `cwd`; the hook does not provide it.
+- `branch` is read by the hook from `HEAD` on disk at each event (`read_branch` in [`src/features/claude/service.rs`](src/features/claude/service.rs)), so each turn keeps the branch it ran on; events from older builds fall back to running git at ingest. Not stored for a private session.
 - `title`: last `custom-title` line, else last `ai-title` line, read from the transcript tail only. It is a model summary of the user's prompts, so it is treated like prompt text: used for local matching (§5.5), never exported, never sent to an LLM, and not stored when `cwd` matches a redact rule.
 - **The hook prints nothing.** Claude Code adds `UserPromptSubmit` hook stdout to the model's context, so `lazytrack event claude` must be silent on stdout in every code path.
 - Transcript format is internal to Claude Code. Missing lines never fail the hook.
@@ -259,9 +259,9 @@ Within a kind, the longer pattern wins, then the most recently confirmed rule.
 
 ## 8. Descriptions
 
-V1: the description is the user's notes for that block, or empty. It is visible and editable on the weekly confirm screen before it leaves the machine.
+V1: the description is the user's notes for that block, followed by the distinct branch notes of that topic and day (roadmap D38; `branch_notes` in [`src/compose.rs`](src/compose.rs)), or empty. It is visible and editable on the weekly confirm screen before it leaves the machine.
 
-Post-V1: branch and commit subjects from git. Post-V1 LLM option: direct API call (not `claude -p`, which would fire our own hook and load project context), allowlisted fields only, `--dry-run` shows the payload, reply restricted to `{block_id: description}`.
+Post-V1: commit subjects from git. Post-V1 LLM option: direct API call (not `claude -p`, which would fire our own hook and load project context), allowlisted fields only, `--dry-run` shows the payload, reply restricted to `{block_id: description}`.
 
 ---
 
