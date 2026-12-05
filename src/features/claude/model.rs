@@ -68,4 +68,7 @@ pub struct HookEvent {
     pub title: Option<String>,
     /// Set when the event was redacted (in the hook, at drain or by a scrub).
     pub redact_rule: Option<i64>,
+    /// Git branch checked out in `cwd` when the hook ran; `None` when redacted,
+    /// detached, outside a repo, or spooled by an older build.
+    pub branch: Option<String>,
 }

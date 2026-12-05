@@ -56,6 +56,32 @@ pub fn git_branch(cwd: &str) -> Option<String> {
     (out.status.success() && !b.is_empty()).then_some(b)
 }
 
+/// Branch checked out in `cwd`, read from `HEAD` on disk without spawning `git`, so the
+/// hook stays fast. Walks up to the nearest `.git`; a `.git` file (worktree, submodule)
+/// points at the real git dir with `gitdir:`. Best effort: `None` on any failure or a
+/// detached HEAD.
+#[must_use]
+pub fn read_branch(cwd: &str) -> Option<String> {
+    if cwd.is_empty() {
+        return None;
+    }
+    let dot = Path::new(cwd)
+        .ancestors()
+        .map(|d| d.join(".git"))
+        .find(|p| p.exists())?;
+    let git_dir = if dot.is_dir() {
+        dot
+    } else {
+        let text = std::fs::read_to_string(&dot).ok()?;
+        let target = Path::new(logic::parse_gitdir(&text)?);
+        match dot.parent() {
+            Some(parent) if target.is_relative() => parent.join(target),
+            _ => target.to_path_buf(),
+        }
+    };
+    logic::parse_head(&std::fs::read_to_string(git_dir.join("HEAD")).ok()?)
+}
+
 /// `origin` URL in `cwd` without userinfo, best effort: `None` on any failure.
 #[must_use]
 pub fn git_remote(cwd: &str) -> Option<String> {
@@ -82,6 +108,7 @@ struct Stored {
     turn_ms: Option<i64>,
     turn_ts: Option<i64>,
     title: Option<String>,
+    branch: Option<String>,
 }
 
 fn parse(row: &EventRow) -> Option<(String, HookEvent)> {
@@ -95,6 +122,7 @@ fn parse(row: &EventRow) -> Option<(String, HookEvent)> {
             turn: s.turn_ts.zip(s.turn_ms),
             title: s.title,
             redact_rule: row.redact_rule_id,
+            branch: s.branch.filter(|b| !b.is_empty()),
         },
     ))
 }
@@ -239,8 +267,10 @@ fn reassign_with(
     Ok(stats)
 }
 
-/// `fresh`: the session has new events, so its branch is read from git again;
-/// otherwise the stored branch wins (the repo may have moved on since).
+/// The session's branch is the newest one its events recorded (read by the hook at
+/// event time). Events from older builds carry none; then `fresh` (the session has new
+/// events) reads it from git again, otherwise the stored branch wins (the repo may have
+/// moved on since). A private session keeps no branch, on the session or its turns.
 #[allow(clippy::too_many_arguments)]
 fn rebuild(
     conn: &Connection,
@@ -277,8 +307,10 @@ fn rebuild(
         .iter()
         .find_map(|e| e.redact_rule)
         .or_else(|| (rules.redact)(&facts));
+    let event_branch = events.iter().rev().find_map(|e| e.branch.clone());
     let branch = match redact {
         Some(_) => None,
+        None if event_branch.is_some() => event_branch,
         None if fresh => match cwd.and_then(git.branch_of) {
             Some(b) => Some(b),
             None => store::stored_branch(conn, AGENT, id)?,
@@ -289,6 +321,10 @@ fn rebuild(
         },
     };
     let assign = (rules.assign)(&facts);
+    let turn_branches = match redact {
+        Some(_) => vec![None; turns.len()],
+        None => logic::turn_branches(&events, &turns, branch.as_deref()),
+    };
     let Some(mut s) = logic::summarize_session(id, &events, &turns, branch) else {
         return Ok(());
     };
@@ -328,7 +364,7 @@ fn rebuild(
     if s.rule_id.is_some() && s.rule_id != store::stored_rule(conn, AGENT, id)? {
         stats.hit_rules.extend(s.rule_id);
     }
-    store::replace_session(conn, &s, &turns)?;
+    store::replace_session(conn, &s, &turns, &turn_branches)?;
     stats.sessions += 1;
     Ok(())
 }
@@ -701,6 +737,76 @@ mod tests {
             assert!(!found, "{f} still holds the title");
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn read_branch_follows_worktree_gitdir_files() {
+        let dir = std::env::temp_dir().join(format!("lt-head-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let main = dir.join("repo");
+        let wt_git = main.join(".git/worktrees/w");
+        std::fs::create_dir_all(&wt_git).unwrap();
+        std::fs::create_dir_all(main.join("src/deep")).unwrap();
+        std::fs::write(main.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(wt_git.join("HEAD"), "ref: refs/heads/ABC-7-fix\n").unwrap();
+        let wt = dir.join("wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt.join(".git"), "gitdir: ../repo/.git/worktrees/w\n").unwrap();
+        let s = |p: &Path| p.to_str().unwrap().to_owned();
+        assert_eq!(
+            read_branch(&s(&main.join("src/deep"))).as_deref(),
+            Some("main")
+        );
+        assert_eq!(read_branch(&s(&wt)).as_deref(), Some("ABC-7-fix"));
+        std::fs::write(main.join(".git/HEAD"), "0123abcd\n").unwrap();
+        assert_eq!(read_branch(&s(&main)), None, "detached");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn turn_branches_stored(c: &Connection) -> Vec<Option<String>> {
+        c.prepare("SELECT branch FROM agent_turns ORDER BY start_ts")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn event_branches_reach_turns_and_private_keeps_none() {
+        let mut c = db();
+        topics(&c);
+        let ev = |kind: &str, b: &str, cwd: &str| {
+            format!(r#"{{"session_id":"s","cwd":"{cwd}","kind":"{kind}","branch":"{b}"}}"#)
+        };
+        let w = "/home/u/code/acme-api";
+        put(&c, T0, &ev("UserPromptSubmit", "ABC-1-a", w));
+        put(&c, T0 + MIN, &ev("Stop", "ABC-1-a", w));
+        put(&c, T0 + 2 * MIN, &ev("UserPromptSubmit", "ABC-2-b", w));
+        put(&c, T0 + 3 * MIN, &ev("Stop", "ABC-2-b", w));
+        ingest_with(&mut c, now(), &rules(), &git(Some("main"))).unwrap();
+        assert_eq!(
+            turn_branches_stored(&c),
+            [Some("ABC-1-a".to_owned()), Some("ABC-2-b".to_owned())]
+        );
+        assert_eq!(session(&c).2.as_deref(), Some("ABC-2-b"), "event beats git");
+
+        let mut c = db();
+        topics(&c);
+        let p = "/home/u/private-x";
+        put(&c, T0, &ev("UserPromptSubmit", "LTBRANCH", p));
+        put(&c, T0 + MIN, &ev("Stop", "LTBRANCH", p));
+        ingest_with(&mut c, now(), &rules(), &git(Some("main"))).unwrap();
+        assert_eq!(turn_branches_stored(&c), [None]);
+        let leaks: i64 = c
+            .query_row(
+                "SELECT (SELECT count(*) FROM events WHERE data_json LIKE '%LTBRANCH%') \
+                 + (SELECT count(*) FROM agent_sessions WHERE branch IS NOT NULL)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(leaks, 0, "a private session keeps no branch");
     }
 
     #[test]

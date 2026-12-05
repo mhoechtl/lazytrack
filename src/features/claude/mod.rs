@@ -20,6 +20,7 @@ pub const SPOOL_FIELDS: &[&str] = &[
     "title",
     "transcript_path",
     "hook_version",
+    "branch",
 ];
 
 /// Highest hook contract version this binary understands; the plugin wrapper

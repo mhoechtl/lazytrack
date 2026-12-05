@@ -132,7 +132,10 @@ pub struct StoredTurn {
     pub agent: Agent,
     pub session_id: String,
     pub cwd: String,
+    /// Branch checked out during this turn (`agent_turns.branch`).
     pub branch: Option<String>,
+    /// The session's `origin` URL; `None` when redacted or not a repo.
+    pub git_remote: Option<String>,
     pub title: Option<String>,
     pub topic_id: Option<i64>,
     pub rule_id: Option<i64>,

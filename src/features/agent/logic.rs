@@ -92,6 +92,7 @@ mod tests {
             session_id: id.to_owned(),
             cwd: "/w/proj/".to_owned(),
             branch: None,
+            git_remote: None,
             title: None,
             topic_id: None,
             rule_id: None,

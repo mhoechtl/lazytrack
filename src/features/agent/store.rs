@@ -251,8 +251,14 @@ pub fn stored_rule(conn: &Connection, agent: Agent, session_id: &str) -> Result<
         .flatten())
 }
 
-/// Replace one session's row and all of its turns.
-pub fn replace_session(conn: &Connection, s: &Session, turns: &[Turn]) -> Result<()> {
+/// Replace one session's row and all of its turns. `branches[i]` is the branch of
+/// `turns[i]` (missing entries store NULL).
+pub fn replace_session(
+    conn: &Connection,
+    s: &Session,
+    turns: &[Turn],
+    branches: &[Option<String>],
+) -> Result<()> {
     let agent = s.agent;
     conn.execute(
         "DELETE FROM agent_turns WHERE agent = ?2 AND session_id = ?1",
@@ -279,17 +285,18 @@ pub fn replace_session(conn: &Connection, s: &Session, turns: &[Turn]) -> Result
         ],
     )?;
     let mut stmt = conn.prepare(
-        "INSERT INTO agent_turns(agent, session_id, start_ts, end_ts, utc_offset, source)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT INTO agent_turns(agent, session_id, start_ts, end_ts, utc_offset, source, branch)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
     )?;
-    for t in turns {
+    for (i, t) in turns.iter().enumerate() {
         stmt.execute(params![
             agent.as_str(),
             s.session_id,
             t.start.utc.as_millisecond(),
             t.end.utc.as_millisecond(),
             t.start.offset.seconds(),
-            t.source.as_str()
+            t.source.as_str(),
+            branches.get(i).cloned().flatten()
         ])?;
     }
     Ok(())
@@ -303,8 +310,9 @@ pub fn turns_between(
     to_ms: i64,
 ) -> Result<Vec<StoredTurn>> {
     let mut stmt = conn.prepare(
-        "SELECT t.session_id, COALESCE(s.cwd, ''), s.branch, s.title, t.start_ts, t.end_ts,
-                t.utc_offset, t.source, s.topic_id, s.rule_id, s.redact_rule_id IS NOT NULL
+        "SELECT t.session_id, COALESCE(s.cwd, ''), t.branch, s.title, t.start_ts, t.end_ts,
+                t.utc_offset, t.source, s.topic_id, s.rule_id, s.redact_rule_id IS NOT NULL,
+                s.git_remote
          FROM agent_turns t LEFT JOIN agent_sessions s USING (agent, session_id)
          WHERE t.agent = ?3 AND t.end_ts > ?1 AND t.start_ts < ?2 ORDER BY t.start_ts",
     )?;
@@ -316,6 +324,7 @@ pub fn turns_between(
                 r.get::<_, Option<i64>>(8)?,
                 r.get::<_, Option<i64>>(9)?,
                 r.get::<_, Option<bool>>(10)?.unwrap_or(false),
+                r.get::<_, Option<String>>(11)?,
             );
             Ok((
                 tags,
@@ -332,12 +341,22 @@ pub fn turns_between(
     Ok(rows
         .into_iter()
         .filter_map(
-            |((topic_id, rule_id, private), session_id, cwd, branch, title, start, end, source)| {
+            |(
+                (topic_id, rule_id, private, git_remote),
+                session_id,
+                cwd,
+                branch,
+                title,
+                start,
+                end,
+                source,
+            )| {
                 Some(StoredTurn {
                     agent,
                     session_id,
                     cwd,
                     branch,
+                    git_remote,
                     title,
                     topic_id,
                     rule_id,
@@ -394,8 +413,8 @@ mod tests {
             rule_id: None,
             redact_rule_id: None,
         };
-        replace_session(c, &s, &[]).unwrap();
-        replace_session(c, &s, &[]).unwrap();
+        replace_session(c, &s, &[], &[]).unwrap();
+        replace_session(c, &s, &[], &[]).unwrap();
         let n: i64 = c
             .query_row(
                 "SELECT count(*) FROM agent_sessions WHERE session_id = 's'",

@@ -56,6 +56,61 @@ pub fn strip_userinfo(url: &str) -> String {
     }
 }
 
+/// Branch named by a `.git/HEAD` file: `ref: refs/heads/<name>` gives `<name>`. A
+/// detached HEAD (a bare commit id) or anything else gives `None`.
+#[must_use]
+pub fn parse_head(content: &str) -> Option<String> {
+    content
+        .trim()
+        .strip_prefix("ref:")?
+        .trim()
+        .strip_prefix("refs/heads/")
+        .filter(|b| !b.is_empty())
+        .map(str::to_owned)
+}
+
+/// Target of a `.git` *file* (worktree or submodule): `gitdir: <path>`.
+#[must_use]
+pub fn parse_gitdir(content: &str) -> Option<&str> {
+    content
+        .trim()
+        .strip_prefix("gitdir:")
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+}
+
+/// Branch of each turn: the newest event carrying a branch at or before the turn's end
+/// (plus [`MATCH_SLACK_MS`], since a transcript turn ends a little before its `Stop`),
+/// else the first later one. A branch switch mid-session thus splits its turns by
+/// branch. `fallback` (the ingest-time branch) fills every turn when no event carries
+/// a branch, as for events spooled by builds before the hook recorded one.
+#[must_use]
+pub fn turn_branches(
+    events: &[HookEvent],
+    turns: &[Turn],
+    fallback: Option<&str>,
+) -> Vec<Option<String>> {
+    let tagged: Vec<(i64, &str)> = events
+        .iter()
+        .filter_map(|e| e.branch.as_deref().map(|b| (ms(e.ts), b)))
+        .collect();
+    turns
+        .iter()
+        .map(|t| {
+            if tagged.is_empty() {
+                return fallback.map(str::to_owned);
+            }
+            let end = ms(t.end) + MATCH_SLACK_MS;
+            tagged
+                .iter()
+                .rev()
+                .find(|(ts, _)| *ts <= end)
+                .or_else(|| tagged.first())
+                .map(|(_, b)| (*b).to_owned())
+        })
+        .collect()
+}
+
 fn str_field(v: &Value, key: &str) -> Option<String> {
     v.get(key)
         .and_then(Value::as_str)
@@ -380,6 +435,44 @@ mod tests {
     }
 
     #[test]
+    fn head_and_gitdir_parsing() {
+        assert_eq!(
+            parse_head("ref: refs/heads/feat/ABC-12-x\n").as_deref(),
+            Some("feat/ABC-12-x")
+        );
+        assert_eq!(parse_head("3f2a9c0d1e\n"), None, "detached");
+        assert_eq!(parse_head("ref: refs/remotes/origin/x"), None);
+        assert_eq!(
+            parse_gitdir("gitdir: /r/.git/worktrees/w\n"),
+            Some("/r/.git/worktrees/w")
+        );
+        assert_eq!(parse_gitdir("ref: x"), None);
+    }
+
+    #[test]
+    fn branch_switch_mid_session_splits_turns() {
+        let b = |mut e: HookEvent, name: &str| {
+            e.branch = Some(name.to_owned());
+            e
+        };
+        let events = [
+            b(ev(T0, HookKind::Prompt), "a"),
+            b(ev(T0 + 60_000, HookKind::Stop), "a"),
+            b(ev(T0 + 120_000, HookKind::Prompt), "b"),
+            b(ev(T0 + 180_000, HookKind::Stop), "b"),
+        ];
+        let turns = derive_turns(&events, ts(T0 + 3_600_000));
+        let got = turn_branches(&events, &turns, Some("old"));
+        assert_eq!(got, [Some("a".to_owned()), Some("b".to_owned())]);
+        let legacy = [ev(T0, HookKind::Prompt), ev(T0 + 60_000, HookKind::Stop)];
+        let turns = derive_turns(&legacy, ts(T0 + 3_600_000));
+        assert_eq!(
+            turn_branches(&legacy, &turns, Some("old")),
+            [Some("old".to_owned())]
+        );
+    }
+
+    #[test]
     fn hook_line_states() {
         let none = HookFacts::default();
         assert_eq!(hl(none).text, "no Claude events yet");
@@ -451,6 +544,7 @@ mod tests {
             turn: None,
             title: None,
             redact_rule: None,
+            branch: None,
         }
     }
 

@@ -34,8 +34,8 @@ pub fn event(redact: &dyn Fn(&str) -> Option<i64>) {
     }
 }
 
-/// The spool line for one hook input. A private session keeps no `cwd`, and its
-/// transcript is never read, so no title reaches the spool.
+/// The spool line for one hook input. A private session keeps no `cwd` and no branch,
+/// and its transcript is never read, so no title reaches the spool.
 fn encode(
     input: &[u8],
     hook_version: Option<u32>,
@@ -60,6 +60,9 @@ fn encode(
     let kind = super::model::HookKind::from_name(&hook.hook_event_name);
     let mut out = Map::new();
     out.insert("session_id".into(), Value::String(hook.session_id));
+    if let Some(b) = service::read_branch(&hook.cwd) {
+        out.insert("branch".into(), Value::String(b));
+    }
     out.insert("cwd".into(), Value::String(hook.cwd));
     out.insert("kind".into(), Value::String(hook.hook_event_name));
     if let Some(path) = hook.transcript_path {
@@ -144,6 +147,19 @@ mod tests {
         assert!(!line.contains("/p/x"), "{line}");
         assert!(line.contains(r#""redact_rule":4"#), "{line}");
         assert!(line.contains(r#""hook_version":1"#), "{line}");
+        // A private session's line never carries the branch either.
+        let repo = dir.join("p");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/LTBRANCH-1\n").unwrap();
+        let cwd = repo.to_str().unwrap();
+        let input2 = format!(r#"{{"session_id":"s","cwd":"{cwd}","hook_event_name":"Stop"}}"#);
+        let all = |_: &str| Some(4);
+        let line =
+            String::from_utf8(encode(input2.as_bytes(), None, &all, now()).unwrap()).unwrap();
+        assert!(!line.contains("LTBRANCH"), "{line}");
+        let line =
+            String::from_utf8(encode(input2.as_bytes(), None, &|_| None, now()).unwrap()).unwrap();
+        assert!(line.contains(r#""branch":"LTBRANCH-1""#), "{line}");
         // No rule (e.g. the DB is missing or locked): the line is still written.
         let line =
             String::from_utf8(encode(input.as_bytes(), None, &|_| None, now()).unwrap()).unwrap();

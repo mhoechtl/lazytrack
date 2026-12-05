@@ -82,6 +82,7 @@ CREATE TABLE rules (
   priority        INTEGER NOT NULL DEFAULT 0,
   created_at_ts   INTEGER NOT NULL,
   confirmed_at_ts INTEGER NOT NULL,   -- tie-break for equal patterns
+  note_regex      TEXT,               -- branch note override (src/features/matching); NULL = default
   last_hit_ts     INTEGER,
   hits            INTEGER NOT NULL DEFAULT 0
 ) STRICT;
@@ -102,7 +103,8 @@ CREATE TABLE overrides (
 ) STRICT;
 CREATE INDEX overrides_batch ON overrides(batch_id);
 
--- Agent turns, derived from events on ingest. cwd and branch live on the session only.
+-- Agent turns, derived from events on ingest. cwd lives on the session only; branch is
+-- the one checked out during the turn (raw activity: never exported; NULL when redacted).
 CREATE TABLE agent_turns (
   id         INTEGER PRIMARY KEY,
   agent      TEXT NOT NULL,
@@ -110,7 +112,8 @@ CREATE TABLE agent_turns (
   start_ts   INTEGER NOT NULL,
   end_ts     INTEGER NOT NULL,
   utc_offset INTEGER NOT NULL,
-  source     TEXT NOT NULL          -- transcript or hook
+  source     TEXT NOT NULL,         -- transcript or hook
+  branch     TEXT
 ) STRICT;
 CREATE INDEX agent_turns_start ON agent_turns(start_ts);
 CREATE INDEX agent_turns_session ON agent_turns(agent, session_id);

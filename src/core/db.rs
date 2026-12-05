@@ -550,10 +550,12 @@ mod tests {
         ("spool_offsets", "file", Class::Struct),
         ("rules", "kind", Class::Struct),
         ("rules", "pattern", Class::Raw),
+        ("rules", "note_regex", Class::Raw),
         ("overrides", "action", Class::Struct),
         ("agent_turns", "agent", Class::Struct),
         ("agent_turns", "session_id", Class::Struct),
         ("agent_turns", "source", Class::Struct),
+        ("agent_turns", "branch", Class::Raw),
         ("agent_sessions", "agent", Class::Struct),
         ("agent_sessions", "session_id", Class::Struct),
         ("agent_sessions", "cwd", Class::Raw),
@@ -600,14 +602,12 @@ mod tests {
                 "classified column {col:?} does not exist"
             );
         }
+        // D16, amended by D38: a turn may keep its branch (it can differ from the
+        // session's), never a copy of the session's cwd, title or remote.
         let raw: Vec<_> = TEXT_COLUMNS
             .iter()
-            .filter(|(_, _, k)| *k == Class::Raw)
-            .map(|(t, _, _)| *t)
+            .filter(|(t, c, k)| *k == Class::Raw && *t == "agent_turns" && *c != "branch")
             .collect();
-        assert!(
-            !raw.contains(&"agent_turns"),
-            "agent_turns keeps no raw text (D16)"
-        );
+        assert!(raw.is_empty(), "agent_turns keeps no other raw text (D16)");
     }
 }
