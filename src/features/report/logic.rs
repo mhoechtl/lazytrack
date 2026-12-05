@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 
 use jiff::ToSpan;
 
-use super::model::{DayReport, Error, Format, Range, TopicTotal};
+use super::model::{DayReport, Error, Format, Range, TopicNote, TopicTotal};
 use crate::core::time::{Cutoff, Day, day_of};
 use crate::features::attribution::Block;
 use crate::features::attribution::logic::note_owner;
@@ -53,7 +53,8 @@ pub const UNSORTED: &str = "unsorted";
 
 /// Exact totals for `day` from attribution blocks. Agent-only time counts toward its
 /// topic and is also summed in `agent_only_seconds`. Breaks come from the effective
-/// spans. Notes inside a block of that day become its topic's description.
+/// spans. Notes inside a block of that day become its topic's description, followed by
+/// the distinct branch notes (`topic_notes`) of that day and topic.
 #[must_use]
 pub fn day_report(
     day: Day,
@@ -61,6 +62,7 @@ pub fn day_report(
     spans: &[(Day, Span)],
     topics: &[Topic],
     notes: &[Note],
+    topic_notes: &[TopicNote],
 ) -> DayReport {
     let name = |id: Option<i64>| match id {
         Some(id) => topics
@@ -106,15 +108,19 @@ pub fn day_report(
         .filter(|(d, s)| *d == day && s.what == Slot::Break)
         .map(|(_, s)| secs(s))
         .sum();
+    let mut branch: Vec<&TopicNote> = topic_notes.iter().filter(|n| n.day == day).collect();
+    branch.sort_by_key(|n| n.at.utc);
     let mut topics: Vec<TopicTotal> = totals
         .into_iter()
         .map(|(mut t, mut ns)| {
             ns.sort_by_key(|n| (n.at.utc, n.seq));
-            t.description = ns
-                .iter()
-                .map(|n| n.text.as_str())
-                .collect::<Vec<_>>()
-                .join("; ");
+            let mut parts: Vec<&str> = ns.iter().map(|n| n.text.as_str()).collect();
+            for b in branch.iter().filter(|b| name(b.topic_id) == t.topic) {
+                if !parts.contains(&b.text.as_str()) {
+                    parts.push(&b.text);
+                }
+            }
+            t.description = parts.join("; ");
             t
         })
         .collect();
@@ -388,6 +394,7 @@ mod tests {
             &breaks,
             &[topic(1, "a")],
             &[note],
+            &[],
         );
         let got: Vec<(&str, i64, &str)> = r
             .topics
@@ -398,6 +405,33 @@ mod tests {
         assert_eq!(r.tracked_seconds, 3600);
         assert_eq!(r.break_seconds, 1800);
         assert_eq!(r.agent_only_seconds, 1800);
+    }
+
+    #[test]
+    fn branch_notes_fill_the_description_once_per_topic_and_day() {
+        let base = 9 * H;
+        let d = Day(date(1970, 1, 1));
+        let blocks = [block(Some(1), base, base + 60 * MIN, 3600, true)];
+        let tn = |m: i64, topic: Option<i64>, text: &str| TopicNote {
+            day: d,
+            at: at(base + m * MIN),
+            topic_id: topic,
+            text: text.to_owned(),
+        };
+        let note = Note {
+            at: at(base + 5 * MIN),
+            seq: 0,
+            text: "typed".to_owned(),
+        };
+        let notes = [
+            tn(30, Some(1), "ABC-2"),
+            tn(10, Some(1), "ABC-1"),
+            tn(40, Some(1), "ABC-1"),
+            tn(20, Some(2), "OTHER-9"),
+        ];
+        let r = day_report(d, &blocks, &[], &[topic(1, "a")], &[note], &notes);
+        assert_eq!(r.topics[0].description, "typed; ABC-1; ABC-2");
+        assert_eq!(csv_field(&r.topics[0].description), "typed; ABC-1; ABC-2");
     }
 
     #[test]

@@ -248,13 +248,85 @@ pub fn open_days(ctx: &Ctx) -> Vec<Day> {
     days
 }
 
+/// Branch notes for `days` (D38): derived on every read from the branch each turn
+/// recorded (`agent_turns.branch`), never stored as note rows, so a rule's `note_regex`
+/// edit or a re-sort applies to past days too. Each note sits under its session's topic
+/// with the day and time of the first turn that gave it.
+pub fn branch_notes(ctx: &Ctx, days: &[Day]) -> Result<Vec<report::TopicNote>> {
+    let Some((from, to)) = day_window(ctx, days)? else {
+        return Ok(Vec::new());
+    };
+    let conn = ctx.db.conn();
+    let (m, _) = matching::service::load(conn, &home())?;
+    let cutoff = ctx.config.day_cutoff;
+    let mut out: Vec<report::TopicNote> = Vec::new();
+    let turns = agent::service::turn_branches(
+        conn,
+        (from - OFFSET_SPREAD).as_millisecond(),
+        (to + OFFSET_SPREAD).as_millisecond(),
+    )?;
+    for (at, topic_id, rule_id, branch) in turns {
+        let day = day_of(at, cutoff);
+        if !days.contains(&day) {
+            continue;
+        }
+        let Some(text) = m.branch_note(rule_id, &branch) else {
+            continue;
+        };
+        if !out
+            .iter()
+            .any(|n| n.day == day && n.topic_id == topic_id && n.text == text)
+        {
+            out.push(report::TopicNote {
+                day,
+                at,
+                topic_id,
+                text,
+            });
+        }
+    }
+    Ok(out)
+}
+
 /// Rebuild the range's days, then build the report from their blocks.
 pub fn report(
     ctx: &mut Ctx,
     range: report::Range,
 ) -> std::result::Result<Vec<report::DayReport>, report::Error> {
-    refresh(ctx, &report::logic::days(range))?;
-    report::service::report(ctx, range)
+    let days = report::logic::days(range);
+    refresh(ctx, &days)?;
+    let notes = branch_notes(ctx, &days)?;
+    report::service::report(ctx, range, &notes)
+}
+
+/// Put each branch note of `day` on one Today row of its topic: the row of that topic
+/// covering the note's time, else the first row of that topic (`None`: an unsorted
+/// agent row). A note already on the row is not repeated; a topic with no row that
+/// day shows none.
+pub fn attach_topic_notes(
+    rows: &mut [TodayRow],
+    notes: &[report::TopicNote],
+    day: Day,
+    now: Instant,
+) {
+    let mut sorted: Vec<&report::TopicNote> = notes.iter().filter(|n| n.day == day).collect();
+    sorted.sort_by_key(|n| n.at.utc);
+    for n in sorted {
+        let same = |r: &TodayRow| match n.topic_id {
+            Some(t) => r.what.as_ref().is_some_and(|w| w.id.0 == t),
+            None => r.agent && r.what.is_none(),
+        };
+        let at = n.at.utc;
+        let i = rows
+            .iter()
+            .position(|r| same(r) && r.start.utc <= at && at < r.end.unwrap_or(now).utc)
+            .or_else(|| rows.iter().position(&same));
+        if let Some(r) = i.and_then(|i| rows.get_mut(i))
+            && !r.notes.contains(&n.text)
+        {
+            r.notes.push(n.text.clone());
+        }
+    }
 }
 
 /// Put each note on exactly one Today row. The owner is the report's rule
@@ -374,6 +446,58 @@ mod tests {
             .unwrap()
             .len();
         assert_eq!(n, 2);
+    }
+
+    /// Turns on `feat/ABC-1-x`, `main` and (rule 1's override) `issue-42`, all on topic
+    /// 1: the report and the Today row list each note once; trunks give none.
+    #[test]
+    fn branch_notes_reach_report_and_today_row() {
+        let mut ctx = Ctx {
+            db: open_in_memory().unwrap(),
+            clock: Box::new(FixedClock(at(T + 120 * MIN))),
+            config: Config::default(),
+        };
+        let c = ctx.db.conn();
+        c.execute_batch(
+            "INSERT INTO topics(name, created_at_ts) VALUES ('acme', 0);
+             INSERT INTO rules(kind, pattern, topic_id, created_at_ts, confirmed_at_ts, note_regex)
+               VALUES ('cwd', '/w', 1, 0, 0, 'issue-(\\d+)');",
+        )
+        .unwrap();
+        let turn = |sid: &str, rule: Option<i64>, s: i64, branch: &str| {
+            c.execute(
+                "INSERT OR IGNORE INTO agent_sessions(agent, session_id, started_at_ts, ended_at_ts, \
+                   active_ms, topic_id, rule_id) VALUES ('claude', ?1, ?2, ?2, 0, 1, ?3)",
+                rusqlite::params![sid, T, rule],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO agent_turns(agent, session_id, start_ts, end_ts, utc_offset, source, branch) \
+                 VALUES ('claude', ?1, ?2, ?3, 0, 'hook', ?4)",
+                rusqlite::params![sid, T + s * MIN, T + (s + 10) * MIN, branch],
+            )
+            .unwrap();
+        };
+        turn("a", None, 0, "feat/ABC-1-x");
+        turn("a", None, 20, "main");
+        turn("a", None, 40, "feat/ABC-1-x");
+        turn("b", Some(1), 60, "issue-42-y");
+        let day = day_of(at(T), ctx.config.day_cutoff);
+        let r = report(&mut ctx, report::Range::Day(day)).unwrap();
+        assert_eq!(r[0].topics[0].description, "ABC-1; 42");
+        let notes = branch_notes(&ctx, &[day]).unwrap();
+        let mut rows = vec![TodayRow {
+            what: Some(tracking::Topic {
+                id: tracking::TopicId(1),
+                name: "acme".to_owned(),
+            }),
+            agent: true,
+            start: at(T),
+            end: Some(at(T + 70 * MIN)),
+            notes: vec!["ABC-1".to_owned()],
+        }];
+        attach_topic_notes(&mut rows, &notes, day, at(T + 120 * MIN));
+        assert_eq!(rows[0].notes, ["ABC-1", "42"]);
     }
 
     #[test]

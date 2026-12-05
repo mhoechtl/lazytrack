@@ -140,7 +140,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 FormatArg::Csv => report::Format::Csv,
             };
             report::cmd::report(&mut ctx, range.as_deref(), format, &|c, days| {
-                Ok(rules::refresh(c, days)?)
+                rules::refresh(c, days)?;
+                Ok(rules::branch_notes(c, days)?)
             })?;
         }
         Command::Rules {

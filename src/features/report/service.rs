@@ -2,12 +2,13 @@
 //! Callers refresh attribution for the range first (see `compose::report`).
 
 use super::logic;
-use super::model::{DayReport, Error, Range};
+use super::model::{DayReport, Error, Range, TopicNote};
 use crate::core::ctx::Ctx;
 use crate::features::{attribution, review, tracking};
 
 /// One rounded report per day of `range`, oldest first. Empty days included.
-pub fn report(ctx: &Ctx, range: Range) -> Result<Vec<DayReport>, Error> {
+/// `topic_notes` are the branch notes of the range (`compose::branch_notes`).
+pub fn report(ctx: &Ctx, range: Range, topic_notes: &[TopicNote]) -> Result<Vec<DayReport>, Error> {
     let conn = ctx.db.conn();
     let days = logic::days(range);
     let (Some(first), Some(last)) = (days.first(), days.last()) else {
@@ -23,7 +24,7 @@ pub fn report(ctx: &Ctx, range: Range) -> Result<Vec<DayReport>, Error> {
         .into_iter()
         .map(|d| {
             logic::round(
-                &logic::day_report(d, &blocks, &split, &topics, &notes),
+                &logic::day_report(d, &blocks, &split, &topics, &notes, topic_notes),
                 cfg.round_minutes,
                 cfg.min_minutes,
             )

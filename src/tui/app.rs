@@ -315,6 +315,8 @@ fn load_today(ctx: &Ctx) -> Result<service::Today, String> {
     }
     let notes = service::notes(ctx.db.conn()).map_err(|e| e.to_string())?;
     compose::attach_notes(&mut rows, &blocks, &notes, day, cutoff, today.now);
+    let branch = compose::branch_notes(ctx, &[day]).map_err(|e| e.to_string())?;
+    compose::attach_topic_notes(&mut rows, &branch, day, today.now);
     today.rows = rows;
     Ok(today)
 }

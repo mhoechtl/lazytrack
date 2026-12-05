@@ -10,8 +10,21 @@ use crate::features::{review, tracking};
 pub struct TopicTotal {
     pub topic: String,
     pub seconds: i64,
-    /// The day's notes on this topic, joined with `; ` in time order.
+    /// The day's notes on this topic in time order, then its distinct branch notes,
+    /// joined with `; `.
     pub description: String,
+}
+
+/// A note derived from the branch an agent worked on (see `compose::branch_notes`),
+/// filed under its session's topic. Never stored: rebuilt from `agent_turns.branch`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TopicNote {
+    pub day: Day,
+    /// Start of the first turn that gave this note.
+    pub at: crate::core::time::Instant,
+    /// `None`: an unsorted session.
+    pub topic_id: Option<i64>,
+    pub text: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

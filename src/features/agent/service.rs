@@ -53,6 +53,26 @@ pub fn turns_for_attribution(conn: &Connection, from_ms: i64, to_ms: i64) -> Res
     Ok(out)
 }
 
+/// `(start, topic_id, rule_id, branch)` of one turn worked on a branch.
+pub type TurnBranch = (Instant, Option<i64>, Option<i64>, String);
+
+/// Turns overlapping `[from_ms, to_ms)` that recorded a branch, with their session's
+/// topic and placing rule, for branch notes. Private sessions store no branch, so they
+/// never appear.
+pub fn turn_branches(conn: &Connection, from_ms: i64, to_ms: i64) -> Result<Vec<TurnBranch>> {
+    let mut out = Vec::new();
+    for &agent in Agent::ALL {
+        out.extend(
+            store::turns_between(conn, agent, from_ms, to_ms)?
+                .into_iter()
+                .filter(|t| !t.private)
+                .filter_map(|t| Some((t.turn.start, t.topic_id, t.rule_id, t.branch?))),
+        );
+    }
+    out.sort_by_key(|t| t.0.utc);
+    Ok(out)
+}
+
 /// Lane rows for `day`, using the day cutoff and the current offset.
 pub fn day(
     ctx: &Ctx,
