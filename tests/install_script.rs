@@ -284,3 +284,54 @@ fn truncated_download_runs_nothing() {
         );
     }
 }
+
+/// A fake older cargo build in `~/.cargo/bin`.
+fn cargo_copy(e: &Env) -> PathBuf {
+    let dir = e.home().join(".cargo/bin");
+    std::fs::create_dir_all(&dir).unwrap();
+    executable(
+        &dir.join("lazytrack"),
+        "#!/bin/sh\necho \"lazytrack 0.1.0\"\n",
+    );
+    dir
+}
+
+#[test]
+fn another_copy_first_on_path_is_named_with_its_version_and_fix() {
+    let e = Env::new("shadow", "2.0.0");
+    let cargo_bin = cargo_copy(&e);
+    let o = e.install(None, Some(&cargo_bin));
+    assert!(o.status.success(), "{}", stderr(&o));
+    let out = stdout(&o);
+    let shadow: Vec<_> = out.lines().filter(|l| l.contains("runs first")).collect();
+    assert_eq!(shadow.len(), 1, "{out}");
+    let line = shadow[0];
+    let path = cargo_bin.join("lazytrack").display().to_string();
+    assert!(line.contains(&path), "{line}");
+    assert!(line.contains("0.1.0"), "{line}");
+    assert!(line.contains("cargo uninstall lazytrack"), "{line}");
+    assert!(!out.contains("another copy"), "listed twice: {out}");
+}
+
+#[test]
+fn other_copies_off_path_are_listed_and_one_copy_is_quiet() {
+    let e = Env::new("copies", "2.0.0");
+    cargo_copy(&e);
+    let local = e.home().join(".local/bin");
+    let o = e.install(None, Some(&local));
+    assert!(o.status.success(), "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(!out.contains("runs first"), "{out}");
+    let other: Vec<_> = out.lines().filter(|l| l.contains("another copy")).collect();
+    assert_eq!(other.len(), 1, "{out}");
+    assert!(other[0].contains("0.1.0"), "{out}");
+
+    let e = Env::new("single", "2.0.0");
+    let local = e.home().join(".local/bin");
+    let o = e.install(None, Some(&local));
+    let out = stdout(&o);
+    assert!(
+        !out.contains("runs first") && !out.contains("another copy"),
+        "{out}"
+    );
+}

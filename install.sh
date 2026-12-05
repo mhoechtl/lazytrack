@@ -68,6 +68,7 @@ main() {
     echo "installed $("$dest" --version 2>/dev/null || echo lazytrack) to $dest"
 
     if [ "$first" = yes ]; then alias_lt; fi
+    other_copies
 
     case ":${PATH:-}:" in
         *":$bindir:"*) ;;
@@ -103,6 +104,45 @@ alias_lt() {
     esac
     ln -s lazytrack "$link"
     echo "installed lt -> lazytrack"
+}
+
+# Two copies at once means the wrong one runs silently (an old cargo build first on
+# PATH, a launcher-started Claude Code finding another). Names each other copy, with
+# its version and the command that removes it. Never asks, never removes anything.
+other_copies() {
+    first_on_path=$(command -v lazytrack 2>/dev/null || true)
+    case "$first_on_path" in
+        /*) ;;
+        *) first_on_path= ;;
+    esac
+    if [ -n "$first_on_path" ] && ! same_file "$first_on_path" "$dest"; then
+        echo "$first_on_path ($(version_of "$first_on_path")) runs first on your PATH, not $dest; $(removal "$first_on_path")"
+    fi
+    for copy in "$HOME/.cargo/bin/lazytrack" /usr/local/bin/lazytrack /usr/bin/lazytrack; do
+        [ -f "$copy" ] && [ -x "$copy" ] || continue
+        same_file "$copy" "$dest" && continue
+        [ -n "$first_on_path" ] && same_file "$copy" "$first_on_path" && continue
+        echo "another copy: $copy ($(version_of "$copy")); $(removal "$copy")"
+    done
+}
+
+same_file() {
+    # Text only: POSIX test has no -ef. Both sides are paths this script builds or
+    # `command -v` returns, so a symlinked bin dir is the only miss (one extra line).
+    [ "$1" = "$2" ]
+}
+
+version_of() {
+    "$1" --version 2>/dev/null | head -n 1 || true
+}
+
+# The one command that removes (or upgrades) a copy, by where it lives.
+removal() {
+    case "$1" in
+        "$HOME"/.cargo/bin/*) echo "remove it with: cargo uninstall lazytrack" ;;
+        /usr/bin/*) echo "upgrade or remove it with your package manager" ;;
+        *) echo "remove it with: rm $1" ;;
+    esac
 }
 
 need() {
