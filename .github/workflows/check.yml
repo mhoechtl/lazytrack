@@ -3,6 +3,8 @@ name: check
 on:
   push:
   pull_request:
+  # Started by release.yml on the release PR, which GITHUB_TOKEN opened (D39).
+  workflow_dispatch:
 
 jobs:
   check:

@@ -38,4 +38,6 @@ Deliberately not used: `tokio`/`reqwest` (no async needed), `anyhow`/`thiserror`
 
 Release binaries are static musl builds (targets in [`release.yml`](../../.github/workflows/release.yml)), each built natively on a GitHub runner with `musl-gcc` from Ubuntu's `musl-tools` for the bundled SQLite. A glibc build would need the runner's glibc and fail on older distros. No cargo-dist: [`install.sh`](../../install.sh) is our own (alias question, one-line checksum abort), so a plain matrix in [`release.yml`](../../.github/workflows/release.yml) is enough and uses the same mise toolchain as CI (D24 in the [v0.2.0 decision log](../tickets/ROADMAP-v0.2.0.md#9-decision-log)).
 
+Versions, the changelog and the release tag come from release-please (googleapis/release-please-action in [`release.yml`](../../.github/workflows/release.yml)), not from a crate or a local tool (D39 in the [v0.2.0 decision log](../tickets/ROADMAP-v0.2.0.md#9-decision-log)).
+
 `actionlint` and `shellcheck` are pinned in [`mise.toml`](../../mise.toml) and run by `mise run check`.
