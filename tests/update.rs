@@ -63,6 +63,20 @@ impl Env {
     }
 
     fn update(&self, bin: &Path) -> Output {
+        // A binary copied just now can be briefly "text file busy" while another test
+        // thread forks with the copy's write fd open; retry that only.
+        for _ in 0..50 {
+            match self.update_once(bin) {
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                r => return r.unwrap(),
+            }
+        }
+        panic!("{} stayed busy", bin.display());
+    }
+
+    fn update_once(&self, bin: &Path) -> std::io::Result<Output> {
         Command::new(bin)
             .arg("update")
             .env_clear()
@@ -79,7 +93,6 @@ impl Env {
                 format!("file://{}", self.root.join("release").display()),
             )
             .output()
-            .unwrap()
     }
 }
 
@@ -108,7 +121,15 @@ fn text(o: &Output) -> String {
 }
 
 fn run_bin(bin: &Path) -> String {
-    String::from_utf8(Command::new(bin).arg("--version").output().unwrap().stdout).unwrap()
+    for _ in 0..50 {
+        match Command::new(bin).arg("--version").output() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            r => return String::from_utf8(r.unwrap().stdout).unwrap(),
+        }
+    }
+    panic!("{} stayed busy", bin.display());
 }
 
 #[test]
