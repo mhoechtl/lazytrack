@@ -29,6 +29,8 @@ Planned for V1. Versions are pinned when each is first added; a crate is not add
 | `ureq` | `export` (planned) | blocking HTTPS for the tracker API; no async runtime needed |
 | `proptest` (dev only) | `attribution` | property tests for the split |
 
+The update check and `lazytrack update` shell out to `curl` instead of adding `ureq` early: `install.sh` already needs curl, one GET a day does not justify a TLS stack, and self-update reuses `install.sh` (D37 in the [v0.2.0 decision log](../tickets/ROADMAP-v0.2.0.md#9-decision-log)).
+
 Deliberately not used: `tokio`/`reqwest` (no async needed), `anyhow`/`thiserror`, `dirs`, `globset`, `chrono` (one time crate only), `hyprland` (lags Hyprland releases), `zbus` (suspend is detected from the gap between monotonic and wall-clock time), `refinery`/`sqlx`, any hashing crate (event de-duplication uses a SQLite unique index on the event's own columns).
 
 

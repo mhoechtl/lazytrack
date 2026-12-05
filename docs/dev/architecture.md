@@ -26,6 +26,7 @@ src/
     report/          # day/week totals, Markdown/CSV
     export/          # Tracker trait, project sync, aggregation, outbox; trackers/toggl.rs
     setup/           # lazytrack setup, lazytrack doctor
+    update/          # update check, notice, lazytrack update (via curl and install.sh)
   tui/               # app shell, layout, key routing, theme
 migrations/          # NNN_name.sql
 claude-plugin/       # hooks.json, bin/ scripts, commands/ (`/track`)

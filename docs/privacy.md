@@ -1,6 +1,6 @@
 # Privacy: what lazytrack reads and stores
 
-lazytrack runs on your machine only. It makes no network calls and calls no LLM. Everything it records stays in local files you can read and delete.
+lazytrack runs on your machine only. It calls no LLM. Its only network call is the update check below, which sends nothing about you or your work. Everything it records stays in local files you can read and delete.
 
 This page covers what v0.2.0 builds. Field lists live in the code; each section links to the code that decides them.
 
@@ -11,6 +11,7 @@ This page covers what v0.2.0 builds. Field lists live in the code; each section 
 | Database | `$XDG_DATA_HOME/lazytrack/lazytrack.db`, usually `~/.local/share/lazytrack/`. `--db PATH` uses another file. | `default_path` in [`src/core/db.rs`](../src/core/db.rs) |
 | Spool (hook events waiting to be stored) | `$XDG_DATA_HOME/lazytrack/spool/` | `dir` in [`src/features/spool/service.rs`](../src/features/spool/service.rs) |
 | Hook markers | `$XDG_STATE_HOME/lazytrack/`, usually `~/.local/state/lazytrack/` | [`claude-plugin/bin/lazytrack-hook`](../claude-plugin/bin/lazytrack-hook), `hook_state_dir` in [`src/features/claude/service.rs`](../src/features/claude/service.rs) |
+| Update check cache | `$XDG_CACHE_HOME/lazytrack/`, usually `~/.cache/lazytrack/` | `cache_dir` in [`src/features/update/service.rs`](../src/features/update/service.rs) |
 | Config (rules you write) | `$XDG_CONFIG_HOME/lazytrack/config.toml` | `default_path` in [`src/core/config.rs`](../src/core/config.rs) |
 
 The spool is independent of `--db`: hook events always go to the default spool, and whichever database the next `lazytrack` run opens drains it.
@@ -63,6 +64,7 @@ The plugin's hook wrapper ([`claude-plugin/bin/lazytrack-hook`](../claude-plugin
 - `hook-missing`: the wrapper found no `lazytrack` binary (first miss in the content, last miss as the file time).
 - `hook-failed`: the binary exited with an error.
 - `hook-notice-day`: the date the "lazytrack not found" notice was last shown in Claude Code.
+- `hook-binary`: the path and version of the `lazytrack` binary the hook last ran, written by `lazytrack event claude` (`record_hook_binary` in [`service.rs`](../src/features/claude/service.rs)). `lazytrack status` names it when it differs from the binary you ran.
 
 `lazytrack status` reports the first two and removes them once reported (`status` in [`cmd.rs`](../src/features/claude/cmd.rs)). `hook-notice-day` stays until you delete it.
 
@@ -87,3 +89,18 @@ The plugin's hook wrapper ([`claude-plugin/bin/lazytrack-hook`](../claude-plugin
 - Window watcher: not built in this version; nothing reads window titles or URLs.
 - Toggl sync: not built in this version; nothing is sent to Toggl.
 - Usage counters: not built in this version; nothing counts or sends usage.
+
+## Update check
+
+**Contacts:** GitHub's latest-release API, `LATEST_API` in [`src/features/update/service.rs`](../src/features/update/service.rs), with a plain `curl` GET. The only thing sent besides what any HTTPS request carries (your IP address) is the User-Agent `lazytrack/<version>`. No activity, topic, path or id is sent.
+
+**When:**
+
+- A CLI command run in a terminal, or the TUI, starts the check in the background when the last attempt is a day old (`CHECK_EVERY_MS` in [`logic.rs`](../src/features/update/logic.rs)). No command waits for it; a command whose stderr is not a terminal never starts it. `lazytrack event` (the hook) and `report --format csv` never check or print a notice.
+- `lazytrack update` checks right away. If the binary is the one `install.sh` put in `~/.local/bin`, it downloads that release's `install.sh` from GitHub and runs it, which fetches the tarball and `SHA256SUMS` and replaces the binary only if the checksum matches. Other copies are never replaced.
+
+**Stores:** in the update cache dir, GitHub's response (only `tag_name` is read) and an empty stamp file whose time is the last attempt. In the hook markers dir, `update-notice-day`: the date the CLI last showed the notice.
+
+**Turn off:** set `LAZYTRACK_NO_UPDATE_CHECK=1` in your environment. `lazytrack update` still works when you run it.
+
+**Delete:** `rm -r ~/.cache/lazytrack/ ~/.local/state/lazytrack/update-notice-day`.

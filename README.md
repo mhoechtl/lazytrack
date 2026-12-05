@@ -32,7 +32,9 @@ Upgrading from a build named `lt` in `~/.cargo/bin`: that old file keeps running
 curl -fsSL https://github.com/mhoechtl/lazytrack/releases/latest/download/install.sh | sh
 ```
 
-This installs `~/.local/bin/lazytrack` for the Linux targets built in [`release.yml`](.github/workflows/release.yml) after an integrity check against the release's `SHA256SUMS`. It needs no `sudo`. On a first install it offers the short command `lt` (Enter for yes); an existing `lt` is never touched. Run the same line again to upgrade; your database and config stay as they are.
+This installs `~/.local/bin/lazytrack` for the Linux targets built in [`release.yml`](.github/workflows/release.yml) after an integrity check against the release's `SHA256SUMS`. It needs no `sudo`. On a first install it offers the short command `lt` (Enter for yes); an existing `lt` is never touched. Upgrade with `lazytrack update` (or run the same line again); your database and config stay as they are. If another copy of `lazytrack` (an old `cargo install`, a package) would run instead, the installer names it and how to remove it, and `lazytrack status` shows which binary is running.
+
+lazytrack tells you in one line when a new version is out, at most once a day. It asks GitHub for the latest version number once a day in the background, sending nothing but its version; set `LAZYTRACK_NO_UPDATE_CHECK=1` to turn that off ([docs/privacy.md](docs/privacy.md#update-check)). For a `cargo install` or package copy, `lazytrack update` prints the command to upgrade it instead of replacing it.
 
 Without the script: download `lazytrack-<arch>-unknown-linux-musl.tar.gz` and `SHA256SUMS` from the [latest release](https://github.com/mhoechtl/lazytrack/releases/latest), run `sha256sum -c --ignore-missing SHA256SUMS`, and unpack `lazytrack` into a directory on your `PATH`.
 
