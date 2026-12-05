@@ -77,4 +77,4 @@ These go against the one rule or the privacy rule, so they are declined even whe
 3. **Review.** Open requests are read when this page is reviewed, sorted by 👍 count. Requests with support that pass the one rule move into "Down the road" or higher. Reactions are a signal, not a vote: fit with the direction decides.
 4. **Linking.** Once an item has an issue, its entry here links to it, and the issue is where progress is tracked.
 
-Bugs and questions use the other [issue templates](https://github.com/mhoechtl/lazytrack/issues/new/choose).
+Bugs use the [bug report form](https://github.com/mhoechtl/lazytrack/issues/new/choose); questions go to [Discussions](https://github.com/mhoechtl/lazytrack/discussions).

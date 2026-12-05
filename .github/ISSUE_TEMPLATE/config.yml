@@ -6,3 +6,6 @@ contact_links:
   - name: What lazytrack stores
     url: https://github.com/mhoechtl/lazytrack/blob/main/docs/privacy.md
     about: What each source reads and stores, and how to delete it.
+  - name: Questions
+    url: https://github.com/mhoechtl/lazytrack/discussions
+    about: Ask how something works or share how you use lazytrack.
