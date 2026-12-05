@@ -201,3 +201,37 @@ fn status_reports_missed_period_once() {
     assert!(st(&dir).contains("last Claude event"));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// The hook records which binary it ran; status names this binary, and the hook's
+/// only when it differs.
+#[test]
+fn status_names_the_binary_and_a_different_hook_binary() {
+    let dir = fresh_dir("binary");
+    let db = dir.join("t.db");
+    let st = || {
+        let out = lazytrack(&dir, &["--db", db.to_str().unwrap(), "status"], b"");
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let me = std::fs::canonicalize(env!("CARGO_BIN_EXE_lazytrack")).unwrap();
+    let line = format!(
+        "binary {} (lazytrack {})",
+        me.display(),
+        env!("CARGO_PKG_VERSION")
+    );
+    hook(
+        &dir,
+        r#"{"session_id":"s1","cwd":"/nowhere","hook_event_name":"SessionStart"}"#,
+    );
+    let s = st();
+    assert!(s.contains(&line), "{s}");
+    assert!(!s.contains("Claude hook last ran"), "{s}");
+    let marker = dir.join("state/lazytrack/hook-binary");
+    std::fs::write(&marker, "/opt/old/lazytrack\n0.1.0\n").unwrap();
+    let s = st();
+    assert!(
+        s.contains("Claude hook last ran /opt/old/lazytrack (lazytrack 0.1.0)"),
+        "{s}"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}

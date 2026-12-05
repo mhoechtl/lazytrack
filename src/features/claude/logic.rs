@@ -322,9 +322,35 @@ pub fn hook_line(f: HookFacts, supported: u32, when: &dyn Fn(i64) -> String) -> 
     out
 }
 
+/// One line when the hook last ran another binary or version than `me`; both are
+/// `(path, version)`.
+#[must_use]
+pub fn binary_line(hook: Option<&(String, String)>, me: &(String, String)) -> Option<String> {
+    let (path, version) = hook.filter(|h| *h != me)?;
+    Some(format!(
+        "Claude hook last ran {path} (lazytrack {version}), not this binary"
+    ))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    #[test]
+    fn binary_line_only_when_hook_ran_another_copy() {
+        let me = ("/a/lazytrack".to_string(), "0.2.0".to_string());
+        assert_eq!(super::binary_line(None, &me), None);
+        assert_eq!(super::binary_line(Some(&me.clone()), &me), None);
+        let old = ("/a/lazytrack".to_string(), "0.1.0".to_string());
+        let line = super::binary_line(Some(&old), &me).unwrap();
+        assert!(line.contains("0.1.0"), "{line}");
+        let other = ("/b/lazytrack".to_string(), "0.2.0".to_string());
+        assert!(
+            super::binary_line(Some(&other), &me)
+                .unwrap()
+                .contains("/b/")
+        );
+    }
+
     use super::*;
 
     fn hl(f: HookFacts) -> HookLine {

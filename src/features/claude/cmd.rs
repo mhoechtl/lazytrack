@@ -28,6 +28,10 @@ pub fn event(redact: &dyn Fn(&str) -> Option<i64>) {
     if let Ok(dir) = spool::service::dir() {
         let _ = spool::service::append(&dir, SOURCE, &line);
     }
+    // Lets `lazytrack status` say when the hook runs another copy than the shell.
+    if let Ok(dir) = service::hook_state_dir() {
+        service::record_hook_binary(&dir);
+    }
 }
 
 /// The spool line for one hook input. A private session keeps no `cwd`, and its
@@ -95,6 +99,10 @@ pub fn status(conn: &rusqlite::Connection, offset: jiff::tz::Offset) {
     };
     let line = logic::hook_line(facts, super::HOOK_VERSION, &when);
     println!("{}", line.text);
+    let hook = service::hook_binary(&dir);
+    if let Some(l) = logic::binary_line(hook.as_ref(), &service::this_binary()) {
+        println!("{l}");
+    }
     if line.clear_missing {
         let _ = std::fs::remove_file(dir.join(service::MISSING_MARKER));
     }

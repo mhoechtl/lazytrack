@@ -364,6 +364,39 @@ pub fn hook_state_dir() -> Result<std::path::PathBuf> {
 /// Marker names written by the hook wrapper.
 pub const MISSING_MARKER: &str = "hook-missing";
 pub const FAILED_MARKER: &str = "hook-failed";
+/// Written by `lazytrack event claude`: the path and version of the binary the hook ran.
+pub const BINARY_MARKER: &str = "hook-binary";
+
+/// The running binary as `(path, version)`.
+#[must_use]
+pub fn this_binary() -> (String, String) {
+    let path = std::env::current_exe().map_or_else(|_| "?".into(), |p| p.display().to_string());
+    (path, env!("CARGO_PKG_VERSION").to_string())
+}
+
+/// Records this binary in [`BINARY_MARKER`] when it differs from what is there, so
+/// a hook event costs one small read. Best effort, silent.
+pub fn record_hook_binary(state_dir: &Path) {
+    let (path, version) = this_binary();
+    let content = format!("{path}\n{version}\n");
+    let file = state_dir.join(BINARY_MARKER);
+    if std::fs::read_to_string(&file).is_ok_and(|c| c == content) {
+        return;
+    }
+    let tmp = state_dir.join(format!("{BINARY_MARKER}.{}", std::process::id()));
+    let _ = std::fs::create_dir_all(state_dir);
+    if std::fs::write(&tmp, content).is_ok() && std::fs::rename(&tmp, &file).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// The `(path, version)` the hook last ran, if recorded.
+#[must_use]
+pub fn hook_binary(state_dir: &Path) -> Option<(String, String)> {
+    let s = std::fs::read_to_string(state_dir.join(BINARY_MARKER)).ok()?;
+    let mut lines = s.lines();
+    Some((lines.next()?.to_string(), lines.next()?.to_string()))
+}
 
 /// Epoch seconds in a marker's content, in ms. Unreadable or garbled: `None`.
 fn marker_ms(path: &Path) -> Option<i64> {

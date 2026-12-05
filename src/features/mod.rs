@@ -7,3 +7,4 @@ pub mod report;
 pub mod review;
 pub mod spool;
 pub mod tracking;
+pub mod update;

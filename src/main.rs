@@ -7,7 +7,7 @@ use lazytrack::core::config;
 use lazytrack::core::ctx::Ctx;
 use lazytrack::core::db;
 use lazytrack::core::time::SystemClock;
-use lazytrack::features::{claude, matching, report, review, spool, tracking};
+use lazytrack::features::{claude, matching, report, review, spool, tracking, update};
 
 fn main() -> std::process::ExitCode {
     match run() {
@@ -29,12 +29,43 @@ fn event(db: Option<&std::path::Path>, source: &str) {
     }
 }
 
+/// The once-a-day "new version" line. Never on output a script parses; the TUI shows
+/// its own, and `event` and `update` never get here.
+fn update_notice(ctx: &Ctx, command: &Command) {
+    if matches!(
+        command,
+        Command::Report {
+            format: FormatArg::Csv,
+            ..
+        }
+    ) {
+        return;
+    }
+    let now = ctx.clock.now();
+    let today = now.offset.to_datetime(now.utc).date().to_string();
+    update::cmd::notice(&today, now.utc.as_millisecond());
+}
+
+fn status(ctx: &Ctx, unknown_spool: usize) -> Result<(), Box<dyn std::error::Error>> {
+    tracking::cmd::status(ctx, review::service::status(ctx)?);
+    update::cmd::status();
+    claude::cmd::status(ctx.db.conn(), ctx.clock.now().offset);
+    if unknown_spool > 0 {
+        println!("{unknown_spool} spool files from unknown sources (not stored)");
+    }
+    Ok(())
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     // Hooks call this; it must not depend on config, and only reads the DB.
     if let Some(Command::Event { source, .. }) = &cli.command {
         event(cli.db.as_deref(), source);
         return Ok(());
+    }
+    // Needs no config or database; a broken database must not block the fix.
+    if let Some(Command::Update) = &cli.command {
+        return Ok(update::cmd::update()?);
     }
     // Read-only: a missing config file yields defaults and creates nothing.
     let config = config::load(&config::default_path()?)?;
@@ -84,6 +115,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let Some(command) = cli.command else {
         return lazytrack::tui::run(&mut ctx);
     };
+    update_notice(&ctx, &command);
     match command {
         Command::Start { topic, at } => {
             let joined = topic.join(" ");
@@ -95,13 +127,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             )?;
         }
         Command::Stop => tracking::cmd::stop(review::service::stop(&mut ctx)?),
-        Command::Status => {
-            tracking::cmd::status(&ctx, review::service::status(&ctx)?);
-            claude::cmd::status(ctx.db.conn(), ctx.clock.now().offset);
-            if unknown_spool > 0 {
-                println!("{unknown_spool} spool files from unknown sources (not stored)");
-            }
-        }
+        Command::Status => status(&ctx, unknown_spool)?,
         Command::Break { length, at } => {
             tracking::cmd::take_break(&mut ctx, at.as_deref(), length.as_deref())?;
         }
@@ -128,7 +154,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Command::Topic {
             command: TopicCommand::Rename { old, new },
         } => tracking::cmd::rename(&mut ctx, &old, &new, &rules::merge_topic)?,
-        Command::Event { .. } => {}
+        Command::Event { .. } | Command::Update => {}
     }
     Ok(())
 }

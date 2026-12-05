@@ -9,7 +9,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 #[command(
     name = "lazytrack",
     version,
-    after_help = "Privacy: what lazytrack reads and stores:\nhttps://github.com/mhoechtl/lazytrack/blob/main/docs/privacy.md"
+    after_help = "Once a day lazytrack asks GitHub for the latest version number and says when\none is out; LAZYTRACK_NO_UPDATE_CHECK=1 turns that off.\n\nPrivacy: what lazytrack reads, stores and contacts:\nhttps://github.com/mhoechtl/lazytrack/blob/main/docs/privacy.md"
 )]
 pub struct Cli {
     /// Use this database file instead of the default location.
@@ -67,6 +67,9 @@ pub enum Command {
         #[command(subcommand)]
         command: TopicCommand,
     },
+    /// Update to the latest release. Replaces the binary only if install.sh put it
+    /// in ~/.local/bin; for a cargo or package install, prints the command to run.
+    Update,
     /// Append stdin JSON to the spool (for hooks). Silent, always exits 0.
     Event {
         /// Spool name: letters, digits, `_` or `-`.

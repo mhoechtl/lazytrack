@@ -21,6 +21,7 @@ use crate::features::review;
 use crate::features::tracking::service::{self, Breaked, Started, Status, Stopped, TodayRow};
 use crate::features::tracking::view::{self, Effect, HINTS, Msg, State};
 use crate::features::tracking::{Slot, Topic, TopicId, logic};
+use crate::features::update;
 
 const TABS: &[&str] = &["Inbox", "Today", "Week", "Rules"];
 const TODAY: usize = 1;
@@ -45,6 +46,10 @@ struct App {
     lane: agent::view::State,
     week: report::view::State,
     help: bool,
+    /// "New version" line, shown once per launch in the tab bar.
+    update: Option<String>,
+    /// Background refresh of the update cache; never waited on by the loop.
+    update_check: Option<std::thread::JoinHandle<Option<String>>>,
 }
 
 /// Open the TUI and run until quit. `ratatui::init` also installs a panic hook
@@ -64,13 +69,27 @@ pub fn run(ctx: &mut Ctx) -> Result<(), Box<dyn std::error::Error>> {
         lane: agent::view::State::default(),
         week: report::view::State::default(),
         help: false,
+        update: None,
+        update_check: None,
     };
+    if !update::service::opted_out() {
+        app.update = update::service::notice();
+        app.update_check = update::service::refresh_on_thread(ctx.clock.now().utc.as_millisecond());
+    }
     reload(ctx, &mut app);
     loop {
         terminal.draw(|f| draw(f, &app))?;
         if !event::poll(TICK)? {
             // Reload so CLI changes from other terminals and day rollover show up.
             reload(ctx, &mut app);
+            if app
+                .update_check
+                .as_ref()
+                .is_some_and(std::thread::JoinHandle::is_finished)
+                && let Some(h) = app.update_check.take()
+            {
+                app.update = h.join().ok().flatten().or(app.update.take());
+            }
             continue;
         }
         let Event::Key(key) = event::read()? else {
@@ -475,6 +494,13 @@ fn draw(frame: &mut Frame, app: &App) {
             Style::default().add_modifier(Modifier::DIM)
         };
         spans.push(Span::styled(*name, style));
+    }
+    if let Some(u) = &app.update {
+        spans.push(Span::raw("   "));
+        spans.push(Span::styled(
+            u.as_str(),
+            Style::default().add_modifier(Modifier::BOLD),
+        ));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), tabs);
     let view_hints = if app.tab == WEEK {
