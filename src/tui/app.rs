@@ -529,6 +529,7 @@ fn draw_help(frame: &mut Frame) {
         "n      add a note",
         "j k    select row (↑ ↓ too); j at the end enters lane",
         "a r    in lane: pick topic, r = always this repo",
+        "Enter  in lane: accept the suggested repo topic (and rule)",
         "a      reassign row (Enter on empty = break)",
         "e      edit row times HH:MM-HH:MM",
         "d      delete row",

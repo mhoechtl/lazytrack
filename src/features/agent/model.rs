@@ -158,6 +158,9 @@ pub struct LaneRow {
     /// Redacted: no `cwd` to build a repo rule from.
     pub private: bool,
     pub branch: Option<String>,
+    /// Topic name offered for an unsorted session with an `origin` remote: the repo
+    /// name ([`repo_topic`](super::logic::repo_topic)). Enter accepts it as a repo rule.
+    pub suggestion: Option<String>,
     /// Turns clipped to the day window.
     pub spans: Vec<(Instant, Instant)>,
     pub active_seconds: i64,

@@ -1,5 +1,6 @@
 //! Agent lane under the Today view: one line per session. `a` picks a topic for a
-//! session, then `r` makes it a rule for the repo.
+//! session, then `r` makes it a rule for the repo. Enter on an unsorted session with a
+//! suggested repo topic does both at once.
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
@@ -174,6 +175,16 @@ fn on_key(state: &mut State, key: KeyEvent) -> Effect {
                 }
                 Effect::None
             }
+            KeyCode::Enter => match state.rows.get(state.selected) {
+                Some(r) if !r.private => match &r.suggestion {
+                    Some(topic) => Effect::RuleForRepo {
+                        session: (r.agent, r.session_id.clone()),
+                        topic: topic.clone(),
+                    },
+                    None => Effect::None,
+                },
+                _ => Effect::None,
+            },
             KeyCode::Char('r') => match offer {
                 Some((session, topic))
                     if state.rows.iter().any(|r| {
@@ -217,10 +228,14 @@ fn row_line(r: &LaneRow, selected: bool) -> Line<'static> {
             Style::default().add_modifier(Modifier::DIM),
         ));
     }
-    parts.push(Span::raw(match &r.topic {
-        Some(t) => format!("  → {t}"),
-        None => "  ?".to_owned(),
-    }));
+    match (&r.topic, &r.suggestion) {
+        (Some(t), _) => parts.push(Span::raw(format!("  → {t}"))),
+        (None, Some(s)) => parts.push(Span::styled(
+            format!("  ? {s} (Enter)"),
+            Style::default().add_modifier(Modifier::DIM),
+        )),
+        (None, None) => parts.push(Span::raw("  ?")),
+    }
     parts.push(Span::styled(
         format!("  {spans}"),
         Style::default().add_modifier(Modifier::DIM),
@@ -264,4 +279,57 @@ pub fn draw(state: &State, frame: &mut Frame, area: Rect) {
             .map(|(i, r)| row_line(r, state.focused && i == state.selected)),
     );
     frame.render_widget(Paragraph::new(lines), area);
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crossterm::event::KeyModifiers;
+
+    fn row(suggestion: Option<&str>) -> LaneRow {
+        LaneRow {
+            agent: Agent::Claude,
+            session_id: "s".to_owned(),
+            label: "x".to_owned(),
+            topic_id: None,
+            topic: None,
+            by_rule: false,
+            private: false,
+            branch: None,
+            suggestion: suggestion.map(str::to_owned),
+            spans: Vec::new(),
+            active_seconds: 0,
+        }
+    }
+
+    fn enter() -> Msg {
+        Msg::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+    }
+
+    #[test]
+    fn enter_accepts_the_suggested_repo_topic_as_a_repo_rule() {
+        let mut st = State {
+            rows: vec![row(Some("acme-api"))],
+            focused: true,
+            ..State::default()
+        };
+        assert_eq!(
+            update(&mut st, enter()),
+            Effect::RuleForRepo {
+                session: (Agent::Claude, "s".to_owned()),
+                topic: "acme-api".to_owned(),
+            }
+        );
+        let mut st = State {
+            rows: vec![row(None)],
+            focused: true,
+            ..State::default()
+        };
+        assert_eq!(
+            update(&mut st, enter()),
+            Effect::None,
+            "no suggestion, no rule"
+        );
+    }
 }

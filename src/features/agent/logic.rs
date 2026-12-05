@@ -12,6 +12,19 @@ fn basename(cwd: &str) -> String {
         .to_owned()
 }
 
+/// Topic name for a repo: the last path segment of its remote without `.git`, e.g.
+/// `acme-api` for `git@github.com:acme/acme-api.git` or `https://host/acme/acme-api`.
+#[must_use]
+pub fn repo_topic(remote: &str) -> Option<String> {
+    let last = remote
+        .trim()
+        .trim_end_matches('/')
+        .rsplit(['/', ':'])
+        .next()?;
+    let name = last.strip_suffix(".git").unwrap_or(last);
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
 /// Lane rows for the window `[from, to)`: turns clipped to it, grouped by session in
 /// order of first turn.
 #[must_use]
@@ -58,6 +71,9 @@ pub fn lane_rows(turns: &[StoredTurn], from: jiff::Timestamp, to: jiff::Timestam
                     by_rule: t.rule_id.is_some(),
                     private: t.private,
                     branch: t.branch.clone(),
+                    suggestion: (t.topic_id.is_none() && !t.private)
+                        .then(|| t.git_remote.as_deref().and_then(repo_topic))
+                        .flatten(),
                     spans: vec![span],
                     active_seconds: secs,
                 },
@@ -103,6 +119,32 @@ mod tests {
                 source: TurnSource::Hook,
             },
         }
+    }
+
+    #[test]
+    fn repo_topic_from_ssh_and_https_and_only_when_unsorted() {
+        assert_eq!(
+            repo_topic("git@github.com:acme/acme-api.git").as_deref(),
+            Some("acme-api")
+        );
+        assert_eq!(
+            repo_topic("https://github.com/acme/acme-api/").as_deref(),
+            Some("acme-api")
+        );
+        assert_eq!(repo_topic("git@host:solo.git").as_deref(), Some("solo"));
+        let mut t = turn(Agent::Claude, "s", 0, MIN);
+        t.git_remote = Some("git@github.com:acme/acme-api.git".to_owned());
+        let rows = lane_rows(&[t.clone()], ts(0), ts(MIN));
+        assert_eq!(rows[0].suggestion.as_deref(), Some("acme-api"));
+        t.topic_id = Some(1);
+        assert_eq!(lane_rows(&[t.clone()], ts(0), ts(MIN))[0].suggestion, None);
+        t.topic_id = None;
+        t.git_remote = None;
+        assert_eq!(
+            lane_rows(&[t], ts(0), ts(MIN))[0].suggestion,
+            None,
+            "no remote"
+        );
     }
 
     #[test]
