@@ -1,6 +1,6 @@
 name: Feature request
 description: Suggest something that makes time tracking lazier
-labels: ["enhancement"]
+labels: ["enhancement", "needs votes"]
 body:
   - type: markdown
     attributes:

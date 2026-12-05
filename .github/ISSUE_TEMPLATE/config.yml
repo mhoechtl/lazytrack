@@ -9,3 +9,6 @@ contact_links:
   - name: Questions
     url: https://github.com/mhoechtl/lazytrack/discussions
     about: Ask how something works or share how you use lazytrack.
+  - name: Security vulnerability
+    url: https://github.com/mhoechtl/lazytrack/security/advisories/new
+    about: Report privately, never as a public issue. See SECURITY.md.
