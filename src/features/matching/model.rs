@@ -47,6 +47,9 @@ pub struct Rule {
     pub non_work: bool,
     /// UTC unix ms of creation, last edit or last re-pick; newer wins a length tie.
     pub confirmed_at: i64,
+    /// Regex that pulls the note out of a branch name for sessions this rule placed,
+    /// instead of [`DEFAULT_NOTE_REGEX`](super::logic::DEFAULT_NOTE_REGEX).
+    pub note_regex: Option<String>,
 }
 
 /// What a session offers for matching. Text never leaves this struct.
@@ -68,6 +71,9 @@ pub struct Hit {
 pub struct Matcher {
     pub(super) rules: Vec<(Rule, Regex)>,
     pub(super) active: HashSet<i64>,
+    /// Compiled `note_regex` of the rules that have a valid one.
+    pub(super) notes: Vec<(i64, Regex)>,
+    pub(super) default_note: Option<Regex>,
 }
 
 /// A rule as written in the `lazytrack rules edit` file. `topic` is a topic name.
@@ -84,6 +90,8 @@ pub struct RuleDoc {
     pub redact: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub non_work: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note_regex: Option<String>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]

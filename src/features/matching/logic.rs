@@ -11,6 +11,38 @@ use super::model::{Diff, Hit, Matcher, Rule, RuleDoc, RuleError, RuleKind, Subje
 /// Upper bound on a compiled rule, so a pathological pattern cannot eat memory.
 const REGEX_SIZE_LIMIT: usize = 1 << 20;
 
+/// Ticket key pulled from a branch name for its note, e.g. `ABC-123` from
+/// `feat/ABC-123-login`. A rule's `note_regex` replaces it for the sessions it places.
+pub const DEFAULT_NOTE_REGEX: &str = r"[A-Z][A-Z0-9]+-\d+";
+
+/// Branches that name no piece of work, so they give no note. `HEAD` is what git
+/// reports for a detached HEAD.
+const NO_NOTE_BRANCHES: &[&str] = &["main", "master", "develop", "HEAD"];
+
+fn note_regex(pattern: &str) -> Option<Regex> {
+    RegexBuilder::new(pattern)
+        .size_limit(REGEX_SIZE_LIMIT)
+        .build()
+        .ok()
+}
+
+/// The note for work on `branch`: the first capture group of `re`, else its whole
+/// match, else the whole branch name. `None` for main, master, develop and HEAD.
+#[must_use]
+pub fn branch_note(branch: &str, re: Option<&Regex>) -> Option<String> {
+    let branch = branch.trim();
+    if branch.is_empty() || NO_NOTE_BRANCHES.contains(&branch) {
+        return None;
+    }
+    let found = re.and_then(|re| re.captures(branch)).and_then(|c| {
+        c.get(1)
+            .or_else(|| c.get(0))
+            .map(|m| m.as_str().to_owned())
+            .filter(|s| !s.is_empty())
+    });
+    Some(found.unwrap_or_else(|| branch.to_owned()))
+}
+
 /// Translate a path glob into an anchored regex. `*` and `?` stay inside one path
 /// segment, `**` crosses segments, a leading `~` is `home`, and a match also covers
 /// every subdirectory. `None` for an empty glob or `~` without a home.
@@ -98,6 +130,10 @@ impl Matcher {
     pub fn new(rules: Vec<Rule>, active: HashSet<i64>, home: &str) -> (Self, usize) {
         let mut skipped = 0;
         let mut compiled = Vec::with_capacity(rules.len());
+        let notes = rules
+            .iter()
+            .filter_map(|r| Some((r.id, note_regex(r.note_regex.as_deref()?)?)))
+            .collect();
         for r in rules {
             match compile(r.kind, &r.pattern, home) {
                 Some(re) => compiled.push((r, re)),
@@ -108,6 +144,8 @@ impl Matcher {
             Self {
                 rules: compiled,
                 active,
+                notes,
+                default_note: note_regex(DEFAULT_NOTE_REGEX),
             },
             skipped,
         )
@@ -147,6 +185,17 @@ impl Matcher {
         self.matching(s).filter(|r| r.redact).map(|r| r.id).min()
     }
 
+    /// Note for work on `branch` in a session placed by `rule_id` (none: a manual pick
+    /// or unsorted): that rule's `note_regex` when it has one, else the default.
+    #[must_use]
+    pub fn branch_note(&self, rule_id: Option<i64>, branch: &str) -> Option<String> {
+        let re = rule_id
+            .and_then(|id| self.notes.iter().find(|(r, _)| *r == id))
+            .map(|(_, re)| re)
+            .or(self.default_note.as_ref());
+        branch_note(branch, re)
+    }
+
     /// Active topic of one redact rule; `None` for any other rule, so a stale id
     /// never pulls a private session onto an unrelated topic.
     #[must_use]
@@ -171,6 +220,7 @@ const HEADER: &str = "\
 # topic = \"Acme\"        # an existing topic name; optional
 # redact = true         # keep duration, drop title and directory
 # non_work = true       # never exported
+# note_regex = \"(\\d+)\"  # branch note: first group or match; default a ticket key
 #
 # cwd and git_remote take globs: * and ? stay inside one directory, ** crosses
 # directories, ~ is your home, and a match covers every subdirectory.
@@ -291,6 +341,13 @@ pub fn parse_rules(
             };
             errors.push(err(n, what.to_owned()));
         }
+        if let Some(re) = &d.note_regex {
+            if re.trim().is_empty() {
+                d.note_regex = None;
+            } else if note_regex(re).is_none() {
+                errors.push(err(n, "note_regex is not a valid regex".to_owned()));
+            }
+        }
         match seen.get(&(kind, d.pattern.clone())) {
             Some(first) => errors.push(err(n, format!("same kind and pattern as rule {first}"))),
             None => {
@@ -368,6 +425,7 @@ mod tests {
             redact: false,
             non_work: false,
             confirmed_at: 0,
+            note_regex: None,
         }
     }
 
@@ -503,6 +561,7 @@ mod tests {
             topic: None,
             redact: false,
             non_work: false,
+            note_regex: None,
         }
     }
 
@@ -547,6 +606,25 @@ mod tests {
     }
 
     #[test]
+    fn branch_note_key_then_branch_then_none_for_trunks() {
+        let def = note_regex(DEFAULT_NOTE_REGEX);
+        let n = |b: &str| branch_note(b, def.as_ref());
+        assert_eq!(n("feat/ABC-123-login").as_deref(), Some("ABC-123"));
+        assert_eq!(n("fix-typo").as_deref(), Some("fix-typo"));
+        for trunk in ["main", "master", "develop", "HEAD"] {
+            assert_eq!(n(trunk), None, "{trunk}");
+        }
+        let mut r = rule(4, RuleKind::Cwd, "/w", Some(1));
+        r.note_regex = Some(r"issue-(\d+)".to_owned());
+        let m = matcher(vec![r], &[1]);
+        assert_eq!(m.branch_note(Some(4), "issue-77-x").as_deref(), Some("77"));
+        assert_eq!(
+            m.branch_note(None, "AB-1-issue-77").as_deref(),
+            Some("AB-1")
+        );
+    }
+
+    #[test]
     fn validation_errors() {
         let bad = |text: &str| parse_rules(text, &topics(), &[7]).unwrap_err();
         let one = |text: &str| {
@@ -567,6 +645,10 @@ mod tests {
         assert!(
             one("[[rule]]\nkind = \"cwd\"\npattern = \"/x\"\ncolour = 1")
                 .contains("not a valid rules file")
+        );
+        assert!(
+            one("[[rule]]\nkind = \"cwd\"\npattern = \"/x\"\nnote_regex = \"(\"")
+                .contains("note_regex")
         );
         let ok = parse_rules(
             "[[rule]]\nkind = \"cwd\"\npattern = \"/x\"\ntopic = \"acme\"",

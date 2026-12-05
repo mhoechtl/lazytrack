@@ -49,6 +49,7 @@ pub fn docs(conn: &Connection) -> Result<Vec<RuleDoc>> {
             }),
             redact: r.redact,
             non_work: r.non_work,
+            note_regex: r.note_regex,
         })
         .collect())
 }
@@ -126,6 +127,7 @@ pub fn apply(
             topic_id: topic_id(d),
             redact: d.redact,
             non_work: d.non_work,
+            note_regex: d.note_regex.as_deref(),
         };
         match d.id {
             Some(id) => store::update(&tx, id, &f, now_ms)?,

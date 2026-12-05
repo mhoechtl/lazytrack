@@ -5,7 +5,7 @@ use rusqlite::{Connection, Row, params};
 use super::model::{Rule, RuleKind};
 use crate::core::error::Result;
 
-const COLS: &str = "id, kind, pattern, topic_id, redact, non_work, confirmed_at_ts";
+const COLS: &str = "id, kind, pattern, topic_id, redact, non_work, confirmed_at_ts, note_regex";
 
 fn rule_row(r: &Row<'_>) -> rusqlite::Result<Option<Rule>> {
     let kind: String = r.get(1)?;
@@ -20,6 +20,7 @@ fn rule_row(r: &Row<'_>) -> rusqlite::Result<Option<Rule>> {
         redact: r.get(4)?,
         non_work: r.get(5)?,
         confirmed_at: r.get(6)?,
+        note_regex: r.get(7)?,
     }))
 }
 
@@ -50,19 +51,22 @@ pub struct Fields<'a> {
     pub topic_id: Option<i64>,
     pub redact: bool,
     pub non_work: bool,
+    pub note_regex: Option<&'a str>,
 }
 
 pub fn insert(conn: &Connection, f: &Fields<'_>, now_ms: i64) -> Result<i64> {
     conn.execute(
-        "INSERT INTO rules(kind, pattern, topic_id, redact, non_work, created_at_ts, confirmed_at_ts)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+        "INSERT INTO rules(kind, pattern, topic_id, redact, non_work, created_at_ts, confirmed_at_ts,
+                           note_regex)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7)",
         params![
             f.kind.as_str(),
             f.pattern,
             f.topic_id,
             f.redact,
             f.non_work,
-            now_ms
+            now_ms,
+            f.note_regex
         ],
     )?;
     Ok(conn.last_insert_rowid())
@@ -72,7 +76,7 @@ pub fn insert(conn: &Connection, f: &Fields<'_>, now_ms: i64) -> Result<i64> {
 pub fn update(conn: &Connection, id: i64, f: &Fields<'_>, now_ms: i64) -> Result<()> {
     conn.execute(
         "UPDATE rules SET kind = ?2, pattern = ?3, topic_id = ?4, redact = ?5, non_work = ?6,
-         confirmed_at_ts = ?7 WHERE id = ?1",
+         confirmed_at_ts = ?7, note_regex = ?8 WHERE id = ?1",
         params![
             id,
             f.kind.as_str(),
@@ -80,7 +84,8 @@ pub fn update(conn: &Connection, id: i64, f: &Fields<'_>, now_ms: i64) -> Result
             f.topic_id,
             f.redact,
             f.non_work,
-            now_ms
+            now_ms,
+            f.note_regex
         ],
     )?;
     Ok(())
