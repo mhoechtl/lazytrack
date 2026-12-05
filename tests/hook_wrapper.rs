@@ -98,6 +98,32 @@ fn lookup_order_args_stdin_and_silence() {
     std::fs::remove_dir_all(&home).unwrap();
 }
 
+/// The fallback list ends with the system dirs; `LAZYTRACK_BIN` still wins over them.
+#[test]
+fn find_falls_back_to_system_dirs_after_home_dirs() {
+    let lib = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/claude-plugin/bin/lazytrack-find.sh"
+    );
+    let s = std::fs::read_to_string(lib).unwrap();
+    let pos = |needle: &str| s.find(needle).unwrap_or_else(|| panic!("{needle} missing"));
+    assert!(pos("LAZYTRACK_BIN") < pos("command -v lazytrack"));
+    assert!(pos("/.cargo/bin/lazytrack") < pos("/usr/local/bin/lazytrack"));
+    assert!(pos("/usr/local/bin/lazytrack") < pos("/usr/bin/lazytrack"));
+    let home = fresh_dir("sysfind");
+    let out = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(format!(". '{lib}'; lazytrack_find"))
+        .env_clear()
+        .env("HOME", &home)
+        .env("PATH", "")
+        .env("LAZYTRACK_BIN", "/bin/sh")
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "/bin/sh\n");
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
 #[test]
 fn failing_binary_exits_zero_and_leaves_a_marker() {
     let home = fresh_dir("fail");

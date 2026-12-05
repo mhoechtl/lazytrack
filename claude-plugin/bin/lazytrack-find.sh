@@ -13,7 +13,8 @@ lazytrack_find() {
         printf '%s\n' "$_lt"
         return 0
     fi
-    for _lt in "$HOME/.local/bin/lazytrack" "$HOME/.cargo/bin/lazytrack"; do
+    for _lt in "$HOME/.local/bin/lazytrack" "$HOME/.cargo/bin/lazytrack" \
+        /usr/local/bin/lazytrack /usr/bin/lazytrack; do
         if [ -f "$_lt" ] && [ -x "$_lt" ]; then
             printf '%s\n' "$_lt"
             return 0
