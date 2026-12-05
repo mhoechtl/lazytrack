@@ -1,6 +1,6 @@
 # lazytrack
 
-Terminal time tracker in Rust. Binary: `lt`. Design: `lazy-track-design.md`. Tickets: `docs/tickets/`.
+Terminal time tracker in Rust. Binary: `lazytrack`. Design: `lazy-track-design.md`. Planned work: `ROADMAP.md`; work items are GitHub issues.
 
 ## The one rule
 
@@ -17,7 +17,7 @@ Second rule: raw activity (window titles, URLs, prompts, session titles) never l
 | [docs/dev/dependencies.md](docs/dev/dependencies.md) | adding, removing or bumping a crate (has the ledger) |
 | [docs/dev/toolchain.md](docs/dev/toolchain.md) | touching `mise.toml`, lints, CI, hooks; searching the code with graphify |
 | [docs/dev/version-control.md](docs/dev/version-control.md) | committing, branching, releasing, bumping the version |
-| [docs/dev/workflow.md](docs/dev/workflow.md) | starting or finishing a ticket (plan, TDD, verify, prune) |
+| [docs/dev/workflow.md](docs/dev/workflow.md) | starting or finishing an issue (plan, TDD, verify, prune) |
 
 Always: `mise run check` passes before every commit. Commits follow Conventional Commits.
 

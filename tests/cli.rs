@@ -1,0 +1,323 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+fn fresh_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("lt-cli-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn run(dir: &std::path::Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_lazytrack"))
+        .args(args)
+        .env("HOME", dir)
+        .env("XDG_DATA_HOME", dir.join("data"))
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("XDG_STATE_HOME", dir.join("state"))
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn version_creates_nothing() {
+    let dir = fresh_dir("version");
+    let out = run(&dir, &["--version"]);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).starts_with("lazytrack "));
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn no_terminal_is_an_error_not_a_panic() {
+    let dir = fresh_dir("notty");
+    let out = run(&dir, &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("needs a terminal"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn help_names_lazytrack() {
+    let dir = fresh_dir("help");
+    let out = run(&dir, &["--help"]);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Usage: lazytrack"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn bad_config_reports_key() {
+    let dir = fresh_dir("badcfg");
+    let cfg = dir.join("config").join("lazytrack");
+    std::fs::create_dir_all(&cfg).unwrap();
+    std::fs::write(cfg.join("config.toml"), "nope = 1\n").unwrap();
+    let out = run(&dir, &[]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("unknown config key: nope"), "stderr: {err}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+fn db_arg(dir: &std::path::Path) -> String {
+    dir.join("t.db").to_string_lossy().into_owned()
+}
+
+#[test]
+fn start_switch_stop_back_to_back() {
+    use lazytrack::core::time::{Clock, SystemClock};
+    let dir = fresh_dir("switch");
+    let db = db_arg(&dir);
+    for args in [&["start", "acme"][..], &["start", "internal"], &["stop"]] {
+        let mut a = vec!["--db", db.as_str()];
+        a.extend_from_slice(args);
+        assert!(run(&dir, &a).status.success());
+    }
+    let conn = lazytrack::core::db::open(std::path::Path::new(&db)).unwrap();
+    let ivs =
+        lazytrack::features::tracking::service::history(conn.conn(), SystemClock.now()).unwrap();
+    assert_eq!(ivs.len(), 2);
+    assert_eq!(ivs[0].end, Some(ivs[1].start));
+    assert!(ivs[1].end.is_some());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn start_without_history_fails() {
+    let dir = fresh_dir("nohist");
+    let db = db_arg(&dir);
+    let out = run(&dir, &["--db", &db, "start"]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("lazytrack start <topic>"), "stderr: {err}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn status_shows_running_and_stop_idle_is_ok() {
+    let dir = fresh_dir("status");
+    let db = db_arg(&dir);
+    assert!(run(&dir, &["--db", &db, "stop"]).status.success());
+    assert!(run(&dir, &["--db", &db, "start", "acme"]).status.success());
+    let out = run(&dir, &["--db", &db, "status"]);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).starts_with("acme"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn break_toggle_splits_timer() {
+    use lazytrack::core::time::{Clock, SystemClock};
+    use lazytrack::features::tracking::Slot;
+    let dir = fresh_dir("break");
+    let db = db_arg(&dir);
+    for args in [&["start", "acme"][..], &["break"], &["break"], &["status"]] {
+        let mut a = vec!["--db", db.as_str()];
+        a.extend_from_slice(args);
+        assert!(run(&dir, &a).status.success(), "{args:?}");
+    }
+    let conn = lazytrack::core::db::open(std::path::Path::new(&db)).unwrap();
+    let ivs =
+        lazytrack::features::tracking::service::history(conn.conn(), SystemClock.now()).unwrap();
+    let what: Vec<bool> = ivs.iter().map(|i| i.what == Slot::Break).collect();
+    assert_eq!(what, [false, true, false]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn report_csv_one_row_per_topic() {
+    use lazytrack::core::time::{Clock, DEFAULT_DAY_CUTOFF, SystemClock, day_of};
+    let dir = fresh_dir("report");
+    let cfg = dir.join("config").join("lazytrack");
+    std::fs::create_dir_all(&cfg).unwrap();
+    std::fs::write(cfg.join("config.toml"), "round_minutes = 0\n").unwrap();
+    let db = db_arg(&dir);
+    for args in [&["start", "acme"][..], &["start", "beta"], &["stop"]] {
+        let mut a = vec!["--db", db.as_str()];
+        a.extend_from_slice(args);
+        assert!(run(&dir, &a).status.success());
+    }
+    let out = run(&dir, &["--db", &db, "report", "--format", "csv"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let csv = String::from_utf8_lossy(&out.stdout);
+    let today = day_of(SystemClock.now(), DEFAULT_DAY_CUTOFF).0.to_string();
+    assert!(
+        csv.starts_with("day,topic,minutes,hours,description\n"),
+        "{csv}"
+    );
+    // Attribution works in whole seconds, so these sub-second spans may be empty;
+    // a topic never gets more than one row.
+    for topic in ["acme", "beta"] {
+        let prefix = format!("{today},{topic},");
+        assert!(
+            csv.lines().filter(|l| l.starts_with(&prefix)).count() <= 1,
+            "{csv}"
+        );
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn rules_edit_with_closed_stdin_applies_nothing() {
+    let dir = fresh_dir("rules-eof");
+    let db = dir.join("t.db");
+    let out = Command::new(env!("CARGO_BIN_EXE_lazytrack"))
+        .args(["--db", db.to_str().unwrap(), "rules", "edit"])
+        .env("HOME", &dir)
+        .env("XDG_DATA_HOME", dir.join("data"))
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("XDG_STATE_HOME", dir.join("state"))
+        .env_remove("VISUAL")
+        .env(
+            "EDITOR",
+            r#"printf '[[rule]]\nkind = "cwd"\npattern = "~/x"\nredact = true\n' >>"#,
+        )
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let c = rusqlite::Connection::open(&db).unwrap();
+    let n: i64 = c
+        .query_row("SELECT count(*) FROM rules", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 0, "{}", String::from_utf8_lossy(&out.stdout));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A DB from a dev build before v0.2.0.
+fn prerelease_db(path: &std::path::Path) {
+    let c = rusqlite::Connection::open(path).unwrap();
+    c.execute_batch(
+        "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, name TEXT NOT NULL);
+         INSERT INTO schema_migrations VALUES (1, 'events');
+         CREATE TABLE rules(id INTEGER PRIMARY KEY, kind TEXT, pattern TEXT, redact INTEGER);",
+    )
+    .unwrap();
+}
+
+#[test]
+fn prerelease_db_refused_with_one_line_and_left_unchanged() {
+    let dir = fresh_dir("prerelease");
+    let db = dir.join("old.db");
+    prerelease_db(&db);
+    let before = std::fs::read(&db).unwrap();
+    let out = run(&dir, &["--db", db.to_str().unwrap(), "status"]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(err.lines().count(), 1, "stderr: {err}");
+    assert!(err.starts_with("lazytrack: "), "stderr: {err}");
+    assert!(
+        err.contains("old.db") && err.contains("pre-release"),
+        "stderr: {err}"
+    );
+    assert_eq!(std::fs::read(&db).unwrap(), before);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn hook_on_prerelease_db_is_quiet() {
+    let dir = fresh_dir("prerelease-hook");
+    let db = dir.join("old.db");
+    prerelease_db(&db);
+    let before = std::fs::read(&db).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lazytrack"))
+        .args(["--db", db.to_str().unwrap(), "event", "claude"])
+        .env("HOME", &dir)
+        .env("XDG_DATA_HOME", dir.join("data"))
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("XDG_STATE_HOME", dir.join("state"))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        let mut stdin = child.stdin.take().unwrap();
+        stdin
+            .write_all(br#"{"hook_event_name":"Stop","session_id":"s","cwd":"/tmp"}"#)
+            .unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    assert!(out.stderr.is_empty() && out.stdout.is_empty());
+    assert_eq!(std::fs::read(&db).unwrap(), before);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+fn run_with_stdin(dir: &std::path::Path, args: &[&str], stdin: &str) -> Output {
+    use std::io::Write;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lazytrack"))
+        .args(args)
+        .env("HOME", dir)
+        .env("XDG_DATA_HOME", dir.join("data"))
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("XDG_STATE_HOME", dir.join("state"))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+/// Ticket 26: rename shows in the report; a name taken by another topic merges only
+/// after `y`.
+#[test]
+fn topic_rename_and_merge_on_yes() {
+    let dir = fresh_dir("rename");
+    std::fs::create_dir_all(dir.join("config/lazytrack")).unwrap();
+    // A cutoff ~12h away keeps the test off the day boundary.
+    let ts = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(12);
+    let t = jiff::tz::TimeZone::system().to_offset(ts).to_datetime(ts);
+    std::fs::write(
+        dir.join("config/lazytrack/config.toml"),
+        format!("day_cutoff = \"{:02}:{:02}\"\n", t.hour(), t.minute()),
+    )
+    .unwrap();
+    // Blocks need whole seconds to show up in a report.
+    let wait = || std::thread::sleep(std::time::Duration::from_millis(1100));
+    run(&dir, &["start", "acme"]);
+    wait();
+    run(&dir, &["start", "b"]);
+    wait();
+    run(&dir, &["stop"]);
+    let out = run(&dir, &["topic", "rename", "acme", "Acme Corp"]);
+    assert!(out.status.success());
+    let report = |dir| {
+        String::from_utf8_lossy(&run(dir, &["report", "--format", "csv"]).stdout).into_owned()
+    };
+    let r = report(&dir);
+    assert!(r.contains(",Acme Corp,") && r.contains(",b,"), "{r}");
+    let out = run_with_stdin(&dir, &["topic", "rename", "b", "acme corp"], "\n");
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("cannot be undone"));
+    assert_eq!(report(&dir), r);
+    let out = run_with_stdin(&dir, &["topic", "rename", "b", "acme corp"], "");
+    assert!(
+        !out.status.success(),
+        "no answer must not look like success"
+    );
+    assert_eq!(report(&dir), r);
+    run_with_stdin(&dir, &["topic", "rename", "b", "acme corp"], "y\n");
+    let r = report(&dir);
+    assert!(r.contains(",acme corp,") && !r.contains(",b,"), "{r}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

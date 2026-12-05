@@ -1,1 +1,10 @@
 //! Feature slices. Each ticket adds its own folder.
+pub mod agent;
+pub mod attribution;
+pub mod claude;
+pub mod matching;
+pub mod report;
+pub mod review;
+pub mod spool;
+pub mod tracking;
+pub mod update;

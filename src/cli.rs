@@ -1,0 +1,106 @@
+//! Command-line definitions. Clap types only; dispatch lives in `main.rs`.
+
+use std::path::PathBuf;
+
+use clap::{Parser, Subcommand, ValueEnum};
+
+#[derive(Debug, Parser)]
+// Installed users have no repo checkout, so `--help` links the doc on GitHub.
+#[command(
+    name = "lazytrack",
+    version,
+    after_help = "Once a day lazytrack asks GitHub for the latest version number and says when\none is out; LAZYTRACK_NO_UPDATE_CHECK=1 turns that off.\n\nPrivacy: what lazytrack reads, stores and contacts:\nhttps://github.com/mhoechtl/lazytrack/blob/main/docs/privacy.md"
+)]
+pub struct Cli {
+    /// Use this database file instead of the default location.
+    #[arg(long, global = true)]
+    pub db: Option<PathBuf>,
+    #[command(subcommand)]
+    pub command: Option<Command>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Start or switch the timer. No topic resumes the last one.
+    Start {
+        /// Topic name; several words are joined with spaces.
+        topic: Vec<String>,
+        /// Started earlier today, e.g. 9:30; the topic wins over whatever ran since.
+        #[arg(long)]
+        at: Option<String>,
+    },
+    /// Stop the running timer.
+    Stop,
+    /// Show the running topic and elapsed time.
+    Status,
+    /// Start or end a break. The running topic resumes when it ends.
+    Break {
+        /// Record a finished break of this length, e.g. 30m or 1h15m.
+        #[arg(long = "for")]
+        length: Option<String>,
+        /// When it started (or ended, if on break), e.g. 12:15.
+        #[arg(long)]
+        at: Option<String>,
+    },
+    /// Attach a note to now, or to `--at` time.
+    Note {
+        /// When, e.g. 9:30.
+        #[arg(long)]
+        at: Option<String>,
+        /// Note text; several words are joined with spaces.
+        text: Vec<String>,
+    },
+    /// Print topic totals per day: today (default), yesterday, week or YYYY-MM-DD.
+    Report {
+        /// today, yesterday, week or a date like 2026-03-09.
+        range: Option<String>,
+        #[arg(long, value_enum, default_value = "md")]
+        format: FormatArg,
+    },
+    /// Rules that map sessions to topics and mark private work.
+    Rules {
+        #[command(subcommand)]
+        command: RulesCommand,
+    },
+    /// Manage topics.
+    Topic {
+        #[command(subcommand)]
+        command: TopicCommand,
+    },
+    /// Update to the latest release. Replaces the binary only if install.sh put it
+    /// in ~/.local/bin; for a cargo or package install, prints the command to run.
+    Update,
+    /// Append stdin JSON to the spool (for hooks). Silent, always exits 0.
+    Event {
+        /// Spool name: letters, digits, `_` or `-`.
+        source: String,
+        /// Ignored: a newer plugin may pass flags this binary does not know, and a
+        /// usage error (exit 2) would block the user's prompt (D7).
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
+        rest: Vec<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RulesCommand {
+    /// Edit all rules as TOML in `$EDITOR`; shows the changes before saving.
+    Edit,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TopicCommand {
+    /// Rename a topic everywhere, past and future. If NEW already exists, offers to
+    /// merge OLD into it. Quote names with spaces: `topic rename "acme corp" Acme`.
+    Rename {
+        /// Current name, any case.
+        old: String,
+        /// New name. Changing only the case is fine.
+        new: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum FormatArg {
+    Md,
+    Csv,
+}

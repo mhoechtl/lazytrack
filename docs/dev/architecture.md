@@ -6,6 +6,7 @@ One repo, one crate, one binary. No workspace and no second repo until a second 
 
 ```
 src/
+  lib.rs             # module tree; main.rs and tests/ use it as `lazytrack::`
   main.rs            # parse CLI, dispatch to a feature
   cli.rs             # clap definitions only
   core/              # shared kernel, no feature knowledge
@@ -15,7 +16,8 @@ src/
     error.rs
   features/
     tracking/        # manual timer, breaks, notes
-    claude/          # hook event, turns, sessions, titles
+    agent/           # agent sessions and turns, topic picks, Today lane (generic)
+    claude/          # Claude Code adapter: hook input, transcript tail, ingest
     spool/           # JSONL append + offset-tracked reader
     watch/           # Hyprland socket2, idle, lock, sleep, heartbeat
     matching/        # rules, priority, privacy flags
@@ -23,10 +25,11 @@ src/
     review/          # inbox, overrides, approve
     report/          # day/week totals, Markdown/CSV
     export/          # Tracker trait, project sync, aggregation, outbox; trackers/toggl.rs
-    setup/           # lt setup, lt doctor
+    setup/           # lazytrack setup, lazytrack doctor
+    update/          # update check, notice, lazytrack update (via curl and install.sh)
   tui/               # app shell, layout, key routing, theme
 migrations/          # NNN_name.sql
-claude-plugin/       # hooks.json
+claude-plugin/       # hooks.json, bin/ scripts, commands/ (`/track`)
 ```
 
 ### Inside a feature: four layers

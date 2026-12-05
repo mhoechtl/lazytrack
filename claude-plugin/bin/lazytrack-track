@@ -1,0 +1,93 @@
+#!/bin/sh
+# Backend of the `/track` slash command (commands/track.md). The command's text
+# arrives on stdin through a quoted heredoc, so no shell ever parses it. Only the
+# first line is used, split on whitespace with globbing off: nothing is evaluated.
+# Prints at most a few lines on stdout and always exits 0: a non-zero exit aborts the
+# slash command and hides the message.
+
+PATH="${PATH:+$PATH:}/usr/bin:/bin"
+
+usage() {
+    printf '%s\n' 'usage: /lazytrack:track start [--at 9:30] [<topic>] | stop | status | break [--for 30m] [--at 12:15] | note [--at 9:30] <text>'
+    exit 0
+}
+
+line=
+IFS= read -r line
+line=${line%"$(printf '\r')"}
+cat >/dev/null 2>/dev/null
+set -f
+# shellcheck disable=SC2086 # field splitting is the point; globbing is off.
+set -- $line
+[ $# -gt 0 ] || usage
+sub=$1
+shift
+case $sub in
+start)
+    # One `--at <v>` pair, at any position, is lifted out. `--`: any other word
+    # like `-rf` stays part of the topic.
+    at=
+    n=$#
+    while [ "$n" -gt 0 ]; do
+        a=$1
+        shift
+        n=$((n - 1))
+        if [ "$a" = --at ]; then
+            [ -z "$at" ] && [ "$n" -gt 0 ] || usage
+            case $1 in -*) usage ;; esac
+            at=$1
+            shift
+            n=$((n - 1))
+        else
+            set -- "$@" "$a"
+        fi
+    done
+    if [ -n "$at" ]; then
+        set -- start --at "$at" -- "$@"
+    else
+        set -- start -- "$@"
+    fi
+    ;;
+stop | status)
+    [ $# -eq 0 ] || usage
+    set -- "$sub"
+    ;;
+break)
+    # Only `--for <v>` and `--at <v>` pairs; anything else (e.g. `--db`) is refused.
+    n=0
+    for a; do
+        if [ $((n % 2)) -eq 0 ]; then
+            case $a in --for | --at) ;; *) usage ;; esac
+        else
+            case $a in -*) usage ;; esac
+        fi
+        n=$((n + 1))
+    done
+    [ $((n % 2)) -eq 0 ] || usage
+    set -- break "$@"
+    ;;
+note)
+    if [ "${1:-}" = --at ] && [ $# -ge 2 ]; then
+        case $2 in -*) usage ;; esac
+        at=$2
+        shift 2
+        set -- note --at "$at" -- "$@"
+    else
+        set -- note -- "$@"
+    fi
+    ;;
+*) usage ;;
+esac
+
+lib="${0%/*}/lazytrack-find.sh"
+if [ -r "$lib" ]; then
+    # shellcheck source=claude-plugin/bin/lazytrack-find.sh
+    . "$lib"
+    if bin=$(lazytrack_find); then
+        # The pipe drops the binary's exit status on purpose: this script exits 0.
+        "$bin" "$@" 2>&1 | head -n 5
+        exit 0
+    fi
+fi
+printf '%s\n' 'lazytrack not found: install it or set LAZYTRACK_BIN'
+exit 0

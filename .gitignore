@@ -3,7 +3,7 @@
 *.db-journal
 *.db-wal
 *.db-shm
-spool/
+/spool/
 docs/plans/
 .superpowers/
 graphify-out/

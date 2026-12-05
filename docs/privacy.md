@@ -1,0 +1,108 @@
+# Privacy: what lazytrack reads and stores
+
+lazytrack runs on your machine only. It calls no LLM. Its only network call is the update check below, which sends nothing about you or your work. Everything it records stays in local files you can read and delete.
+
+This page covers what v0.2.0 builds. Field lists live in the code; each section links to the code that decides them.
+
+## Where the files are
+
+| What | Where | Code |
+|---|---|---|
+| Database | `$XDG_DATA_HOME/lazytrack/lazytrack.db`, usually `~/.local/share/lazytrack/`. `--db PATH` uses another file. | `default_path` in [`src/core/db.rs`](../src/core/db.rs) |
+| Spool (hook events waiting to be stored) | `$XDG_DATA_HOME/lazytrack/spool/` | `dir` in [`src/features/spool/service.rs`](../src/features/spool/service.rs) |
+| Hook markers | `$XDG_STATE_HOME/lazytrack/`, usually `~/.local/state/lazytrack/` | [`claude-plugin/bin/lazytrack-hook`](../claude-plugin/bin/lazytrack-hook), `hook_state_dir` in [`src/features/claude/service.rs`](../src/features/claude/service.rs) |
+| Update check cache | `$XDG_CACHE_HOME/lazytrack/`, usually `~/.cache/lazytrack/` | `cache_dir` in [`src/features/update/service.rs`](../src/features/update/service.rs) |
+| Config (rules you write) | `$XDG_CONFIG_HOME/lazytrack/config.toml` | `default_path` in [`src/core/config.rs`](../src/core/config.rs) |
+
+The spool is independent of `--db`: hook events always go to the default spool, and whichever database the next `lazytrack` run opens drains it.
+
+## Manual commands
+
+`start`, `stop`, `break`, `topic rename`, the TUI and `report` store what you type: topic names, times and your edits. Nothing else is read.
+
+**Delete:** edit or undo entries in the TUI, or delete the database file.
+
+## Notes
+
+`lazytrack note <text>` and `/track note <text>` store the text and its time in the `notes` table ([`migrations/001_initial.sql`](../migrations/001_initial.sql)). Notes are kept apart from hook data on purpose.
+
+**Delete:** v0.2.0 has no command that deletes a note. Delete the database file, or remove notes with SQLite while lazytrack is not running:
+
+```sh
+sqlite3 ~/.local/share/lazytrack/lazytrack.db "DELETE FROM notes WHERE text LIKE '%word%';"
+```
+
+A redact rule does not touch notes.
+
+## Claude Code hook
+
+The plugin's hook wrapper ([`claude-plugin/bin/lazytrack-hook`](../claude-plugin/bin/lazytrack-hook)) runs `lazytrack event claude` on Claude Code hook events and passes the hook's JSON on stdin.
+
+**Reads**
+
+- From the hook JSON: only the fields of `HookInput` in [`src/features/claude/model.rs`](../src/features/claude/model.rs). Every other field, including your prompt, is ignored by the parser and never held in a variable.
+- The hook version, from the environment variable named by `HOOK_VERSION_ENV` in [`src/features/claude/mod.rs`](../src/features/claude/mod.rs), set by the wrapper (an env var, not a flag; roadmap D19).
+- The end of the session transcript, only on the events where `HookKind::reads_tail` says so ([`model.rs`](../src/features/claude/model.rs)). `read_tail` reads at most `TAIL_BYTES` from the end of the file ([`service.rs`](../src/features/claude/service.rs)). `parse_transcript_tail` ([`logic.rs`](../src/features/claude/logic.rs)) keeps only the last turn's start time and duration and the session title. Messages, tool calls and outputs in that tail are parsed past and dropped.
+- The current git branch, read by the hook on each event from the repository's `HEAD` file in or above the session's directory (`read_branch` in [`service.rs`](../src/features/claude/service.rs)); no `git` process is started. Not read for a private session.
+- Git, run in the session's directory when `lazytrack` stores the session (`ingest`, on your next `lazytrack` command, not inside the hook): the `origin` URL (`git_remote`), and the branch only for events from older builds that did not record one (`git_branch`), both in [`service.rs`](../src/features/claude/service.rs). A user name or token in an `https://user:token@host/...` remote is removed before the URL is used or stored (`strip_userinfo` in [`logic.rs`](../src/features/claude/logic.rs)). Sessions stored by earlier builds may still hold the full URL; see "Delete" below.
+
+**Stores**
+
+- One spool line per hook event, built by `encode` in [`src/features/claude/cmd.rs`](../src/features/claude/cmd.rs). It holds no prompt or message text; besides ids and timing it can hold the working directory, the git branch, the transcript file path and the session title.
+- When the spool is drained, only the keys in `SPOOL_FIELDS` ([`mod.rs`](../src/features/claude/mod.rs)) are copied into `events.data_json` (`vet` in [`src/features/spool/logic.rs`](../src/features/spool/logic.rs)). Anything else on the line is dropped.
+- Per session, in `agent_sessions`: directory, branch, git remote, title, times and the topic; per turn, in `agent_turns`, the branch it ran on ([`migrations/001_initial.sql`](../migrations/001_initial.sql)). These are rebuilt from `events` and never exported.
+- Branch names are raw activity: stored locally, never sent anywhere. The note made from a branch (roadmap D38) is not stored; it is rebuilt each time Today or a report is shown, and appears in the report description you print or copy.
+
+**Private work (redact rules):** a rule with `redact = true` (`lazytrack rules edit`) marks matching sessions private. The hook then writes no directory and no branch and reads no transcript for them. If the database exists but the hook cannot read its rules (for example a database from another version), it spools every event redacted, without a rule id (`hook_redact` in [`src/compose.rs`](../src/compose.rs)). The drain applies the rules again before anything is stored. A redacted event keeps only the keys in `REDACTED_KEEP` ([`logic.rs`](../src/features/claude/logic.rs)): enough for durations, no text and no branch. A private session and its turns keep no branch either, so it gives no note. Adding or changing a redact rule also rewrites past events and sessions it matches (`needs_scrub` in [`src/features/matching/logic.rs`](../src/features/matching/logic.rs), `scrub` in [`service.rs`](../src/features/claude/service.rs)).
+
+**Never touches:** your prompts, Claude's replies, file contents, the transcript outside its tail.
+
+**On disk until drained:** spool files under the spool dir hold the lines above until the next `lazytrack` command stores them. A drained file is deleted after `ROT_GRACE` ([`src/features/spool/service.rs`](../src/features/spool/service.rs)).
+
+**Unknown sources (roadmap D18):** `lazytrack event <name>` for a name lazytrack does not know writes nothing and prints one line naming only the source ([`src/features/spool/cmd.rs`](../src/features/spool/cmd.rs)). A spool file of an unknown source, for example from a newer plugin, is never stored and is deleted after the same grace (`drain_with` in [`src/features/spool/service.rs`](../src/features/spool/service.rs)).
+
+**Marker files** in the hook markers dir hold a time or a date, nothing else:
+
+- `hook-missing`: the wrapper found no `lazytrack` binary (first miss in the content, last miss as the file time).
+- `hook-failed`: the binary exited with an error.
+- `hook-notice-day`: the date the "lazytrack not found" notice was last shown in Claude Code.
+- `hook-binary`: the path and version of the `lazytrack` binary the hook last ran, written by `lazytrack event claude` (`record_hook_binary` in [`service.rs`](../src/features/claude/service.rs)). `lazytrack status` names it when it differs from the binary you ran.
+
+`lazytrack status` reports the first two and removes them once reported (`status` in [`cmd.rs`](../src/features/claude/cmd.rs)). `hook-notice-day` stays until you delete it.
+
+**Delete**
+
+- Private from now on and in the past: add a redact rule with `lazytrack rules edit`.
+- Pending events: `rm -r ~/.local/share/lazytrack/spool/`.
+- Markers: `rm -r ~/.local/state/lazytrack/`.
+- Stored remotes from earlier builds: `sqlite3 ~/.local/share/lazytrack/lazytrack.db "UPDATE agent_sessions SET git_remote = NULL WHERE git_remote LIKE '%://%@%';"`
+- Everything: delete the database file, the spool dir and the markers dir, and uninstall the plugin in Claude Code.
+
+## `/track` in Claude Code
+
+`/track start|stop|status|break|note` ([`claude-plugin/commands/track.md`](../claude-plugin/commands/track.md)) runs [`claude-plugin/bin/lazytrack-track`](../claude-plugin/bin/lazytrack-track), which calls `lazytrack`. Your arguments never pass through a shell.
+
+**Sent to the model:** the command's output, at most a few lines with topic names and times, enters the Claude conversation, and so reaches the model. The text you type after `/track` (for example a note) is part of your message to Claude anyway. Do not use `/track` for anything you would not type into Claude.
+
+**Stores:** the same as the matching manual command.
+
+## Not built in this version
+
+- Window watcher: not built in this version; nothing reads window titles or URLs.
+- Toggl sync: not built in this version; nothing is sent to Toggl.
+- Usage counters: not built in this version; nothing counts or sends usage.
+
+## Update check
+
+**Contacts:** GitHub's latest-release API, `LATEST_API` in [`src/features/update/service.rs`](../src/features/update/service.rs), with a plain `curl` GET. The only thing sent besides what any HTTPS request carries (your IP address) is the User-Agent `lazytrack/<version>`. No activity, topic, path or id is sent.
+
+**When:**
+
+- A CLI command run in a terminal, or the TUI, starts the check in the background when the last attempt is a day old (`CHECK_EVERY_MS` in [`logic.rs`](../src/features/update/logic.rs)). No command waits for it; a command whose stderr is not a terminal never starts it. `lazytrack event` (the hook) and `report --format csv` never check or print a notice.
+- `lazytrack update` checks right away. If the binary is the one `install.sh` put in `~/.local/bin`, it downloads that release's `install.sh` from GitHub and runs it, which fetches the tarball and `SHA256SUMS` and replaces the binary only if the checksum matches. Other copies are never replaced.
+
+**Stores:** in the update cache dir, GitHub's response (only `tag_name` is read) and an empty stamp file whose time is the last attempt. In the hook markers dir, `update-notice-day`: the date the CLI last showed the notice.
+
+**Turn off:** set `LAZYTRACK_NO_UPDATE_CHECK=1` in your environment. `lazytrack update` still works when you run it.
+
+**Delete:** `rm -r ~/.cache/lazytrack/ ~/.local/state/lazytrack/update-notice-day`.

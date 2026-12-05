@@ -6,8 +6,8 @@
 
 ## Scope
 
-- `lt event shell` appending `{ts, cwd, shell_pid, tty}`; same silent/fast rules as every `lt event`.
-- Snippets for zsh (`precmd`) and bash (`PROMPT_COMMAND`), printed by `lt setup --print-shell-hook`. Installing them into rc files is ticket 20.
+- `lazytrack event shell` appending `{ts, cwd, shell_pid, tty}`; same silent/fast rules as every `lazytrack event`.
+- Snippets for zsh (`precmd`) and bash (`PROMPT_COMMAND`), printed by `lazytrack setup --print-shell-hook`. Installing them into rc files is ticket 20.
 - Only write when the cwd changed since the last prompt in that shell, to keep the spool small.
 - Matching: when a terminal window is focused, use the cwd of the shell most recently active; `cwd`/`git_remote` rules then apply. Redact rules apply at ingest.
 - Linking a shell to a window: by the terminal's child PIDs when available from `hyprctl activewindow -j` (`pid`), otherwise "most recent shell prompt".

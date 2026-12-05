@@ -1,0 +1,564 @@
+//! Terminal setup, event loop, tabs, hint bar and help overlay.
+//! Every effect commits through a feature service; the TUI keeps no unsaved state.
+
+use std::time::Duration;
+
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+
+use crate::compose;
+use crate::core::ctx::Ctx;
+use crate::core::time::day_of;
+use crate::features::agent;
+use crate::features::attribution;
+use crate::features::matching;
+use crate::features::report;
+use crate::features::review;
+use crate::features::tracking::service::{self, Breaked, Started, Status, Stopped, TodayRow};
+use crate::features::tracking::view::{self, Effect, HINTS, Msg, State};
+use crate::features::tracking::{Slot, Topic, TopicId, logic};
+use crate::features::update;
+
+const TABS: &[&str] = &["Inbox", "Today", "Week", "Rules"];
+const TODAY: usize = 1;
+const WEEK: usize = 2;
+/// Tabs that have a view; the others are placeholders and are skipped.
+const LIVE_TABS: &[usize] = &[TODAY, WEEK];
+const GLOBAL_HINTS: &[(&str, &str)] = &[("Tab", "switch"), ("q", "quit"), ("?", "help")];
+const TICK: Duration = Duration::from_secs(1);
+
+/// Restores the terminal on every exit path, including `?` errors.
+struct Restore;
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        ratatui::restore();
+    }
+}
+
+struct App {
+    tab: usize,
+    today: State,
+    lane: agent::view::State,
+    week: report::view::State,
+    help: bool,
+    /// "New version" line, shown once per launch in the tab bar.
+    update: Option<String>,
+    /// Background refresh of the update cache; never waited on by the loop.
+    update_check: Option<std::thread::JoinHandle<Option<String>>>,
+}
+
+/// Open the TUI and run until quit. `ratatui::init` also installs a panic hook
+/// that restores the terminal.
+pub fn run(ctx: &mut Ctx) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::IsTerminal;
+    if !std::io::stdout().is_terminal() || !std::io::stdin().is_terminal() {
+        return Err(
+            "the TUI needs a terminal; run a command instead (see lazytrack --help)".into(),
+        );
+    }
+    let mut terminal = ratatui::init();
+    let _restore = Restore;
+    let mut app = App {
+        tab: TODAY,
+        today: State::new(),
+        lane: agent::view::State::default(),
+        week: report::view::State::default(),
+        help: false,
+        update: None,
+        update_check: None,
+    };
+    if !update::service::opted_out() {
+        app.update = update::service::notice();
+        app.update_check = update::service::refresh_on_thread(ctx.clock.now().utc.as_millisecond());
+    }
+    reload(ctx, &mut app);
+    loop {
+        terminal.draw(|f| draw(f, &app))?;
+        if !event::poll(TICK)? {
+            // Reload so CLI changes from other terminals and day rollover show up.
+            reload(ctx, &mut app);
+            if app
+                .update_check
+                .as_ref()
+                .is_some_and(std::thread::JoinHandle::is_finished)
+                && let Some(h) = app.update_check.take()
+            {
+                app.update = h.join().ok().flatten().or(app.update.take());
+            }
+            continue;
+        }
+        let Event::Key(key) = event::read()? else {
+            continue;
+        };
+        if key.kind != KeyEventKind::Press {
+            continue;
+        }
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            return Ok(());
+        }
+        if app.help {
+            // Any key closes help; it never leaks through to the view.
+            app.help = false;
+            continue;
+        }
+        if !app.today.is_typing() && !app.lane.is_typing() {
+            let switch = match key.code {
+                KeyCode::Char('q') => return Ok(()),
+                KeyCode::Char('?') => {
+                    app.help = true;
+                    continue;
+                }
+                KeyCode::Tab => Some(step(app.tab, true)),
+                KeyCode::BackTab => Some(step(app.tab, false)),
+                KeyCode::Char(c @ '1'..='4') => {
+                    let i = (c as usize) - ('1' as usize);
+                    LIVE_TABS.contains(&i).then_some(i)
+                }
+                _ => None,
+            };
+            if let Some(tab) = switch {
+                app.tab = tab;
+                reload(ctx, &mut app);
+                continue;
+            }
+        }
+        if app.tab != TODAY {
+            continue;
+        }
+        if app.lane.focused {
+            let effect = agent::view::update(&mut app.lane, agent::view::Msg::Key(key));
+            if !matches!(
+                effect,
+                agent::view::Effect::None | agent::view::Effect::Blur
+            ) {
+                let msg = run_lane_effect(ctx, effect);
+                agent::view::update(&mut app.lane, msg);
+                reload(ctx, &mut app);
+            }
+            continue;
+        }
+        if at_last_row(&app.today)
+            && !app.today.is_typing()
+            && matches!(key.code, KeyCode::Char('j') | KeyCode::Down)
+            && !app.lane.rows.is_empty()
+        {
+            app.lane.focus();
+            continue;
+        }
+        let effect = view::update(&mut app.today, Msg::Key(key));
+        if effect != Effect::None {
+            let msg = run_effect(ctx, effect);
+            view::update(&mut app.today, msg);
+            reload(ctx, &mut app);
+        }
+    }
+}
+
+/// The timeline cursor is on its last row (or there are no rows).
+fn at_last_row(today: &State) -> bool {
+    let len = today.today.as_ref().map_or(0, |t| t.rows.len());
+    today.selected.is_none_or(|i| i + 1 >= len)
+}
+
+fn lane_effect(ctx: &mut Ctx, effect: agent::view::Effect) -> Result<String, String> {
+    let err = |e: &dyn std::fmt::Display| e.to_string();
+    let now = ctx.clock.now().utc;
+    match effect {
+        agent::view::Effect::AssignSession {
+            session: (agent, session_id),
+            topic,
+        } => {
+            let t = service::ensure_topic(ctx, &topic).map_err(|e| err(&e))?;
+            agent::service::assign(
+                ctx.db.conn(),
+                agent,
+                &session_id,
+                t.id.0,
+                now.as_millisecond(),
+            )
+            .map_err(|e| err(&e))?;
+            Ok(format!("assigned to {} · r: always for this repo", t.name))
+        }
+        agent::view::Effect::RuleForRepo {
+            session: (agent, session_id),
+            topic,
+        } => {
+            let t = service::ensure_topic(ctx, &topic).map_err(|e| err(&e))?;
+            let (cwd, remote, private) = agent::service::place(ctx.db.conn(), agent, &session_id)
+                .map_err(|e| err(&e))?
+                .ok_or_else(|| "that session is gone".to_owned())?;
+            if private || cwd.is_empty() {
+                return Err("a private session has no directory for a rule".to_owned());
+            }
+            let home = crate::compose::home();
+            let tx = ctx.db.conn_mut().transaction().map_err(|e| err(&e))?;
+            matching::service::add_repo_rule(
+                &tx,
+                &cwd,
+                remote.as_deref(),
+                t.id.0,
+                now.as_millisecond(),
+            )
+            .map_err(|e| err(&e))?;
+            crate::compose::after_rules_change(&tx, &home, now, false).map_err(|e| err(&e))?;
+            tx.commit().map_err(|e| err(&e))?;
+            Ok(format!("rule saved: this repo → {}", t.name))
+        }
+        _ => Ok(String::new()),
+    }
+}
+
+fn run_lane_effect(ctx: &mut Ctx, effect: agent::view::Effect) -> agent::view::Msg {
+    match lane_effect(ctx, effect) {
+        Ok(m) => agent::view::Msg::Done(m),
+        Err(m) => agent::view::Msg::Failed(m),
+    }
+}
+
+/// Next (or previous) live tab.
+fn step(tab: usize, forward: bool) -> usize {
+    let i = LIVE_TABS.iter().position(|t| *t == tab).unwrap_or(0);
+    let n = LIVE_TABS.len();
+    let j = if forward {
+        (i + 1) % n
+    } else {
+        (i + n - 1) % n
+    };
+    LIVE_TABS.get(j).copied().unwrap_or(TODAY)
+}
+
+/// Reload the active tab only.
+fn reload(ctx: &mut Ctx, app: &mut App) {
+    if app.tab == WEEK {
+        let today = day_of(ctx.clock.now(), ctx.config.day_cutoff);
+        let msg = match report::logic::parse_range(Some("week"), today)
+            .and_then(|r| compose::report(ctx, r))
+        {
+            Ok(r) => report::view::Msg::Loaded(r),
+            Err(e) => report::view::Msg::Failed(e.to_string()),
+        };
+        report::view::update(&mut app.week, msg);
+        return;
+    }
+    // Best effort: a failed rebuild shows the last stored blocks.
+    let days = compose::open_days(ctx);
+    let _ = compose::refresh(ctx, &days);
+    let msg = match load_today(ctx) {
+        Ok(t) => {
+            // The lane is best effort; a failure leaves it empty.
+            let day = day_of(t.now, ctx.config.day_cutoff);
+            let names = |id: i64| {
+                t.topics
+                    .iter()
+                    .find(|x| x.id.0 == id)
+                    .map(|x| x.name.clone())
+            };
+            app.lane.rows = agent::service::day(ctx, day, &names).unwrap_or_default();
+            app.lane.topics = t.topics.iter().map(|x| x.name.clone()).collect();
+            app.lane.loaded();
+            Msg::Loaded(t)
+        }
+        Err(e) => Msg::Failed(e),
+    };
+    view::update(&mut app.today, msg);
+}
+
+/// Today's read model with rows taken from the effective (overridden) spans.
+fn load_today(ctx: &Ctx) -> Result<service::Today, String> {
+    let mut today = service::today(ctx).map_err(|e| e.to_string())?;
+    today.status = review::service::status(ctx).map_err(|e| e.to_string())?;
+    let spans = review::service::rows(ctx).map_err(|e| e.to_string())?;
+    let cutoff = ctx.config.day_cutoff;
+    let day = day_of(today.now, cutoff);
+    let running = today.status.is_some();
+    let name = |slot: Slot| match slot {
+        Slot::Topic(id) => Some(today.topics.iter().find(|t| t.id == id).cloned().unwrap_or(
+            Topic {
+                id,
+                name: format!("#{}", id.0),
+            },
+        )),
+        Slot::Break => None,
+    };
+    let mut rows: Vec<TodayRow> = spans
+        .iter()
+        .filter(|s| day_of(s.end, cutoff) == day)
+        .map(|s| TodayRow {
+            what: name(s.what),
+            agent: false,
+            start: s.start,
+            end: Some(s.end),
+            notes: Vec::new(),
+        })
+        .collect();
+    // Agent-only blocks sit next to the breaks they overlap.
+    let blocks =
+        attribution::service::blocks(ctx.db.conn(), day, day).map_err(|e| e.to_string())?;
+    rows.extend(blocks.iter().filter(|b| b.agent_only).map(|b| TodayRow {
+        what: b.topic.and_then(|id| name(Slot::Topic(TopicId(id)))),
+        agent: true,
+        start: b.start,
+        end: Some(b.end),
+        notes: Vec::new(),
+    }));
+    rows.sort_by_key(|r| (r.start.utc, r.agent));
+    if running
+        && let Some(last) = rows.iter_mut().rev().find(|r| !r.agent)
+        && last.end.is_some_and(|e| e.utc == today.now.utc)
+    {
+        last.end = None;
+    }
+    let notes = service::notes(ctx.db.conn()).map_err(|e| e.to_string())?;
+    compose::attach_notes(&mut rows, &blocks, &notes, day, cutoff, today.now);
+    let branch = compose::branch_notes(ctx, &[day]).map_err(|e| e.to_string())?;
+    compose::attach_topic_notes(&mut rows, &branch, day, today.now);
+    today.rows = rows;
+    Ok(today)
+}
+
+fn span_at(
+    ctx: &Ctx,
+    start: crate::core::time::Instant,
+) -> Result<(review::Span, Option<review::Span>), String> {
+    // Same rows as Today shows, so an edit acts on the whole visible row.
+    let spans = review::service::rows(ctx).map_err(|e| e.to_string())?;
+    let i = spans
+        .iter()
+        .position(|s| s.start.utc == start.utc)
+        .ok_or_else(|| "that row changed; try again".to_owned())?;
+    Ok((spans[i], spans.get(i + 1).copied()))
+}
+
+fn edit_effect(ctx: &mut Ctx, effect: Effect) -> Result<String, String> {
+    let now = ctx.clock.now();
+    let err = |e: &dyn std::fmt::Display| e.to_string();
+    match effect {
+        Effect::Undo => Ok(if review::service::undo(ctx).map_err(|e| err(&e))? {
+            "undone".to_owned()
+        } else {
+            "nothing to undo".to_owned()
+        }),
+        Effect::Reassign { start, topic } => {
+            let (span, _) = span_at(ctx, start)?;
+            let slot = match topic {
+                Some(n) => Slot::Topic(service::ensure_topic(ctx, &n).map_err(|e| err(&e))?.id),
+                None => Slot::Break,
+            };
+            review::service::set_slot(ctx, span.start, span.end, slot).map_err(|e| err(&e))?;
+            Ok("reassigned".to_owned())
+        }
+        Effect::Insert(text) => {
+            let (s, e, name) =
+                logic::parse_insert(&text, now, ctx.config.day_cutoff).map_err(|e| err(&e))?;
+            review::service::insert(ctx, s, e, name).map_err(|e| err(&e))?;
+            Ok("inserted (u to undo)".to_owned())
+        }
+        Effect::Delete { start } => {
+            let (span, _) = span_at(ctx, start)?;
+            review::service::delete(ctx, &span).map_err(|e| err(&e))?;
+            Ok("deleted (u to undo)".to_owned())
+        }
+        Effect::DropAgent { start, end } => {
+            review::service::drop_agent(ctx, start, end).map_err(|e| err(&e))?;
+            Ok("agent time dropped (u to undo)".to_owned())
+        }
+        Effect::MergeNext { start } => {
+            let (span, next) = span_at(ctx, start)?;
+            let next = next.ok_or_else(|| "no next row to merge".to_owned())?;
+            review::service::merge_next(ctx, &span, &next).map_err(|e| err(&e))?;
+            Ok("merged".to_owned())
+        }
+        Effect::Cut { start, at } => {
+            let (span, _) = span_at(ctx, start)?;
+            let at = logic::parse_clock_after(&at, span.start, now).map_err(|e| err(&e))?;
+            review::service::cut(ctx, &span, at).map_err(|e| err(&e))?;
+            Ok("cut".to_owned())
+        }
+        Effect::Edit { start, text } => {
+            let (span, _) = span_at(ctx, start)?;
+            let (s, e) = text
+                .split_once('-')
+                .ok_or_else(|| format!("`{text}` is not HH:MM-HH:MM"))?;
+            let s = logic::parse_past(s, now, ctx.config.day_cutoff).map_err(|e| err(&e))?;
+            let e = logic::parse_clock_after(e, s, now).map_err(|e| err(&e))?;
+            review::service::edit(ctx, &span, s, e).map_err(|e| err(&e))?;
+            Ok("edited".to_owned())
+        }
+        Effect::EndAt(text) => {
+            let Some(Status::Running { since, .. }) =
+                review::service::status(ctx).map_err(|e| err(&e))?
+            else {
+                return Err("no timer running".to_owned());
+            };
+            let at = match text {
+                Some(t) => logic::parse_clock_after(&t, since, now).map_err(|e| err(&e))?,
+                None => service::overnight_hint(ctx)
+                    .map_err(|e| err(&e))?
+                    .ok_or_else(|| "type the end time, e.g. 18:30".to_owned())?,
+            };
+            review::service::stop_at(ctx, at).map_err(|e| err(&e))?;
+            Ok(format!(
+                "ended at {}",
+                at.offset.to_datetime(at.utc).strftime("%H:%M")
+            ))
+        }
+        _ => Ok(String::new()),
+    }
+}
+
+/// Rename from the picker; a taken name comes back as a merge question.
+fn rename_effect(ctx: &mut Ctx, id: TopicId, name: &str, merge: bool) -> Msg {
+    let merge_fn: Option<&service::MergeFn<'_>> = merge.then_some(&compose::merge_topic);
+    match service::rename(ctx, id, name, merge_fn) {
+        Ok(service::Renamed::Renamed { from, to }) => {
+            Msg::Done(format!("renamed {from} → {}", to.name))
+        }
+        Ok(service::Renamed::Merged { from, into }) => {
+            Msg::Done(format!("merged {from} into {}", into.name))
+        }
+        Ok(service::Renamed::Conflict { into }) => Msg::ConfirmMerge {
+            id,
+            name: name.to_owned(),
+            into: into.name,
+        },
+        Err(e) => Msg::Failed(e.to_string()),
+    }
+}
+
+fn run_effect(ctx: &mut Ctx, effect: Effect) -> Msg {
+    let done = match effect {
+        Effect::None => return Msg::Done(String::new()),
+        Effect::Start(t) => service::start(ctx, t.as_deref()).map(|s| match s {
+            Started::New(t) => format!("started new topic {}", t.name),
+            Started::Merged { from, to } => {
+                format!("{from} was merged into {}, started {}", to.name, to.name)
+            }
+            Started::Resumed(t) => format!("resumed {}", t.name),
+            Started::Switched { from, to } => format!("switched {} → {}", from.name, to.name),
+            Started::AlreadyRunning { topic, .. } => format!("{} already running", topic.name),
+        }),
+        Effect::Stop => service::stop(ctx).map(|s| match s {
+            Stopped::Stopped { topic, .. } => format!("stopped {}", topic.name),
+            Stopped::NothingRunning => "nothing running".to_owned(),
+        }),
+        Effect::ToggleBreak => service::take_break(ctx, None, None).map(|b| match b {
+            Breaked::Started { .. } => "break started".to_owned(),
+            Breaked::Ended { .. } => "break ended".to_owned(),
+            Breaked::Recorded { .. } => "break recorded".to_owned(),
+        }),
+        Effect::Note(t) => service::note(ctx, None, &t).map(|_| "note saved".to_owned()),
+        Effect::RenameTopic { id, name, merge } => return rename_effect(ctx, id, &name, merge),
+        other => {
+            return match edit_effect(ctx, other) {
+                Ok(m) => Msg::Done(m),
+                Err(m) => Msg::Failed(m),
+            };
+        }
+    };
+    match done {
+        Ok(m) => Msg::Done(m),
+        Err(e) => Msg::Failed(e.to_string()),
+    }
+}
+
+fn hint_line(hints: &[(&str, &str)]) -> Line<'static> {
+    let mut spans = Vec::new();
+    for (key, what) in hints {
+        spans.push(Span::styled(
+            (*key).to_owned(),
+            Style::default().add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::raw(format!(" {what}  ")));
+    }
+    Line::from(spans)
+}
+
+fn draw(frame: &mut Frame, app: &App) {
+    let [tabs, body, hints] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(1),
+    ])
+    .areas(frame.area());
+    let mut spans = Vec::new();
+    for (i, name) in TABS.iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::raw(" · "));
+        }
+        let style = if i == app.tab {
+            Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+        } else {
+            Style::default().add_modifier(Modifier::DIM)
+        };
+        spans.push(Span::styled(*name, style));
+    }
+    if let Some(u) = &app.update {
+        spans.push(Span::raw("   "));
+        spans.push(Span::styled(
+            u.as_str(),
+            Style::default().add_modifier(Modifier::BOLD),
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), tabs);
+    let view_hints = if app.tab == WEEK {
+        report::view::draw(&app.week, frame, body);
+        report::view::HINTS
+    } else {
+        let lane_h = app.lane.height().min(body.height / 2);
+        let [rows, lane] =
+            Layout::vertical([Constraint::Min(0), Constraint::Length(lane_h)]).areas(body);
+        view::draw(&app.today, frame, rows);
+        agent::view::draw(&app.lane, frame, lane);
+        HINTS
+    };
+    let all: Vec<(&str, &str)> = view_hints.iter().chain(GLOBAL_HINTS).copied().collect();
+    frame.render_widget(Paragraph::new(hint_line(&all)), hints);
+    if app.help {
+        draw_help(frame);
+    }
+}
+
+fn draw_help(frame: &mut Frame) {
+    let lines = [
+        "s      start / switch (Enter on empty = last topic)",
+        "S      stop",
+        "b      break on / off",
+        "n      add a note",
+        "j k    select row (↑ ↓ too); j at the end enters lane",
+        "a r    in lane: pick topic, r = always this repo",
+        "Enter  in lane: accept the suggested repo topic (and rule)",
+        "a      reassign row (Enter on empty = break)",
+        "e      edit row times HH:MM-HH:MM",
+        "d      delete row",
+        "m      merge row with the next",
+        "c      cut row at HH:MM",
+        "F2     in a picker: rename topic (taken name = merge, no undo)",
+        "u      undo last edit",
+        "E      end running timer at last activity or HH:MM",
+        "Tab    switch Today / Week (or 2, 3)",
+        "Esc    cancel input",
+        "q      quit (timer keeps running)",
+        "Ctrl-C quit",
+        "?      toggle this help",
+    ];
+    let area = frame.area();
+    let w = 60.min(area.width);
+    let h = (u16::try_from(lines.len()).unwrap_or(u16::MAX) + 2).min(area.height);
+    let r = ratatui::layout::Rect {
+        x: area.x + area.width.saturating_sub(w) / 2,
+        y: area.y + area.height.saturating_sub(h) / 2,
+        width: w,
+        height: h,
+    };
+    frame.render_widget(Clear, r);
+    frame.render_widget(
+        Paragraph::new(lines.iter().map(|l| Line::raw(*l)).collect::<Vec<_>>())
+            .block(Block::default().borders(Borders::ALL).title(" Keys ")),
+        r,
+    );
+}

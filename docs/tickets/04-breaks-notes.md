@@ -7,7 +7,7 @@
 ## Scope
 
 - In feature `tracking`.
-- `lt break`: toggles. Starting a break pauses the running timer; ending it resumes the topic that was running. Events `source = "manual"`, kinds `break_start`, `break_end`.
+- `lt break`: toggles. Starting a break pauses the running timer; ending it resumes the topic that was running. Events `source = "manual"`, kinds `break_start`, `break_end`; a retroactive `lt break --for` is one `break` event carrying its end, so it never pairs with other break rows.
 - `lt break --for 30m` and `lt break --at 12:15` for a break noticed late.
 - `lt note TEXT` and `lt note --at 9:30 TEXT`: stored as an event attached to that moment; becomes the description of the block it falls in.
 - `lt status` shows "on break since …" when applicable.

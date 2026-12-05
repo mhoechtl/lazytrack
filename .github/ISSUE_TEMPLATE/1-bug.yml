@@ -1,0 +1,64 @@
+name: Bug report
+description: Something in lazytrack does not work as expected
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Please search [existing issues](https://github.com/mhoechtl/lazytrack/issues?q=is%3Aissue) first; if one matches, add a 👍 to it instead of a new issue.
+
+        **This issue is public. Do not paste private activity:** window titles, URLs, prompts, Claude session titles, notes, topic or client names, or paths that reveal them. Replace them with placeholders such as `<title>` or `~/code/<repo>`. Never attach your database or spool files. [What lazytrack stores](https://github.com/mhoechtl/lazytrack/blob/main/docs/privacy.md).
+
+  - type: input
+    id: version
+    attributes:
+      label: lazytrack version
+      description: Output of `lazytrack --version`.
+      placeholder: lazytrack x.y.z
+    validations:
+      required: true
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what you got instead. Include the exact error message.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The commands or keys, in order. Use placeholder topics.
+      placeholder: |
+        1. lazytrack start example
+        2. ...
+    validations:
+      required: false
+
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Distribution and architecture (`uname -srm`), compositor, and Claude Code version if the hook is involved.
+      placeholder: Arch Linux x86_64, Hyprland, Claude Code 2.x
+    validations:
+      required: false
+
+  - type: textarea
+    id: output
+    attributes:
+      label: Relevant output
+      description: Terminal output or logs, with private activity replaced by placeholders.
+      render: text
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Privacy check
+      options:
+        - label: I removed window titles, URLs, prompts, session titles, notes and other private activity from this report.
+          required: true

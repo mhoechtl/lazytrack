@@ -13,7 +13,7 @@
 - Fallback topic (config, e.g. "Internal") for unmatched stretches above the threshold; these are flagged for the inbox rather than left unsorted.
 - Focus becomes a **foreground** source in attribution: manual timer if running, else the focused window's topic. A running manual timer always wins.
 - Rule bookkeeping: `hits`, `last_hit`. Rules tab in the TUI: list, sort by hits, flag unused rules and rules pointing at inactive topics, delete with one key.
-- `lt reprocess [--days N]` re-applies rules to days that are not approved.
+- `lazytrack reprocess [--days N]` re-applies rules to days that are not approved.
 
 ## Out of scope
 
