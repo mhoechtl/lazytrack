@@ -173,5 +173,5 @@ fn already_latest_is_one_line_and_bad_fetch_fails() {
     std::fs::remove_file(e.root.join("latest.json")).unwrap();
     let o = e.update(&bin);
     assert!(!o.status.success());
-    assert_eq!(text(&o).lines().count(), 1, "{}", text(&o));
+    assert_eq!(text(&o), "lazytrack: no published release found\n");
 }

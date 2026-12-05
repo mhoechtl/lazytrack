@@ -34,6 +34,8 @@ pub enum Error {
     Io(std::io::Error),
     /// curl missing, offline, or the server said no.
     Fetch(String),
+    /// The server has no latest release (HTTP 404, or a missing `file://` file).
+    NoRelease,
     /// The released `install.sh` exited non-zero; it already said why.
     Install,
 }
@@ -43,6 +45,7 @@ impl std::fmt::Display for Error {
         match self {
             Self::NoHome => write!(f, "cannot locate home: HOME is not set"),
             Self::Io(e) => write!(f, "io error: {e}"),
+            Self::NoRelease => write!(f, "no published release found"),
             Self::Fetch(url) => write!(f, "could not fetch {url} (needs curl and a network)"),
             Self::Install => write!(f, "update failed; the installed binary is unchanged"),
         }
@@ -200,7 +203,21 @@ pub fn fetch_latest() -> Result<String> {
     let dir = cache_dir()?;
     std::fs::create_dir_all(&dir)?;
     let tmp = dir.join(format!("{LATEST_FILE}.{}", std::process::id()));
-    let ok = curl(&url, &tmp).status().is_ok_and(|s| s.success());
+    let status = curl(&url, &tmp).status();
+    // curl -f exits 22 on any HTTP status >= 400; for this URL that is 404 (no release
+    // yet), rarely a 403 rate limit. 37: a missing file:// file (tests). The background
+    // refresh discards all output, so it stays silent either way.
+    if matches!(
+        status
+            .as_ref()
+            .ok()
+            .and_then(std::process::ExitStatus::code),
+        Some(22 | 37)
+    ) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(Error::NoRelease);
+    }
+    let ok = status.is_ok_and(|s| s.success());
     let bytes = if ok { std::fs::read(&tmp).ok() } else { None };
     let tag = bytes.as_deref().and_then(logic::tag_of);
     if let Some(tag) = tag {
