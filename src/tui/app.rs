@@ -12,13 +12,15 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
 use crate::compose;
 use crate::core::ctx::Ctx;
-use crate::core::time::day_of;
+use crate::core::time::{Day, day_of};
 use crate::features::agent;
 use crate::features::attribution;
 use crate::features::matching;
 use crate::features::report;
 use crate::features::review;
 use crate::features::review::{blocked_view, sort_view};
+use crate::features::tidy;
+use crate::features::tidy::view as tidy_view;
 use crate::features::tracking::service::{self, Breaked, Started, Status, Stopped, TodayRow};
 use crate::features::tracking::view::{self, Effect, HINTS, Msg, State};
 use crate::features::tracking::{Slot, Topic, TopicId, logic};
@@ -79,6 +81,8 @@ struct App {
     lane: agent::view::State,
     week: report::view::State,
     help: bool,
+    /// The tidy overlay over Today or Week; owns every key while open.
+    tidy: Option<tidy_view::State>,
     /// "New version" line, shown once per launch in the tab bar.
     update: Option<String>,
     /// Background refresh of the update cache; never waited on by the loop.
@@ -94,6 +98,7 @@ impl App {
             lane: agent::view::State::default(),
             week: report::view::State::default(),
             help: false,
+            tidy: None,
             update: None,
             update_check: None,
         }
@@ -165,6 +170,9 @@ fn event_loop(ctx: &mut Ctx, start: StartTab) -> Result<(), Box<dyn std::error::
             app.help = false;
             continue;
         }
+        if tidy_key(ctx, &mut app, key) {
+            continue;
+        }
         if !app.today.is_typing() && !app.lane.is_typing() && !app.sort.is_typing() {
             let switch = match key.code {
                 KeyCode::Char('q') => return Ok(()),
@@ -195,6 +203,10 @@ fn event_loop(ctx: &mut Ctx, start: StartTab) -> Result<(), Box<dyn std::error::
             }
             continue;
         }
+        if app.tab == WEEK {
+            let effect = report::view::update(&mut app.week, report::view::Msg::Key(key));
+            run_week_effect(ctx, &mut app, effect);
+        }
         if app.tab != TODAY {
             continue;
         }
@@ -218,12 +230,206 @@ fn event_loop(ctx: &mut Ctx, start: StartTab) -> Result<(), Box<dyn std::error::
             app.lane.focus();
             continue;
         }
-        let effect = view::update(&mut app.today, Msg::Key(key));
-        if effect != Effect::None {
+        today_key(ctx, &mut app, key);
+    }
+}
+
+/// A key on Today's timeline: `T`/`L` act on the nudged day, the rest are edits.
+fn today_key(ctx: &mut Ctx, app: &mut App, key: event::KeyEvent) {
+    match view::update(&mut app.today, Msg::Key(key)) {
+        Effect::None => {}
+        Effect::Tidy => {
+            let day = compose::today_tidy_day(ctx);
+            open_tidy(ctx, app, day);
+        }
+        Effect::Lock => {
+            let day = compose::today_tidy_day(ctx);
+            let msg = done_msg(lock_day(ctx, day));
+            reload(ctx, app);
+            view::update(&mut app.today, msg);
+        }
+        effect => {
             let msg = run_effect(ctx, effect);
             view::update(&mut app.today, msg);
-            reload(ctx, &mut app);
+            reload(ctx, app);
         }
+    }
+}
+
+/// While the tidy overlay is open it takes every key. True when it took `key`.
+fn tidy_key(ctx: &mut Ctx, app: &mut App, key: event::KeyEvent) -> bool {
+    let Some(st) = app.tidy.as_mut() else {
+        return false;
+    };
+    let effect = tidy_view::update(st, tidy_view::Msg::Key(key));
+    if effect != tidy_view::Effect::None {
+        run_tidy_effect(ctx, app, effect);
+    }
+    true
+}
+
+fn done_msg(r: Result<String, String>) -> Msg {
+    match r {
+        Ok(m) => Msg::Done(m),
+        Err(m) => Msg::Failed(m),
+    }
+}
+
+/// Lock `day` (`L` on Today, Week or the overlay); the line to show.
+fn lock_day(ctx: &mut Ctx, day: Day) -> Result<String, String> {
+    tidy::service::lock(ctx, day, &compose::tidy_input)
+        .map(|(_, note)| tidy_view::locked_line(day, note))
+        .map_err(|e| e.to_string())
+}
+
+/// The overlay state for `day`: the preview, topic names and a guess per gap row.
+/// `prev` keeps the selection, the left gaps and the message across a recompute.
+fn tidy_state(
+    ctx: &mut Ctx,
+    day: Day,
+    prev: Option<tidy_view::State>,
+) -> Result<tidy_view::State, String> {
+    let err = |e: tidy::Error| e.to_string();
+    let locked = tidy::service::is_locked(ctx, day).map_err(err)?;
+    // Gather once: the guesses need the same input the preview tidies.
+    let input = if locked {
+        None
+    } else {
+        Some(compose::tidy_input(ctx, day).map_err(err)?)
+    };
+    let tidied = match &input {
+        Some(i) => tidy::service::preview(ctx, day, &|_, _| Ok(i.clone())),
+        None => tidy::service::preview(ctx, day, &compose::tidy_input),
+    }
+    .map_err(err)?;
+    let guesses = input.as_ref().map_or_else(Vec::new, |input| {
+        tidied
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(i, row)| {
+                if !matches!(row.kind, tidy::RowKind::Gap) {
+                    return None;
+                }
+                let before = i.checked_sub(1).and_then(|j| tidied.rows.get(j));
+                let id = tidy::logic::gap_guess(input, row, before)?;
+                input
+                    .names
+                    .iter()
+                    .find(|(n, _)| *n == id)
+                    .map(|(_, name)| name.as_str().to_owned())
+            })
+            .collect()
+    });
+    let topics = service::topics(ctx.db.conn())
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|t| t.name)
+        .collect();
+    let mut st = match prev {
+        Some(mut p) => {
+            tidy_view::update(&mut p, tidy_view::Msg::Loaded(tidied));
+            p
+        }
+        None => tidy_view::State::new(tidied),
+    };
+    st.topics = topics;
+    st.guesses = guesses;
+    st.locked = locked;
+    Ok(st)
+}
+
+/// Open the overlay on `day`; a failure is said on the active tab.
+fn open_tidy(ctx: &mut Ctx, app: &mut App, day: Day) {
+    match tidy_state(ctx, day, None) {
+        Ok(st) => app.tidy = Some(st),
+        Err(m) => tab_message(app, Err(m)),
+    }
+}
+
+fn tab_message(app: &mut App, r: Result<String, String>) {
+    if app.tab == WEEK {
+        let msg = match r {
+            Ok(m) => report::view::Msg::Done(m),
+            Err(m) => report::view::Msg::Failed(m),
+        };
+        report::view::update(&mut app.week, msg);
+    } else {
+        view::update(&mut app.today, done_msg(r));
+    }
+}
+
+fn run_week_effect(ctx: &mut Ctx, app: &mut App, effect: report::view::Effect) {
+    use report::view::Effect as E;
+    let r = match effect {
+        E::None => return,
+        E::Tidy(day) => return open_tidy(ctx, app, day),
+        E::Lock(day) => lock_day(ctx, day),
+        E::Undo => undo_line(ctx),
+    };
+    reload(ctx, app);
+    tab_message(app, r);
+}
+
+fn undo_line(ctx: &mut Ctx) -> Result<String, String> {
+    review::service::undo(ctx)
+        .map(|done| if done { "undone" } else { "nothing to undo" }.to_owned())
+        .map_err(|e| e.to_string())
+}
+
+/// Run an overlay effect, then recompute the preview (gather refreshes the day).
+fn run_tidy_effect(ctx: &mut Ctx, app: &mut App, effect: tidy_view::Effect) {
+    use tidy_view::{Effect as E, GapFill};
+    let Some(st) = app.tidy.take() else {
+        return;
+    };
+    let day = st.day.day;
+    let row = |i: usize| st.day.rows.get(i).cloned();
+    let r: Result<String, String> = match effect {
+        E::None
+        | E::FillGap {
+            with: GapFill::Leave,
+            ..
+        } => {
+            app.tidy = Some(st);
+            return;
+        }
+        E::Close => {
+            reload(ctx, app);
+            return;
+        }
+        E::Lock(d) => lock_day(ctx, d),
+        E::Undo => undo_line(ctx),
+        E::FillGap { row: i, with } => match row(i) {
+            None => Err("that row changed; try again".to_owned()),
+            Some(gap) => (match with {
+                GapFill::Topic(name) => service::ensure_topic(ctx, &name)
+                    .map(|t| Slot::Topic(t.id))
+                    .map_err(|e| e.to_string()),
+                _ => Ok(Slot::Break),
+            })
+            .and_then(|slot| {
+                tidy::service::fill_gap(ctx, &gap, slot)
+                    .map(|()| "gap filled (u to undo)".to_owned())
+                    .map_err(|e| e.to_string())
+            }),
+        },
+        E::DropGapAgent { row: i } => match row(i) {
+            None => Err("that row changed; try again".to_owned()),
+            Some(r) => tidy::service::drop_gap_agent(ctx, &r, &compose::tidy_input)
+                .map(|()| "agent time in idle dropped (u to undo)".to_owned())
+                .map_err(|e| e.to_string()),
+        },
+    };
+    let message = match r {
+        Ok(m) | Err(m) => m,
+    };
+    match tidy_state(ctx, day, Some(st)) {
+        Ok(mut st) => {
+            st.message = Some(message);
+            app.tidy = Some(st);
+        }
+        Err(m) => tab_message(app, Err(m)),
     }
 }
 
@@ -469,7 +675,20 @@ fn reload_view(ctx: &mut Ctx, app: &mut App) {
             Ok(r) => report::view::Msg::Loaded(r),
             Err(e) => report::view::Msg::Failed(e.to_string()),
         };
-        report::view::update(&mut app.week, msg);
+        let _ = report::view::update(&mut app.week, msg);
+        let days: Vec<Day> = app
+            .week
+            .reports
+            .as_ref()
+            .map_or_else(Vec::new, |r| r.iter().map(|d| d.day).collect());
+        // Best effort: an unreadable lock shows no marker.
+        app.week.locked = days
+            .iter()
+            .map(|d| tidy::service::is_locked(ctx, *d).unwrap_or(false))
+            .collect();
+        if app.week.selected.is_none() {
+            app.week.selected = Some(days.iter().position(|d| *d == today).unwrap_or(0));
+        }
         return;
     }
     // Best effort: a failed rebuild shows the last stored blocks.
@@ -693,7 +912,7 @@ fn edit_effect(ctx: &mut Ctx, effect: Effect) -> Result<String, String> {
             let (span, _) = span_at(ctx, start)?;
             let at = logic::parse_clock_after(&at, span.start, now).map_err(|e| err(&e))?;
             review::service::cut(ctx, &span, at).map_err(|e| err(&e))?;
-            Ok("cut".to_owned())
+            Ok("split".to_owned())
         }
         Effect::Edit { start, text } => {
             let (span, _) = span_at(ctx, start)?;
@@ -843,6 +1062,12 @@ fn draw(frame: &mut Frame, app: &App) {
         agent::view::draw(&app.lane, frame, lane);
         HINTS
     };
+    let view_hints = if let Some(st) = &app.tidy {
+        tidy_view::draw(st, frame, body);
+        tidy_view::HINTS
+    } else {
+        view_hints
+    };
     let all: Vec<(&str, &str)> = view_hints.iter().chain(GLOBAL_HINTS).copied().collect();
     frame.render_widget(Paragraph::new(hint_line(&all)), hints);
     if app.help {
@@ -863,10 +1088,14 @@ fn draw_help(frame: &mut Frame) {
         "e      edit row times HH:MM-HH:MM",
         "d      delete row",
         "m      merge row with the next",
-        "c      cut row at HH:MM",
+        "c      split row at HH:MM",
         "F2     in a picker: rename topic (taken name = merge, no undo)",
         "u      undo last edit",
         "E      end running timer at last activity or HH:MM",
+        "T      tidy: Today = nudged day or today; Week = selected",
+        "L      lock that day (approve; u unlocks); h l pick on Week",
+        "t b l  in tidy, on a gap: topic (Enter empty = guess), break, leave",
+        "d      in tidy: drop agent time inside idle",
         "w → W  on Sort: work (W = fallback); h ← hobby; b blocked",
         "z u B  on Sort: later; undo last answer; Blocked list",
         "Tab    switch Sort / Today / Week (or 1, 2, 3)",

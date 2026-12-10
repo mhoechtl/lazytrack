@@ -800,6 +800,17 @@ pub fn nudge_banner(ctx: &Ctx) -> Option<String> {
     hl::Nudge::of(oldest, today).map(|n| n.banner())
 }
 
+/// The day `T` and `L` act on from Today: the nudged oldest unlocked day while the
+/// nudge banner shows, else today.
+#[must_use]
+pub fn today_tidy_day(ctx: &Ctx) -> Day {
+    let today = day_of(ctx.clock.now(), ctx.config.day_cutoff);
+    oldest_unlocked(ctx)
+        .ok()
+        .and_then(|o| hl::Nudge::of(o, today))
+        .map_or(today, |n| n.oldest)
+}
+
 /// Exact tracked seconds of `day` from the stored attribution blocks: no history load,
 /// no rebuild (the prompt must stay fast; ingest keeps the blocks current).
 fn tracked_seconds(ctx: &Ctx, day: Day) -> Result<i64> {

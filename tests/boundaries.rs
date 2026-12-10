@@ -88,3 +88,39 @@ fn features_do_not_import_watch_or_sensorlog_writer() {
     });
     assert!(bad.is_empty(), "features use the sensor writer: {bad:?}");
 }
+
+/// Raw activity never enters a tidied day: only `tidy/model.rs` builds `UserText`, and
+/// only `tidy/` and `compose.rs` call its constructors.
+#[test]
+fn user_text_constructed_only_in_model() {
+    let all = rs_files(Path::new(SRC));
+    let model = src("features/tidy/model.rs");
+    let others: Vec<_> = all.iter().filter(|(p, _)| *p != model).cloned().collect();
+    let bad = offenders(&others, |l| {
+        l.match_indices("UserText(")
+            .any(|(i, _)| !l[..i].ends_with(|c: char| c.is_alphanumeric() || c == '_'))
+    });
+    assert!(
+        bad.is_empty(),
+        "UserText built outside tidy/model.rs: {bad:?}"
+    );
+    let tidy = src("features/tidy");
+    let compose = src("compose.rs");
+    let outside: Vec<_> = all
+        .into_iter()
+        .filter(|(p, _)| !p.starts_with(&tidy) && *p != compose)
+        .collect();
+    let bad = offenders(&outside, |l| {
+        [
+            "UserText::topic(",
+            "UserText::note(",
+            "UserText::branch_note(",
+        ]
+        .iter()
+        .any(|c| l.contains(c))
+    });
+    assert!(
+        bad.is_empty(),
+        "UserText constructors called outside tidy/ and compose.rs: {bad:?}"
+    );
+}
