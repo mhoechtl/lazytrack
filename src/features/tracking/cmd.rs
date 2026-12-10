@@ -71,6 +71,16 @@ fn hhmm(at: Instant) -> String {
     at.offset.to_datetime(at.utc).strftime("%H:%M").to_string()
 }
 
+/// Print the outcome of `lazytrack hint` (`review::service::hint` / `end_hint`, which
+/// own the undo batch). The note text is never echoed.
+pub fn hint(set: bool, topic: &super::model::Topic) {
+    if set {
+        println!("hint: {}", topic.name);
+    } else {
+        println!("hint {} ended", topic.name);
+    }
+}
+
 /// Print `status` (from `review::service::status`, which sees backdated starts).
 pub fn status(ctx: &Ctx, status: Option<Status>) {
     match status {

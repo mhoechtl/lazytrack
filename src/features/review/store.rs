@@ -1,8 +1,8 @@
-//! The only code touching `overrides` and `batches`.
+//! The only code touching `overrides`, `batches` and `sort_answers`.
 
 use rusqlite::{Connection, OptionalExtension};
 
-use super::model::{Action, Override};
+use super::model::{Action, LastAnswer, Override};
 use crate::core::error::Result;
 use crate::core::time::Instant;
 use crate::features::tracking::TopicId;
@@ -99,6 +99,10 @@ pub fn move_topic(conn: &Connection, from: TopicId, to: TopicId) -> Result<()> {
         "UPDATE overrides SET topic_id = ?2 WHERE topic_id = ?1",
         (from.0, to.0),
     )?;
+    conn.execute(
+        "UPDATE sort_answers SET prior_topic_id = ?2 WHERE prior_topic_id = ?1",
+        (from.0, to.0),
+    )?;
     Ok(())
 }
 
@@ -120,7 +124,18 @@ pub fn delete_batch(conn: &Connection, batch: i64) -> Result<usize> {
         )?;
         0
     } else {
-        conn.execute("DELETE FROM manual_events WHERE batch_id = ?1", [batch])?
+        // A hint's note goes with it; the event references it, so it is deleted after.
+        let mut st = conn.prepare(
+            "SELECT note_id FROM manual_events WHERE batch_id = ?1 AND note_id IS NOT NULL",
+        )?;
+        let notes = st
+            .query_map([batch], |r| r.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<i64>>>()?;
+        let n = conn.execute("DELETE FROM manual_events WHERE batch_id = ?1", [batch])?;
+        for id in notes {
+            conn.execute("DELETE FROM notes WHERE id = ?1", [id])?;
+        }
+        n
     };
     let n = conn.execute("DELETE FROM overrides WHERE batch_id = ?1", [batch])? + events;
     conn.execute("DELETE FROM batches WHERE id = ?1", [batch])?;
@@ -133,6 +148,93 @@ pub fn latest_batch(conn: &Connection) -> Result<Option<i64>> {
         .query_row("SELECT MAX(id) FROM batches", [], |r| r.get(0))
         .optional()?
         .flatten())
+}
+
+/// Store one sort answer. No text: a rule answer has `rule_id`, a snooze `key_hash`.
+pub fn insert_answer(
+    conn: &Connection,
+    answer: &str,
+    rule_id: Option<i64>,
+    snooze: Option<(i64, i64)>,
+    prior: Option<(Option<i64>, i64, i64)>,
+    scrub_pending: bool,
+    now_ms: i64,
+) -> Result<i64> {
+    conn.execute(
+        "INSERT INTO sort_answers(answer, rule_id, key_hash, snooze_until_ts, scrub_pending,
+                                  created_at_ts, prior_topic_id, prior_flags,
+                                  prior_confirmed_at_ts)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        rusqlite::params![
+            answer,
+            rule_id,
+            snooze.map(|s| s.0),
+            snooze.map(|s| s.1),
+            scrub_pending,
+            now_ms,
+            prior.and_then(|p| p.0),
+            prior.map(|p| p.1),
+            prior.map(|p| p.2),
+        ],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// Key hashes of snoozes still running at `now_ms`.
+pub fn snoozed(conn: &Connection, now_ms: i64) -> Result<Vec<i64>> {
+    let mut st = conn.prepare(
+        "SELECT key_hash FROM sort_answers
+         WHERE answer = 'later' AND key_hash IS NOT NULL AND snooze_until_ts > ?1",
+    )?;
+    let rows = st.query_map([now_ms], |r| r.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+pub fn last_answer(conn: &Connection) -> Result<Option<LastAnswer>> {
+    Ok(conn
+        .query_row(
+            "SELECT id, answer = 'blocked', rule_id, scrub_pending, prior_topic_id, prior_flags,
+                    prior_confirmed_at_ts, answer, created_at_ts
+             FROM sort_answers ORDER BY id DESC LIMIT 1",
+            [],
+            |r| {
+                let flags: Option<i64> = r.get(5)?;
+                let confirmed: Option<i64> = r.get(6)?;
+                let topic: Option<i64> = r.get(4)?;
+                Ok(LastAnswer {
+                    id: r.get(0)?,
+                    blocked: r.get(1)?,
+                    rule_id: r.get(2)?,
+                    scrub_pending: r.get(3)?,
+                    prior: flags.zip(confirmed).map(|(f, c)| (topic, f, c)),
+                    answer: r.get(7)?,
+                    created_at: r.get(8)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+pub fn delete_answer(conn: &Connection, id: i64) -> Result<()> {
+    conn.execute("DELETE FROM sort_answers WHERE id = ?1", [id])?;
+    Ok(())
+}
+
+pub fn pending_scrubs(conn: &Connection) -> Result<usize> {
+    let n: i64 = conn.query_row(
+        "SELECT count(*) FROM sort_answers WHERE scrub_pending = 1",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(usize::try_from(n).unwrap_or(0))
+}
+
+pub fn clear_pending_scrubs(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "UPDATE sort_answers SET scrub_pending = 0 WHERE scrub_pending = 1",
+        [],
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]

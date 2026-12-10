@@ -51,6 +51,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "sensors",
         sql: include_str!("../../migrations/002_sensors.sql"),
     },
+    Migration {
+        version: 3,
+        name: "window_rules",
+        sql: include_str!("../../migrations/003_window_rules.sql"),
+    },
 ];
 
 /// Default database location under `XDG_DATA_HOME`, falling back to `$HOME/.local/share`.
@@ -356,7 +361,11 @@ mod tests {
             .unwrap();
         assert_eq!(
             rows,
-            vec![(1, "initial".to_owned()), (2, "sensors".to_owned())]
+            vec![
+                (1, "initial".to_owned()),
+                (2, "sensors".to_owned()),
+                (3, "window_rules".to_owned())
+            ]
         );
         for t in [
             "events",
@@ -375,6 +384,7 @@ mod tests {
             "blocks",
             "sensor_offsets",
             "sensor_coverage",
+            "sort_answers",
             "schema_migrations",
         ] {
             let strict: i64 = c
@@ -563,6 +573,8 @@ mod tests {
         ("rules", "kind", Class::Struct),
         ("rules", "pattern", Class::Raw),
         ("rules", "note_regex", Class::Raw),
+        ("rules", "title_regex", Class::Raw),
+        ("sort_answers", "answer", Class::Struct),
         ("overrides", "action", Class::Struct),
         ("agent_turns", "agent", Class::Struct),
         ("agent_turns", "session_id", Class::Struct),

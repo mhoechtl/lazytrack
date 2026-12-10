@@ -24,6 +24,24 @@ pub enum TimerKind {
     Break {
         end: Instant,
     },
+    /// Context hint (`h`, `lazytrack hint`): fallback and unsorted focus go to `topic`
+    /// until it ends (see `logic::hint_spans`). `note_id` is the `notes` row it carries.
+    Hint {
+        topic: TopicId,
+        note_id: Option<i64>,
+    },
+    /// Ends the open hint (End hint in the `h` modal, `lazytrack hint --end`).
+    HintEnd,
+}
+
+/// One context hint over `[start, end)`; `id` is its `manual_events` row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HintSpan {
+    pub id: i64,
+    pub start: Instant,
+    pub end: Instant,
+    pub topic: TopicId,
+    pub note_id: Option<i64>,
 }
 
 /// What an interval was spent on.
@@ -40,6 +58,9 @@ pub struct Note {
     pub seq: i64,
     pub at: Instant,
     pub text: String,
+    /// The hint event carrying this note, if any: it goes to the hinted blocks
+    /// (`compose::attach_notes`), not to the row at its time.
+    pub hint: Option<i64>,
 }
 
 /// One manual timer event as read from `events` (source = "manual").
@@ -90,6 +111,10 @@ pub enum Error {
     AlreadyOnBreak,
     /// `lazytrack note` with no text.
     EmptyNote,
+    /// `lazytrack hint --end` with no hint active.
+    NoHint,
+    /// `lazytrack hint` with no topic.
+    NoHintTopic,
     /// Ending the timer at a time after now.
     FutureEnd,
     /// `start --at` later than now.
@@ -139,6 +164,8 @@ impl fmt::Display for Error {
                 write!(f, "already on break; run `lazytrack break` to end it")
             }
             Self::EmptyNote => write!(f, "note text is empty: `lazytrack note fixed login bug`"),
+            Self::NoHint => write!(f, "no hint active"),
+            Self::NoHintTopic => write!(f, "name a topic: `lazytrack hint acme`"),
             Self::FutureEnd => write!(f, "the timer cannot end in the future"),
             Self::StartFuture => write!(f, "cannot start in the future"),
             Self::TimeFuture => write!(f, "that time is later than now"),

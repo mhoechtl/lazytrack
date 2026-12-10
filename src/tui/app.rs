@@ -18,16 +18,18 @@ use crate::features::attribution;
 use crate::features::matching;
 use crate::features::report;
 use crate::features::review;
+use crate::features::review::{blocked_view, sort_view};
 use crate::features::tracking::service::{self, Breaked, Started, Status, Stopped, TodayRow};
 use crate::features::tracking::view::{self, Effect, HINTS, Msg, State};
 use crate::features::tracking::{Slot, Topic, TopicId, logic};
 use crate::features::update;
 
-const TABS: &[&str] = &["Inbox", "Today", "Week", "Rules"];
+const TABS: &[&str] = &["Sort", "Today", "Week", "Rules"];
+const SORT: usize = 0;
 const TODAY: usize = 1;
 const WEEK: usize = 2;
 /// Tabs that have a view; the others are placeholders and are skipped.
-const LIVE_TABS: &[usize] = &[TODAY, WEEK];
+const LIVE_TABS: &[usize] = &[SORT, TODAY, WEEK];
 const GLOBAL_HINTS: &[(&str, &str)] = &[("Tab", "switch"), ("q", "quit"), ("?", "help")];
 const TICK: Duration = Duration::from_secs(1);
 /// How often the open TUI pulls in sensor logs, the spool and Claude events.
@@ -63,8 +65,16 @@ impl Drop for Restore {
     }
 }
 
+/// The tab the TUI opens on. Only `lazytrack sort` opens [`StartTab::Sort`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartTab {
+    Today,
+    Sort,
+}
+
 struct App {
     tab: usize,
+    sort: sort_view::State,
     today: State,
     lane: agent::view::State,
     week: report::view::State,
@@ -75,9 +85,46 @@ struct App {
     update_check: Option<std::thread::JoinHandle<Option<String>>>,
 }
 
-/// Open the TUI and run until quit. `ratatui::init` also installs a panic hook
-/// that restores the terminal.
+impl App {
+    fn new(tab: usize) -> App {
+        App {
+            tab,
+            sort: sort_view::State::default(),
+            today: State::new(),
+            lane: agent::view::State::default(),
+            week: report::view::State::default(),
+            help: false,
+            update: None,
+            update_check: None,
+        }
+    }
+}
+
+/// Open the TUI on Today and run until quit.
 pub fn run(ctx: &mut Ctx) -> Result<(), Box<dyn std::error::Error>> {
+    run_at(ctx, StartTab::Today)
+}
+
+/// Open the TUI on `start` and run until quit. Blocked scrubs the Sort tab deferred run
+/// on the way out, whatever ended the loop. `ratatui::init` also installs a panic hook
+/// that restores the terminal.
+pub fn run_at(ctx: &mut Ctx, start: StartTab) -> Result<(), Box<dyn std::error::Error>> {
+    let result = event_loop(ctx, start);
+    finish(ctx, result)
+}
+
+/// Run the Blocked scrubs the Sort tab deferred, whatever ended the loop.
+fn finish(
+    ctx: &mut Ctx,
+    result: Result<(), Box<dyn std::error::Error>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let scrubbed = compose::run_pending_scrubs(ctx);
+    result?;
+    scrubbed?;
+    Ok(())
+}
+
+fn event_loop(ctx: &mut Ctx, start: StartTab) -> Result<(), Box<dyn std::error::Error>> {
     use std::io::IsTerminal;
     if !std::io::stdout().is_terminal() || !std::io::stdin().is_terminal() {
         return Err(
@@ -86,15 +133,10 @@ pub fn run(ctx: &mut Ctx) -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut terminal = ratatui::init();
     let _restore = Restore;
-    let mut app = App {
-        tab: TODAY,
-        today: State::new(),
-        lane: agent::view::State::default(),
-        week: report::view::State::default(),
-        help: false,
-        update: None,
-        update_check: None,
-    };
+    let mut app = App::new(match start {
+        StartTab::Today => TODAY,
+        StartTab::Sort => SORT,
+    });
     if !update::service::opted_out() {
         app.update = update::service::notice();
         app.update_check = update::service::refresh_on_thread(ctx.clock.now().utc.as_millisecond());
@@ -123,7 +165,7 @@ pub fn run(ctx: &mut Ctx) -> Result<(), Box<dyn std::error::Error>> {
             app.help = false;
             continue;
         }
-        if !app.today.is_typing() && !app.lane.is_typing() {
+        if !app.today.is_typing() && !app.lane.is_typing() && !app.sort.is_typing() {
             let switch = match key.code {
                 KeyCode::Char('q') => return Ok(()),
                 KeyCode::Char('?') => {
@@ -139,10 +181,19 @@ pub fn run(ctx: &mut Ctx) -> Result<(), Box<dyn std::error::Error>> {
                 _ => None,
             };
             if let Some(tab) = switch {
-                app.tab = tab;
-                reload(ctx, &mut app);
+                switch_tab(ctx, &mut app, tab);
                 continue;
             }
+        }
+        if app.tab == SORT {
+            let effect = sort_view::update(&mut app.sort, sort_view::Msg::Key(key));
+            if effect != sort_view::Effect::None {
+                if let Some(msg) = run_sort_effect(ctx, effect) {
+                    sort_view::update(&mut app.sort, msg);
+                }
+                reload(ctx, &mut app);
+            }
+            continue;
         }
         if app.tab != TODAY {
             continue;
@@ -173,6 +224,117 @@ pub fn run(ctx: &mut Ctx) -> Result<(), Box<dyn std::error::Error>> {
             view::update(&mut app.today, msg);
             reload(ctx, &mut app);
         }
+    }
+}
+
+/// Switch tabs. Leaving Sort runs the Blocked scrubs it deferred (so `u` could undo
+/// while still on the tab).
+fn switch_tab(ctx: &mut Ctx, app: &mut App, tab: usize) {
+    if app.tab == SORT
+        && tab != SORT
+        && let Err(e) = compose::run_pending_scrubs(ctx)
+    {
+        view::update(&mut app.today, Msg::Failed(format!("scrub failed: {e}")));
+    }
+    app.tab = tab;
+    reload(ctx, app);
+}
+
+/// Run a Sort tab effect; `None` when nothing needs saying.
+fn run_sort_effect(ctx: &mut Ctx, effect: sort_view::Effect) -> Option<sort_view::Msg> {
+    use sort_view::{Effect as E, Msg as M};
+    let sensors = crate::sensorlog::sensors_dir().ok();
+    let sensors = sensors.as_deref();
+    let res: Result<String, String> = match effect {
+        E::None | E::Reload | E::OpenBlocked => return None,
+        E::Answer(key, a) => compose::answer(ctx, sensors, &key, a)
+            .map(|()| answered(ctx, a))
+            .map_err(|e| e.to_string()),
+        E::WorkNew {
+            key,
+            topic,
+            fallback,
+        } => service::ensure_topic(ctx, &topic)
+            .map_err(|e| e.to_string())
+            .and_then(|t| {
+                let a = review::Answer::Work {
+                    topic: t.id,
+                    fallback,
+                };
+                compose::answer(ctx, sensors, &key, a)
+                    .map(|()| answered(ctx, a))
+                    .map_err(|e| e.to_string())
+            }),
+        E::Undo => compose::undo_answer(ctx, sensors)
+            .map(|n| match n {
+                None => "nothing to undo".to_owned(),
+                Some(review::UndoNote::Undone) => "undone".to_owned(),
+                Some(review::UndoNote::ScrubKept) => {
+                    "rule removed, scrubbed text stays gone".to_owned()
+                }
+                Some(review::UndoNote::RuleChanged) => "rule changed since; kept".to_owned(),
+            })
+            .map_err(|e| e.to_string()),
+        E::Blocked(b) => {
+            return Some(M::Blocked(match blocked_effect(ctx, sensors, b) {
+                Ok(m) => blocked_view::Msg::Done(m),
+                Err(m) => blocked_view::Msg::Failed(m),
+            }));
+        }
+    };
+    Some(match res {
+        Ok(m) => M::Done(m),
+        Err(m) => M::Failed(m),
+    })
+}
+
+/// Status line after an answer: names the topic at most, never the card.
+fn answered(ctx: &Ctx, a: review::Answer) -> String {
+    match a {
+        review::Answer::Work { topic, fallback } => {
+            let name = service::topics(ctx.db.conn())
+                .ok()
+                .and_then(|ts| ts.into_iter().find(|t| t.id == topic))
+                .map_or_else(|| format!("#{}", topic.0), |t| t.name);
+            let kind = if fallback { "work (fallback)" } else { "work" };
+            format!("{kind}: {name} (u to undo)")
+        }
+        review::Answer::Hobby => "hobby: not work, never exported (u to undo)".to_owned(),
+        review::Answer::Blocked => "blocked: redacted from now on (u to undo)".to_owned(),
+        review::Answer::Later => format!("later: back in {} days (u to undo)", review::SNOOZE_DAYS),
+    }
+}
+
+fn blocked_effect(
+    ctx: &mut Ctx,
+    sensors: Option<&std::path::Path>,
+    effect: blocked_view::Effect,
+) -> Result<String, String> {
+    let err = |e: &dyn std::fmt::Display| e.to_string();
+    match effect {
+        blocked_view::Effect::Edit(id, pattern) => {
+            match compose::set_blocked_pattern(ctx, sensors, id, &pattern).map_err(|e| err(&e))? {
+                Ok(()) => Ok("pattern saved".to_owned()),
+                Err(e) => Err(e.to_string()),
+            }
+        }
+        blocked_view::Effect::Unblock(id) => Ok(
+            match compose::unblock(ctx, sensors, id).map_err(|e| err(&e))? {
+                Some(review::UndoNote::ScrubKept) => {
+                    "unblocked; already scrubbed text stays gone".to_owned()
+                }
+                Some(review::UndoNote::Undone) => "unblocked".to_owned(),
+                Some(review::UndoNote::RuleChanged) => "rule changed since; kept".to_owned(),
+                None => "already gone".to_owned(),
+            },
+        ),
+        blocked_view::Effect::Hide(id) => compose::hide_blocked(ctx, sensors, id)
+            .map(|()| "hidden; it keeps redacting".to_owned())
+            .map_err(|e| err(&e)),
+        blocked_view::Effect::Unhide(id) => compose::unhide_blocked(ctx, sensors, id)
+            .map(|()| "unhidden".to_owned())
+            .map_err(|e| err(&e)),
+        blocked_view::Effect::None | blocked_view::Effect::Close => Ok(String::new()),
     }
 }
 
@@ -233,15 +395,18 @@ fn lane_effect(ctx: &mut Ctx, effect: agent::view::Effect) -> Result<String, Str
 }
 
 /// One idle tick: ingest when due, reload so CLI changes from other terminals and day
-/// rollover show up, and pick up a finished update check.
+/// rollover show up, and pick up a finished update check. Sort cards (and the Today
+/// banner) are recomputed only after an ingest.
 fn on_idle(ctx: &mut Ctx, app: &mut App, ingest: &mut IngestTimer, dirs: &compose::Dirs) {
     if ingest.due(ctx.clock.now().utc.as_millisecond()) {
         let report = compose::ingest_all(ctx, dirs);
         if let Some(p) = report.problems.into_iter().next() {
             view::update(&mut app.today, Msg::Failed(p));
         }
+        reload(ctx, app);
+    } else {
+        reload_tick(ctx, app);
     }
-    reload(ctx, app);
     if app
         .update_check
         .as_ref()
@@ -271,8 +436,31 @@ fn step(tab: usize, forward: bool) -> usize {
     LIVE_TABS.get(j).copied().unwrap_or(TODAY)
 }
 
-/// Reload the active tab only.
+/// Reload the active tab only, sort cards included: on entering a tab, after an
+/// effect and after an ingest.
 fn reload(ctx: &mut Ctx, app: &mut App) {
+    if app.tab == SORT {
+        reload_sort(ctx, app);
+        return;
+    }
+    reload_view(ctx, app);
+    if app.tab == TODAY {
+        // Best effort: a failure hides the banner.
+        let cards = compose::sort_cards(ctx).unwrap_or_default();
+        app.today.to_sort = (cards.len(), cards.iter().map(|c| c.seconds).sum());
+    }
+}
+
+/// Idle-tick reload: Today and Week as before, but the Sort tab and the cached banner
+/// are left alone (cards cost an attribution rebuild).
+fn reload_tick(ctx: &mut Ctx, app: &mut App) {
+    if app.tab != SORT {
+        reload_view(ctx, app);
+    }
+}
+
+/// Today or Week, without sort cards.
+fn reload_view(ctx: &mut Ctx, app: &mut App) {
     if app.tab == WEEK {
         let today = day_of(ctx.clock.now(), ctx.config.day_cutoff);
         let msg = match report::logic::parse_range(Some("week"), today)
@@ -307,10 +495,39 @@ fn reload(ctx: &mut Ctx, app: &mut App) {
     view::update(&mut app.today, msg);
 }
 
+fn reload_sort(ctx: &mut Ctx, app: &mut App) {
+    let days = compose::open_days(ctx);
+    let _ = compose::refresh(ctx, &days);
+    let msg = match (compose::sort_cards(ctx), service::today(ctx)) {
+        (Ok(cards), Ok(t)) => sort_view::Msg::Loaded {
+            cards,
+            topics: t.topics,
+            recent: t.recent,
+        },
+        (Err(e), _) => sort_view::Msg::Failed(e.to_string()),
+        (_, Err(e)) => sort_view::Msg::Failed(e.to_string()),
+    };
+    sort_view::update(&mut app.sort, msg);
+    if app.sort.in_blocked() {
+        let msg = match compose::blocked(ctx).and_then(|(entries, _)| {
+            Ok(blocked_view::Msg::Loaded {
+                entries,
+                hidden: compose::hidden_blocked(ctx)?,
+                offset: ctx.clock.now().offset,
+            })
+        }) {
+            Ok(m) => m,
+            Err(e) => blocked_view::Msg::Failed(e.to_string()),
+        };
+        sort_view::update(&mut app.sort, sort_view::Msg::Blocked(msg));
+    }
+}
+
 /// Today's read model with rows taken from the effective (overridden) spans.
 fn load_today(ctx: &Ctx) -> Result<service::Today, String> {
     let mut today = service::today(ctx).map_err(|e| e.to_string())?;
     today.status = review::service::status(ctx).map_err(|e| e.to_string())?;
+    today.context_hint = compose::active_hint(ctx).map_err(|e| e.to_string())?;
     let spans = review::service::rows(ctx).map_err(|e| e.to_string())?;
     let cutoff = ctx.config.day_cutoff;
     let day = day_of(today.now, cutoff);
@@ -336,6 +553,7 @@ fn load_today(ctx: &Ctx) -> Result<service::Today, String> {
             seconds: None,
             active_seconds: None,
             parts: Vec::new(),
+            auto: None,
         })
         .collect();
     // One row per Claude session for agent-only time, next to the breaks it overlaps.
@@ -359,21 +577,62 @@ fn load_today(ctx: &Ctx) -> Result<service::Today, String> {
                 seconds: Some(r.seconds),
                 active_seconds: Some(r.active_seconds),
                 parts: r.parts,
+                auto: None,
             }),
     );
+    rows.extend(auto_rows(&blocks, &spans, &name));
     rows.sort_by_key(|r| (r.start.utc, r.agent));
     if running
-        && let Some(last) = rows.iter_mut().rev().find(|r| !r.agent)
+        && let Some(last) = rows.iter_mut().rev().find(|r| !r.agent && r.auto.is_none())
         && last.end.is_some_and(|e| e.utc == today.now.utc)
     {
         last.end = None;
     }
     let notes = service::notes(ctx.db.conn()).map_err(|e| e.to_string())?;
-    compose::attach_notes(&mut rows, &blocks, &notes, day, cutoff, today.now);
+    let hinted = attribution::service::hinted(ctx.db.conn(), day).map_err(|e| e.to_string())?;
+    compose::attach_notes(&mut rows, &blocks, &notes, &hinted, day, cutoff, today.now);
     let branch = compose::branch_notes(ctx, &[day]).map_err(|e| e.to_string())?;
     compose::attach_topic_notes(&mut rows, &branch, day, today.now);
     today.rows = rows;
     Ok(today)
+}
+
+/// Rows for foreground time that rules or a hint attributed outside every timer span
+/// (the timer owns overlap), folded by [`attribution::display_blocks`]. Labels are topic
+/// names or "unsorted", never window text. Display only: not editable (`auto`).
+fn auto_rows(
+    blocks: &[attribution::Block],
+    spans: &[review::Span],
+    name: &dyn Fn(Slot) -> Option<Topic>,
+) -> Vec<TodayRow> {
+    let outside: Vec<attribution::Block> = blocks
+        .iter()
+        .filter(|b| !b.agent_only)
+        .filter(|b| {
+            !spans.iter().any(|s| {
+                s.what != Slot::Break && s.start.utc < b.end.utc && b.start.utc < s.end.utc
+            })
+        })
+        .cloned()
+        .collect();
+    attribution::display_blocks(
+        &outside,
+        attribution::ABSORB_MAX_S,
+        attribution::MIN_BLOCK_S,
+    )
+    .into_iter()
+    .map(|d| TodayRow {
+        what: d.block.topic.and_then(|id| name(Slot::Topic(TopicId(id)))),
+        agent: false,
+        start: d.block.start,
+        end: Some(d.block.end),
+        notes: Vec::new(),
+        seconds: Some(d.block.share_seconds + d.absorbed_s),
+        active_seconds: None,
+        parts: Vec::new(),
+        auto: Some(if d.absorbed_s == 0 { d.short_count } else { 0 }),
+    })
+    .collect()
 }
 
 fn span_at(
@@ -507,6 +766,10 @@ fn run_effect(ctx: &mut Ctx, effect: Effect) -> Msg {
             Breaked::Recorded { .. } => "break recorded".to_owned(),
         }),
         Effect::Note(t) => service::note(ctx, None, &t).map(|_| "note saved".to_owned()),
+        Effect::Hint { topic, note } => {
+            review::service::hint(ctx, &topic, note.as_deref()).map(|t| format!("hint: {}", t.name))
+        }
+        Effect::EndHint => compose::end_hint(ctx).map(|t| format!("hint {} ended", t.name)),
         Effect::RenameTopic { id, name, merge } => return rename_effect(ctx, id, &name, merge),
         other => {
             return match edit_effect(ctx, other) {
@@ -560,7 +823,14 @@ fn draw(frame: &mut Frame, app: &App) {
         ));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), tabs);
-    let view_hints = if app.tab == WEEK {
+    let view_hints = if app.tab == SORT {
+        sort_view::draw(&app.sort, frame, body);
+        if app.sort.in_blocked() {
+            blocked_view::HINTS
+        } else {
+            sort_view::HINTS
+        }
+    } else if app.tab == WEEK {
         report::view::draw(&app.week, frame, body);
         report::view::HINTS
     } else {
@@ -595,7 +865,9 @@ fn draw_help(frame: &mut Frame) {
         "F2     in a picker: rename topic (taken name = merge, no undo)",
         "u      undo last edit",
         "E      end running timer at last activity or HH:MM",
-        "Tab    switch Today / Week (or 2, 3)",
+        "w → W  on Sort: work (W = fallback); h ← hobby; b blocked",
+        "z u B  on Sort: later; undo last answer; Blocked list",
+        "Tab    switch Sort / Today / Week (or 1, 2, 3)",
         "Esc    cancel input",
         "q      quit (timer keeps running)",
         "Ctrl-C quit",
@@ -623,6 +895,64 @@ fn draw_help(frame: &mut Frame) {
 mod tests {
     use super::*;
 
+    fn mem_ctx() -> Ctx {
+        Ctx {
+            db: crate::core::db::open_in_memory().unwrap(),
+            clock: Box::new(crate::core::time::FixedClock(at(0))),
+            config: crate::core::config::Config::default(),
+        }
+    }
+
+    #[test]
+    fn idle_tick_keeps_cached_banner_and_cards() {
+        let mut ctx = mem_ctx();
+        let mut app = App::new(TODAY);
+        app.today.to_sort = (99, 1);
+        reload_tick(&mut ctx, &mut app);
+        assert_eq!(app.today.to_sort, (99, 1), "tick does not recompute cards");
+        reload(&mut ctx, &mut app);
+        assert_eq!(app.today.to_sort, (0, 0));
+        let mut app = App::new(SORT);
+        app.sort.cards = vec![review::Card {
+            key: "app:x".to_owned(),
+            label: "x".to_owned(),
+            seconds: 600,
+            days: 1,
+        }];
+        reload_tick(&mut ctx, &mut app);
+        assert_eq!(app.sort.cards.len(), 1, "tick leaves Sort alone");
+    }
+
+    #[test]
+    fn quitting_runs_pending_scrubs_even_on_error() {
+        let mut ctx = mem_ctx();
+        compose::answer(&mut ctx, None, "app:zzapp", review::Answer::Blocked).unwrap();
+        let r = finish(&mut ctx, Err("loop failed".into()));
+        assert!(r.is_err());
+        assert_eq!(review::service::pending_scrubs(ctx.db.conn()).unwrap(), 0);
+    }
+
+    #[test]
+    fn leaving_sort_tab_runs_pending_scrubs() {
+        let mut ctx = Ctx {
+            db: crate::core::db::open_in_memory().unwrap(),
+            clock: Box::new(crate::core::time::FixedClock(at(0))),
+            config: crate::core::config::Config::default(),
+        };
+        compose::answer(&mut ctx, None, "app:zzapp", review::Answer::Blocked).unwrap();
+        let pending = || review::service::pending_scrubs(ctx.db.conn()).unwrap();
+        assert_eq!(pending(), 1);
+        let mut app = App::new(SORT);
+        switch_tab(&mut ctx, &mut app, SORT);
+        assert_eq!(
+            review::service::pending_scrubs(ctx.db.conn()).unwrap(),
+            1,
+            "staying on Sort keeps undo possible"
+        );
+        switch_tab(&mut ctx, &mut app, TODAY);
+        assert_eq!(review::service::pending_scrubs(ctx.db.conn()).unwrap(), 0);
+    }
+
     #[test]
     fn tick_ingests_at_most_once_a_minute() {
         let every = i64::try_from(INGEST_EVERY.as_millis()).unwrap();
@@ -633,5 +963,46 @@ mod tests {
         assert!(t.due(1_000 + 2 * every + 5));
         // A clock set back does not stall ingest for the size of the jump.
         assert!(t.due(0));
+    }
+
+    fn at(s: i64) -> crate::core::time::Instant {
+        crate::core::time::Instant {
+            utc: jiff::Timestamp::from_second(1_800_000_000 + s).unwrap(),
+            offset: jiff::tz::Offset::UTC,
+        }
+    }
+
+    fn blk(topic: i64, s: i64, e: i64) -> attribution::Block {
+        attribution::Block {
+            day: crate::core::time::day_of(at(s), crate::core::time::DEFAULT_DAY_CUTOFF),
+            start: at(s),
+            end: at(e),
+            topic: Some(topic),
+            share_seconds: e - s,
+            agent_only: false,
+        }
+    }
+
+    fn named(slot: Slot) -> Option<Topic> {
+        match slot {
+            Slot::Topic(id) => Some(Topic {
+                id,
+                name: format!("t{}", id.0),
+            }),
+            Slot::Break => None,
+        }
+    }
+
+    #[test]
+    fn auto_rows_skip_time_a_timer_span_owns() {
+        let span = review::Span {
+            what: Slot::Topic(TopicId(9)),
+            start: at(0),
+            end: at(700),
+        };
+        let blocks = [blk(1, 100, 400), blk(1, 800, 1200)];
+        let rows = auto_rows(&blocks, &[span], &named);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].start, at(800));
     }
 }

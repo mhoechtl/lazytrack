@@ -12,11 +12,11 @@ use crate::core::error::Result;
 use crate::core::time::{Cutoff, Day, Instant, day_of};
 use crate::features::agent::{self, Assignment, Rules, SessionFacts};
 use crate::features::claude;
-use crate::features::matching::{self, Matcher, Subject};
+use crate::features::matching::{self, Matcher, Subject, WindowSubject};
 use crate::features::sensors::{self, WindowFacts};
 use crate::features::spool::{self, SpoolLine};
 use crate::features::tracking::service::TodayRow;
-use crate::features::tracking::{Note, Slot};
+use crate::features::tracking::{self, Note, Slot};
 use crate::features::{attribution, report, review};
 use crate::sensorlog;
 
@@ -128,9 +128,11 @@ pub const SENSORS: &[&str] = &["hyprland"];
 /// The matcher as the sensors' second redaction on ingest.
 pub fn sensor_redact(m: &Matcher) -> impl Fn(&WindowFacts<'_>) -> Option<i64> + '_ {
     move |f| {
-        m.privacy(&Subject {
+        m.privacy_window(&WindowSubject {
+            app: Some(f.app),
             title: Some(f.title),
-            ..Subject::default()
+            domain: f.domain,
+            workspace: None,
         })
     }
 }
@@ -140,7 +142,12 @@ pub fn sensor_redact(m: &Matcher) -> impl Fn(&WindowFacts<'_>) -> Option<i64> + 
 pub fn export_redact(conn: &Connection, dir: &Path) -> Result<bool> {
     let rules: Vec<sensorlog::RedactRule> = matching::service::window_redact_rules(conn)?
         .into_iter()
-        .map(|(id, kind, pattern)| sensorlog::RedactRule { id, kind, pattern })
+        .map(|(id, kind, pattern, title_regex)| sensorlog::RedactRule {
+            id,
+            kind,
+            pattern,
+            title_regex,
+        })
         .collect();
     let text = sensorlog::encode_redact(&rules);
     let path = dir.join(sensorlog::REDACT_FILE);
@@ -326,32 +333,269 @@ fn clip(
     (s.utc < e.utc).then_some((s, e))
 }
 
+/// Away spans at least this long cut the timer (spec S3): masked, never a break.
+/// Shorter away keeps the timer running.
+pub const IDLE_CUTS_TIMER: jiff::SignedDuration = jiff::SignedDuration::from_mins(30);
+
+/// One automatic foreground candidate as compose assembles it: the instance key of
+/// the window it came from (`None` for redacted windows and non-window sources), and
+/// whether it came from a focused window at all.
+struct Assembled {
+    c: attribution::FgCandidate,
+    key: Option<matching::InstanceKey>,
+    window: bool,
+}
+
+/// `(rule id, start ms, end ms)` of one window a rule placed or masked.
+type WindowHit = (i64, i64, i64);
+
+/// Focus mapped through the rules.
+#[derive(Default)]
+struct Focus {
+    candidates: Vec<Assembled>,
+    /// Windows a Blocked or Hobby rule hits: masks, never candidates.
+    non_work: Vec<(Instant, Instant)>,
+    /// `(rule id, start ms, end ms)` of every rule that placed or masked a window.
+    hits: Vec<WindowHit>,
+}
+
+/// Resolve each focus interval: non-work windows become mask spans, the rest a
+/// `Rule`, `Fallback` or `Unsorted` candidate. A redacted window keeps only its
+/// redact rule id, so it resolves by that id and its text is never looked at.
+/// Intervals shorter than a whole second are dropped; the rest keep their edges, so
+/// consecutive windows still touch for [`attribution::logic::sandwich`].
+fn focus(m: &Matcher, intervals: &[sensors::FocusInterval]) -> Focus {
+    use attribution::{FgCandidate, FgSource};
+    let mut out = Focus::default();
+    for f in intervals {
+        if f.start.utc.as_second() >= f.end.utc.as_second() {
+            continue;
+        }
+        let span = (f.start, f.end);
+        let s = WindowSubject {
+            app: f.app.as_deref(),
+            title: f.title.as_deref(),
+            domain: f.domain.as_deref(),
+            workspace: f.workspace.as_deref(),
+        };
+        let ms = (f.start.utc.as_millisecond(), f.end.utc.as_millisecond());
+        let non_work = match f.redact_rule_id {
+            Some(id) => m.is_non_work(id).then_some(id),
+            None => m.non_work_window(&s),
+        };
+        if let Some(id) = non_work {
+            out.non_work.push(span);
+            out.hits.push((id, ms.0, ms.1));
+            continue;
+        }
+        let redact_hit = f
+            .redact_rule_id
+            .and_then(|id| Some((id, m.topic_of(id)?)))
+            .map(|(id, t)| {
+                let src = if m.is_fallback(id) {
+                    FgSource::Fallback(id)
+                } else {
+                    FgSource::Rule(id)
+                };
+                (src, Some(t))
+            });
+        let hit = redact_hit.or_else(|| {
+            m.resolve_window(&s).map(|h| {
+                let src = if h.fallback {
+                    FgSource::Fallback(h.rule_id)
+                } else {
+                    FgSource::Rule(h.rule_id)
+                };
+                (src, Some(h.topic_id))
+            })
+        });
+        let (source, topic) = hit.unwrap_or((FgSource::Unsorted, None));
+        if let Some(id) = source.id() {
+            out.hits.push((id, ms.0, ms.1));
+        }
+        out.candidates.push(Assembled {
+            c: FgCandidate {
+                start: f.start,
+                end: f.end,
+                topic,
+                source,
+            },
+            key: matching::instance_key(f.app.as_deref(), f.domain.as_deref()),
+            window: true,
+        });
+    }
+    out
+}
+
+/// Firm and tentative meetings as candidates: the seam plan 05 fills (topic-resolved
+/// meetings only). Empty until then.
+pub fn meeting_candidates(
+    _ctx: &Ctx,
+    _from: jiff::Timestamp,
+    _to: jiff::Timestamp,
+) -> Result<Vec<attribution::FgCandidate>> {
+    Ok(Vec::new())
+}
+
+/// Context hints clipped to `[from, to)` as rank-6 candidates (spec S5).
+fn hint_candidates(
+    ctx: &Ctx,
+    away: &[(Instant, Instant)],
+    from: jiff::Timestamp,
+    to: jiff::Timestamp,
+) -> Result<Vec<Assembled>> {
+    let spans =
+        tracking::service::hints(ctx.db.conn(), away, ctx.config.day_cutoff, ctx.clock.now())?;
+    Ok(spans
+        .into_iter()
+        .filter_map(|h| {
+            let (start, end) = clip(h.start, h.end, from, to)?;
+            Some(Assembled {
+                c: attribution::FgCandidate {
+                    start,
+                    end,
+                    topic: Some(h.topic.0),
+                    source: attribution::FgSource::Hint(h.id),
+                },
+                key: None,
+                window: false,
+            })
+        })
+        .collect())
+}
+
+/// Away spans of the last 48 h, enough to cover any hint still open (it ends at the
+/// day cutoff).
+fn recent_away(ctx: &Ctx) -> Result<Vec<(Instant, Instant)>> {
+    let now = ctx.clock.now().utc;
+    let from = now - jiff::SignedDuration::from_hours(48);
+    sensors::away_intervals(ctx.db.conn(), from.as_millisecond(), now.as_millisecond())
+}
+
+/// The active hint's topic at now, away spans applied (Today header, `h` modal).
+pub fn active_hint(ctx: &Ctx) -> Result<Option<tracking::Topic>> {
+    let away = recent_away(ctx)?;
+    tracking::service::active_hint(ctx.db.conn(), &away, ctx.config.day_cutoff, ctx.clock.now())
+}
+
+/// End the active hint (TUI End hint, `lazytrack hint --end`), away spans applied.
+pub fn end_hint(ctx: &mut Ctx) -> std::result::Result<tracking::Topic, tracking::Error> {
+    let away = recent_away(ctx)?;
+    review::service::end_hint(ctx, &away)
+}
+
+/// Every automatic foreground candidate in `[from, to)` after the sandwich (spec
+/// S4), sorted by start, plus the non-work mask spans and the rules that hit. New
+/// sources (hint) join the list before the sandwich so they can be its sides.
+fn auto_candidates(
+    ctx: &Ctx,
+    m: &Matcher,
+    from: jiff::Timestamp,
+    to: jiff::Timestamp,
+) -> Result<Focus> {
+    let conn = ctx.db.conn();
+    let (from_ms, to_ms) = (from.as_millisecond(), to.as_millisecond());
+    let intervals = sensors::focus_intervals(conn, from_ms, to_ms)?;
+    let mut f = focus(m, &intervals);
+    let away = sensors::away_intervals(conn, from_ms, to_ms)?;
+    f.candidates.extend(hint_candidates(ctx, &away, from, to)?);
+    f.candidates.extend(
+        meeting_candidates(ctx, from, to)?
+            .into_iter()
+            .map(|c| Assembled {
+                c,
+                key: None,
+                window: false,
+            }),
+    );
+    // `sandwich` sorts stably by the same key, so keys zip back by position.
+    f.candidates.sort_by_key(|a| (a.c.start.utc, a.c.end.utc));
+    let plain: Vec<attribution::FgCandidate> = f.candidates.iter().map(|a| a.c).collect();
+    let layered = attribution::logic::sandwich(&plain, attribution::logic::SANDWICH_MAX_S);
+    for (a, c) in f.candidates.iter_mut().zip(layered) {
+        debug_assert!(
+            a.c.start == c.start && a.c.end == c.end,
+            "sandwich reordered candidates"
+        );
+        a.c = c;
+    }
+    Ok(f)
+}
+
+/// Window candidates in `[from, to)` after the sandwich, each with its instance key
+/// (`None` for a redacted window). Raw text stays here; the key never holds a title.
+pub fn window_candidates(
+    ctx: &Ctx,
+    from: jiff::Timestamp,
+    to: jiff::Timestamp,
+) -> Result<Vec<(attribution::FgCandidate, Option<matching::InstanceKey>)>> {
+    let (m, _) = matching::service::load(ctx.db.conn(), &home())?;
+    Ok(auto_candidates(ctx, &m, from, to)?
+        .candidates
+        .into_iter()
+        .filter(|a| a.window)
+        .map(|a| (a.c, a.key))
+        .collect())
+}
+
 /// Attribution inputs for `[from, to)`: timer spans with every override already
-/// applied (`review`), Claude turns, and the overrides that act on agent time.
+/// applied (`review`) and long away cut out, automatic foreground from focus (spec
+/// S3), Claude turns, and the overrides that act on agent time.
 pub fn attribution_inputs(
     ctx: &Ctx,
     from: jiff::Timestamp,
     to: jiff::Timestamp,
 ) -> std::result::Result<attribution::Inputs, review::Error> {
+    Ok(inputs_and_hits(ctx, from, to)?.0)
+}
+
+/// [`attribution_inputs`] plus `(rule id, start ms, end ms)` of window rule hits.
+fn inputs_and_hits(
+    ctx: &Ctx,
+    from: jiff::Timestamp,
+    to: jiff::Timestamp,
+) -> std::result::Result<(attribution::Inputs, Focus), review::Error> {
     let mut input = attribution::Inputs::default();
+    let mut timer = Vec::new();
     for s in review::service::spans(ctx)? {
         let Some((a, b)) = clip(s.start, s.end, from, to) else {
             continue;
         };
         match s.what {
-            Slot::Topic(t) => input.foreground.push(attribution::Interval {
+            Slot::Topic(t) => timer.push(attribution::Interval {
                 start: a,
                 end: b,
-                topic: t.0,
+                topic: Some(t.0),
+                evidence: attribution::FgEvidence::Timer,
             }),
             Slot::Break => input.breaks.push((a, b)),
         }
     }
-    let turns = agent::service::turns_for_attribution(
-        ctx.db.conn(),
-        from.as_millisecond(),
-        to.as_millisecond(),
-    )?;
+    let conn = ctx.db.conn();
+    let (from_ms, to_ms) = (from.as_millisecond(), to.as_millisecond());
+    let away = sensors::away_intervals(conn, from_ms, to_ms)?;
+    let timer = attribution::logic::mask_timer(
+        &timer,
+        &attribution::logic::long_away(&away, IDLE_CUTS_TIMER),
+    );
+    let (m, _) = matching::service::load(conn, &home())?;
+    let auto = auto_candidates(ctx, &m, from, to)?;
+    let claimed: Vec<(Instant, Instant)> = timer
+        .iter()
+        .map(|i| (i.start, i.end))
+        .chain(input.breaks.iter().copied())
+        .collect();
+    let candidates: Vec<attribution::FgCandidate> = auto.candidates.iter().map(|a| a.c).collect();
+    input.foreground = timer;
+    input
+        .foreground
+        .extend(attribution::logic::layer_foreground(
+            &claimed,
+            &candidates,
+            &away,
+            &auto.non_work,
+        ));
+    let turns = agent::service::turns_for_attribution(conn, from_ms, to_ms)?;
     for (agent, session_id, topic, s, e) in turns {
         if let Some((start, end)) = clip(s, e, from, to) {
             input.turns.push(attribution::AgentTurn {
@@ -380,21 +624,26 @@ pub fn attribution_inputs(
             order: (o.batch, o.id),
         });
     }
-    Ok(input)
+    Ok((input, auto))
 }
 
 /// Rebuild attribution for `days`. No day can be approved yet, so all are rebuilt.
+// plan 04: a locked (approved) day must not be rewritten here; pass its lock check as
+// `is_approved` below instead of `|_| false`.
+/// Window rules that placed or masked focus get a hit, once per interval.
 pub fn refresh(ctx: &mut Ctx, days: &[Day]) -> std::result::Result<(), review::Error> {
     let Some((from, to)) = day_window(ctx, days)? else {
         return Ok(());
     };
-    let input = attribution_inputs(ctx, from - OFFSET_SPREAD, to + OFFSET_SPREAD)?;
+    let (input, auto) = inputs_and_hits(ctx, from - OFFSET_SPREAD, to + OFFSET_SPREAD)?;
+    let hits = auto.hits;
     let w = attribution::Weights {
         foreground: ctx.config.foreground_weight,
         background: ctx.config.background_weight,
     };
     let cutoff = ctx.config.day_cutoff;
     attribution::service::rebuild(ctx.db.conn_mut(), days, &input, w, cutoff, &|_| false)?;
+    matching::service::record_window_hits(ctx.db.conn(), &hits)?;
     Ok(())
 }
 
@@ -407,6 +656,303 @@ pub fn open_days(ctx: &Ctx) -> Vec<Day> {
         days.insert(0, Day(y));
     }
     days
+}
+
+/// Sort cards (spec S6): window time on the open days whose final layered foreground
+/// is fallback, sandwich or unsorted (ranks 7-9; time under a timer, hint, meeting or
+/// mask does not count), by instance key, live snoozes and ruled keys left out.
+/// Redacted windows have no key and never become cards.
+pub fn sort_cards(ctx: &Ctx) -> std::result::Result<Vec<review::Card>, review::Error> {
+    use attribution::{FgEvidence, FgSource};
+    let low = |s: FgSource| {
+        matches!(
+            s,
+            FgSource::Fallback(_) | FgSource::Sandwich | FgSource::Unsorted
+        )
+    };
+    let days = open_days(ctx);
+    let Some((from, to)) = day_window(ctx, &days)? else {
+        return Ok(Vec::new());
+    };
+    let cutoff = ctx.config.day_cutoff;
+    let (input, auto) = inputs_and_hits(ctx, from, to)?;
+    let resolved: Vec<(Instant, Instant)> = input
+        .foreground
+        .iter()
+        .filter(|i| matches!(i.evidence, FgEvidence::Auto(s) if low(s)))
+        .map(|i| (i.start, i.end))
+        .collect();
+    let mut items: Vec<(String, Day, i64)> = Vec::new();
+    // Windows never overlap each other, so a rank 7-9 slice inside a window is its own.
+    for a in auto
+        .candidates
+        .iter()
+        .filter(|a| a.window && low(a.c.source))
+    {
+        let Some(key) = &a.key else { continue };
+        let day = day_of(a.c.start, cutoff);
+        if !days.contains(&day) {
+            continue;
+        }
+        let s: i64 = resolved
+            .iter()
+            .filter_map(|&(s, e)| clip(s, e, a.c.start.utc, a.c.end.utc))
+            .map(|(s, e)| e.utc.as_second() - s.utc.as_second())
+            .sum();
+        if s > 0 {
+            items.push((key.as_str(), day, s));
+        }
+    }
+    let conn = ctx.db.conn();
+    let now_ms = ctx.clock.now().utc.as_millisecond();
+    let snoozed = review::service::snoozed(conn, now_ms)?;
+    let ruled = matching::service::ruled_keys(conn)?;
+    Ok(review::sort::rank(
+        &items,
+        &snoozed,
+        &ruled,
+        review::SORT_MIN_S,
+    ))
+}
+
+/// Export the sensors' redact rules (when there is a dir) and rebuild the open days
+/// after a sort-tab change. Only the open days: a sort answer never rewrites an older
+/// day (plan 04 locks them).
+fn after_sort_change(
+    ctx: &mut Ctx,
+    sensors: Option<&Path>,
+) -> std::result::Result<(), review::Error> {
+    if let Some(dir) = sensors {
+        export_redact(ctx.db.conn(), dir)?;
+    }
+    let days = open_days(ctx);
+    refresh(ctx, &days)
+}
+
+/// Save one sort answer for card `key` in one transaction (rule plus `sort_answers`
+/// row, or a snooze), then export the redact rules and rebuild the open days. A
+/// Blocked answer marks its DB scrub pending: [`run_pending_scrubs`] runs it when the
+/// user leaves the Sort tab, so undo stays complete until then.
+pub fn answer(
+    ctx: &mut Ctx,
+    sensors: Option<&Path>,
+    key: &str,
+    a: review::Answer,
+) -> std::result::Result<(), review::Error> {
+    use matching::service::SortRule;
+    let k = matching::InstanceKey::parse(key).ok_or(review::Error::NotACard)?;
+    let now_ms = ctx.clock.now().utc.as_millisecond();
+    let rule = match a {
+        review::Answer::Work { topic, fallback } => Some(SortRule::Work {
+            topic: topic.0,
+            fallback,
+        }),
+        review::Answer::Hobby => Some(SortRule::Hobby),
+        review::Answer::Blocked => Some(SortRule::Blocked),
+        review::Answer::Later => None,
+    };
+    let tx = ctx.db.conn_mut().transaction()?;
+    let (rule_id, prior) = match rule {
+        Some(r) => {
+            let (id, prior) = matching::service::add_sort_rule(&tx, &k, r, now_ms)?;
+            (
+                Some(id),
+                prior.map(|p| (p.topic_id, p.flags(), p.confirmed_at)),
+            )
+        }
+        None => (None, None),
+    };
+    review::service::record_answer(&tx, a, rule_id, prior, &k.as_str(), now_ms)?;
+    tx.commit()?;
+    after_sort_change(ctx, sensors)
+}
+
+/// Run every pending Blocked scrub: redact stored windows the rules now make private,
+/// clear the flags, and checkpoint the WAL so the old text leaves the `-wal` file too.
+/// Called when the user leaves the Sort tab and on start, before ingest. Returns rows
+/// redacted.
+pub fn run_pending_scrubs(ctx: &mut Ctx) -> Result<usize> {
+    if review::service::pending_scrubs(ctx.db.conn())? == 0 {
+        return Ok(0);
+    }
+    let tx = ctx.db.conn_mut().transaction()?;
+    let n = scrub_now(&tx)?;
+    tx.commit()?;
+    checkpoint(ctx)?;
+    Ok(n)
+}
+
+/// Redact every stored window the current rules make private and clear all pending
+/// scrub flags, inside the caller's transaction. Returns rows redacted.
+fn scrub_now(tx: &Connection) -> Result<usize> {
+    let (m, _) = matching::service::load(tx, &home())?;
+    let n = sensors::scrub(tx, &sensor_redact(&m))?;
+    review::service::clear_pending_scrubs(tx)?;
+    Ok(n)
+}
+
+/// Move scrubbed text out of the `-wal` file too.
+fn checkpoint(ctx: &Ctx) -> Result<()> {
+    ctx.db
+        .conn()
+        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+    Ok(())
+}
+
+/// Undo the newest sort answer: delete the rule it created, or put back the rule it
+/// overwrote, or drop its snooze; then export and rebuild. `None` when there is
+/// nothing to undo; [`review::UndoNote::ScrubKept`] when it was a Blocked answer whose
+/// rule already scrubbed text. Separate from the batch undo of edits.
+pub fn undo_answer(
+    ctx: &mut Ctx,
+    sensors: Option<&Path>,
+) -> std::result::Result<Option<review::UndoNote>, review::Error> {
+    let tx = ctx.db.conn_mut().transaction()?;
+    let Some(last) = review::service::last_answer(&tx)? else {
+        return Ok(None);
+    };
+    let mut note = review::UndoNote::Undone;
+    let state = match last.rule_id {
+        Some(rule) => matching::service::rule_state(&tx, rule)?.map(|s| (rule, s)),
+        None => None,
+    };
+    if let Some((_, now)) = &state
+        && rule_changed(&last, now)
+        && last.scrub_pending
+    {
+        // The rule stays and keeps redacting: run the scrub this answer still owed.
+        scrub_now(&tx)?;
+    }
+    review::service::delete_answer(&tx, last.id)?;
+    if let Some((rule, now)) = state {
+        let prior = last
+            .prior
+            .map(|(t, f, c)| matching::PriorRule::from_flags(t, f, c));
+        if rule_changed(&last, &now) {
+            note = review::UndoNote::RuleChanged;
+        } else {
+            // Only an answer that turned redaction on can have scrubbed anything.
+            let could_scrub = last.blocked && prior.is_none_or(|p| !p.redact);
+            if could_scrub && sensors::redacted_by(&tx, rule)? {
+                note = review::UndoNote::ScrubKept;
+            }
+            let topics: Vec<i64> = tracking::service::topic_index(&tx)?
+                .into_iter()
+                .map(|(id, _, _)| id.0)
+                .collect();
+            let prior = prior.map(|p| matching::PriorRule {
+                topic_id: p.topic_id.filter(|t| topics.contains(t)),
+                ..p
+            });
+            matching::service::undo_sort_rule(&tx, rule, prior.as_ref())?;
+        }
+    }
+    tx.commit()?;
+    after_sort_change(ctx, sensors)?;
+    Ok(Some(note))
+}
+
+/// Whether a sort answer's rule was edited after the answer: confirmed later, or its
+/// flags differ from what the answer wrote.
+fn rule_changed(last: &review::model::LastAnswer, r: &matching::PriorRule) -> bool {
+    let wrote = match last.answer.as_str() {
+        "work" => (false, false),
+        "hobby" => (false, true),
+        _ => (true, true),
+    };
+    r.confirmed_at > last.created_at
+        || (r.redact, r.non_work) != wrote
+        || (last.answer != "work" && (r.fallback || r.topic_id.is_some()))
+}
+
+/// Blocked list entries (hidden ones left out) and how many are hidden.
+pub fn blocked(ctx: &Ctx) -> Result<(Vec<matching::BlockedEntry>, usize)> {
+    let conn = ctx.db.conn();
+    Ok((
+        matching::service::blocked(conn)?,
+        matching::service::hidden_count(conn)?,
+    ))
+}
+
+/// Hidden Blocked entries, opened from the `N hidden` line.
+pub fn hidden_blocked(ctx: &Ctx) -> Result<Vec<matching::BlockedEntry>> {
+    matching::service::hidden(ctx.db.conn())
+}
+
+/// Edit a Blocked rule's pattern. The new pattern may cover more stored windows, so
+/// they are scrubbed at once (like `rules edit`).
+pub fn set_blocked_pattern(
+    ctx: &mut Ctx,
+    sensors: Option<&Path>,
+    rule_id: i64,
+    pattern: &str,
+) -> std::result::Result<std::result::Result<(), matching::RuleError>, review::Error> {
+    let now_ms = ctx.clock.now().utc.as_millisecond();
+    let tx = ctx.db.conn_mut().transaction()?;
+    if let Err(e) = matching::service::set_pattern(&tx, rule_id, pattern, now_ms)? {
+        return Ok(Err(e));
+    }
+    scrub_now(&tx)?;
+    tx.commit()?;
+    checkpoint(ctx)?;
+    after_sort_change(ctx, sensors)?;
+    Ok(Ok(()))
+}
+
+/// Unblock: delete the rule so future windows are no longer redacted. `ScrubKept`
+/// when it already redacted stored text, which stays gone; `None` when `rule_id` is
+/// no Blocked rule.
+pub fn unblock(
+    ctx: &mut Ctx,
+    sensors: Option<&Path>,
+    rule_id: i64,
+) -> std::result::Result<Option<review::UndoNote>, review::Error> {
+    let tx = ctx.db.conn_mut().transaction()?;
+    let gone = sensors::redacted_by(&tx, rule_id)?;
+    if !matching::service::unblock(&tx, rule_id)? {
+        return Ok(None);
+    }
+    tx.commit()?;
+    after_sort_change(ctx, sensors)?;
+    Ok(Some(if gone {
+        review::UndoNote::ScrubKept
+    } else {
+        review::UndoNote::Undone
+    }))
+}
+
+/// Hide a Blocked rule from every view; it keeps redacting (and stays in
+/// `sensors/redact.toml`).
+pub fn hide_blocked(
+    ctx: &mut Ctx,
+    sensors: Option<&Path>,
+    rule_id: i64,
+) -> std::result::Result<(), review::Error> {
+    matching::service::hide(ctx.db.conn(), rule_id)?;
+    after_sort_change(ctx, sensors)
+}
+
+/// Bring a hidden Blocked rule back into every view.
+pub fn unhide_blocked(
+    ctx: &mut Ctx,
+    sensors: Option<&Path>,
+    rule_id: i64,
+) -> std::result::Result<(), review::Error> {
+    matching::service::unhide(ctx.db.conn(), rule_id)?;
+    after_sort_change(ctx, sensors)
+}
+
+/// The start block shared by the CLI and the TUI: catch up Blocked scrubs a crash
+/// left pending, then ingest.
+pub fn startup(ctx: &mut Ctx, dirs: &Dirs) -> Report {
+    let pending = run_pending_scrubs(ctx);
+    let mut report = ingest_all(ctx, dirs);
+    if let Err(e) = pending {
+        report
+            .problems
+            .insert(0, format!("pending scrub failed: {e}"));
+    }
+    report
 }
 
 /// Branch notes for `days` (D38): derived on every read from the branch each turn
@@ -495,11 +1041,13 @@ pub fn attach_topic_notes(
 /// note to the agent row built from it (one of a session row's `parts`); anything else goes to the non-agent row covering the note
 /// (blocks merge same-topic neighbours, so a block can span several rows). A row covers
 /// `[start, end)`, an open row up to `now`. Notes of other days or covered by no row are
-/// not shown.
+/// not shown. A hint's note (spec S5) instead goes to every row overlapping time that
+/// hint claimed (`hinted`: `(hint id, start, end)`, see [`attribution::service::hinted`]).
 pub fn attach_notes(
     rows: &mut [TodayRow],
     blocks: &[attribution::Block],
     notes: &[Note],
+    hinted: &[(i64, Instant, Instant)],
     day: Day,
     cutoff: Cutoff,
     now: Instant,
@@ -511,6 +1059,18 @@ pub fn attach_notes(
         .collect();
     sorted.sort_by_key(|n| (n.at.utc, n.seq));
     for n in sorted {
+        if let Some(h) = n.hint {
+            let spans: Vec<_> = hinted.iter().filter(|x| x.0 == h).collect();
+            for r in rows.iter_mut() {
+                let (rs, re) = (r.start.utc, r.end.unwrap_or(now).utc);
+                if spans.iter().any(|&&(_, s, e)| s.utc < re && rs < e.utc)
+                    && !r.notes.contains(&n.text)
+                {
+                    r.notes.push(n.text.clone());
+                }
+            }
+            continue;
+        }
         let at = n.at.utc;
         let owner = attribution::logic::note_owner(blocks.iter().copied(), at)
             .and_then(|i| blocks.get(i))
@@ -714,6 +1274,7 @@ mod tests {
             seconds: None,
             active_seconds: None,
             parts: Vec::new(),
+            auto: None,
         }];
         attach_topic_notes(&mut rows, &notes, day, at(T + 120 * MIN));
         assert_eq!(rows[0].notes, ["ABC-1", "42"]);
@@ -783,6 +1344,134 @@ mod tests {
             .map(|b| b.share_seconds)
             .sum();
         assert_eq!(total, 40 * 60);
+    }
+
+    /// Spec S3 non-work mask: a Hobby window under an active hint claims nothing, the
+    /// hint claims around it. The hint candidate stands in for Task 4.
+    #[test]
+    fn hobby_window_claims_nothing_under_hint() {
+        use attribution::{FgCandidate, FgSource};
+        let db = open_in_memory().unwrap();
+        db.conn()
+            .execute_batch(
+                "INSERT INTO topics(name, created_at_ts) VALUES ('acme', 0);
+                 INSERT INTO rules(kind, pattern, non_work, created_at_ts, confirmed_at_ts)
+                   VALUES ('app', 'steam', 1, 0, 0);",
+            )
+            .unwrap();
+        let (m, _) = matching::service::load(db.conn(), "/home/u").unwrap();
+        let win = |s: i64, e: i64, app: &str| sensors::FocusInterval {
+            start: at(s),
+            end: at(e),
+            app: Some(app.to_owned()),
+            title: Some("t".to_owned()),
+            domain: None,
+            workspace: None,
+            redact_rule_id: None,
+        };
+        let f = focus(
+            &m,
+            &[
+                win(T, T + 10 * MIN, "kitty"),
+                win(T + 10 * MIN, T + 30 * MIN, "steam"),
+            ],
+        );
+        assert_eq!(f.non_work, vec![(at(T + 10 * MIN), at(T + 30 * MIN))]);
+        let mut cands: Vec<FgCandidate> = f.candidates.iter().map(|a| a.c).collect();
+        cands.push(FgCandidate {
+            start: at(T),
+            end: at(T + 60 * MIN),
+            topic: Some(1),
+            source: FgSource::Hint(7),
+        });
+        let got: Vec<(i64, i64, Option<i64>)> =
+            attribution::logic::layer_foreground(&[], &cands, &[], &f.non_work)
+                .iter()
+                .map(|i| {
+                    (
+                        i.start.utc.as_millisecond(),
+                        i.end.utc.as_millisecond(),
+                        i.topic,
+                    )
+                })
+                .collect();
+        assert_eq!(
+            got,
+            vec![
+                (T, T + 10 * MIN, Some(1)),
+                (T + 30 * MIN, T + 60 * MIN, Some(1))
+            ]
+        );
+    }
+
+    /// Spec S5 end to end: a real hint (service, store, `hint_spans`) claims fallback
+    /// and unsorted focus, never a specific rule's window, and nothing under a mask.
+    #[test]
+    fn hint_claims_unsorted_and_fallback_not_specific() {
+        let mut ctx = Ctx {
+            db: open_in_memory().unwrap(),
+            clock: Box::new(FixedClock(at(T))),
+            config: Config::default(),
+        };
+        ctx.db
+            .conn()
+            .execute_batch(
+                "INSERT INTO topics(name, created_at_ts) VALUES ('beta', 0);
+                 INSERT INTO rules(kind, pattern, topic_id, created_at_ts, confirmed_at_ts)
+                   VALUES ('app', 'kitty', 1, 0, 0);
+                 INSERT INTO rules(kind, pattern, topic_id, fallback, created_at_ts, confirmed_at_ts)
+                   VALUES ('app', 'mail', 1, 1, 0, 0);
+                 INSERT INTO rules(kind, pattern, non_work, created_at_ts, confirmed_at_ts)
+                   VALUES ('app', 'steam', 1, 0, 0);",
+            )
+            .unwrap();
+        let acme = review::service::hint(&mut ctx, "acme", None).unwrap().id.0;
+        ctx.clock = Box::new(FixedClock(at(T + 50 * MIN)));
+        let (m, _) = matching::service::load(ctx.db.conn(), "/home/u").unwrap();
+        let win = |s: i64, e: i64, app: &str| sensors::FocusInterval {
+            start: at(s),
+            end: at(e),
+            app: Some(app.to_owned()),
+            title: Some("t".to_owned()),
+            domain: None,
+            workspace: None,
+            redact_rule_id: None,
+        };
+        let mut f = focus(
+            &m,
+            &[
+                win(T, T + 10 * MIN, "kitty"),
+                win(T + 10 * MIN, T + 20 * MIN, "mail"),
+                win(T + 20 * MIN, T + 30 * MIN, "firefox"),
+                win(T + 30 * MIN, T + 40 * MIN, "steam"),
+            ],
+        );
+        let (from, to) = (at(T - MIN).utc, at(T + 50 * MIN).utc);
+        f.candidates
+            .extend(hint_candidates(&ctx, &[], from, to).unwrap());
+        let cands: Vec<attribution::FgCandidate> = f.candidates.iter().map(|a| a.c).collect();
+        let got = attribution::logic::layer_foreground(&[], &cands, &[], &f.non_work);
+        let topic_at = |ms: i64| {
+            got.iter()
+                .find(|i| i.start.utc.as_millisecond() <= ms && ms < i.end.utc.as_millisecond())
+                .map(|i| i.topic)
+        };
+        assert_eq!(topic_at(T + 5 * MIN), Some(Some(1)), "specific rule wins");
+        assert_eq!(
+            topic_at(T + 15 * MIN),
+            Some(Some(acme)),
+            "hint beats fallback"
+        );
+        assert_eq!(
+            topic_at(T + 25 * MIN),
+            Some(Some(acme)),
+            "hint claims unsorted"
+        );
+        assert_eq!(
+            topic_at(T + 35 * MIN),
+            None,
+            "nothing under the non-work mask"
+        );
     }
 
     fn count(c: &Connection, sql: &str) -> i64 {
@@ -873,6 +1562,7 @@ mod tests {
             seconds: None,
             active_seconds: None,
             parts: Vec::new(),
+            auto: None,
         }
     }
 
@@ -892,12 +1582,21 @@ mod tests {
             seq,
             at: at(ms),
             text: text.to_owned(),
+            hint: None,
         }
     }
 
     fn attach(rows: &mut [TodayRow], blocks: &[attribution::Block], notes: &[Note], now: i64) {
         let cutoff = Config::default().day_cutoff;
-        attach_notes(rows, blocks, notes, day_of(at(T), cutoff), cutoff, at(now));
+        attach_notes(
+            rows,
+            blocks,
+            notes,
+            &[],
+            day_of(at(T), cutoff),
+            cutoff,
+            at(now),
+        );
     }
 
     fn got(rows: &[TodayRow]) -> Vec<Vec<&str>> {
@@ -994,5 +1693,629 @@ mod tests {
         ];
         attach(&mut rows, &[], &notes, T + 20 * MIN);
         assert_eq!(got(&rows), vec![vec!["now"]]);
+    }
+
+    // Swipe sorting (spec S6).
+
+    const DAY_MS: i64 = 86_400_000;
+
+    fn sort_ctx(db: db::Db, now: i64) -> Ctx {
+        Ctx {
+            db,
+            clock: Box::new(FixedClock(at(now))),
+            config: Config::default(),
+        }
+    }
+
+    /// One closed focused-window row, as the sensor ingest stores it.
+    fn put_window(c: &Connection, s: i64, e: i64, app: &str, domain: Option<&str>) {
+        let data = match domain {
+            Some(d) => format!(r#"{{"app":"{app}","title":"secret title","domain":"{d}"}}"#),
+            None => format!(r#"{{"app":"{app}","title":"secret title"}}"#),
+        };
+        c.execute(
+            "INSERT INTO events(ts, utc_offset, duration_ms, source, kind, data_json, dedup)
+             VALUES (?1, 0, ?2, 'sensor:hyprland', 'window', ?3, ?1)",
+            rusqlite::params![s, e - s, data],
+        )
+        .unwrap();
+    }
+
+    fn keys(ctx: &Ctx) -> Vec<String> {
+        sort_cards(ctx)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.key)
+            .collect()
+    }
+
+    fn acme(c: &Connection) -> tracking::TopicId {
+        c.execute(
+            "INSERT INTO topics(name, created_at_ts) VALUES ('acme', 0)",
+            [],
+        )
+        .unwrap();
+        tracking::TopicId(c.last_insert_rowid())
+    }
+
+    fn texts_gone(c: &Connection) -> i64 {
+        count(
+            c,
+            "SELECT count(*) FROM events WHERE text_state = 1 AND data_json = '{}'",
+        )
+    }
+
+    #[test]
+    fn redacted_window_is_never_a_card_terminal_is_an_app_card() {
+        let ctx = sort_ctx(open_in_memory().unwrap(), T);
+        let c = ctx.db.conn();
+        put_window(c, T - 60 * MIN, T - 40 * MIN, "kitty", None);
+        c.execute(
+            "INSERT INTO events(ts, utc_offset, duration_ms, source, kind, data_json, text_state,
+                                redact_rule_id, dedup)
+             VALUES (?1, 0, ?2, 'sensor:hyprland', 'window', '{}', 1, 99, 1)",
+            rusqlite::params![T - 40 * MIN, 20 * MIN],
+        )
+        .unwrap();
+        // Terminals fall back to app rules in 0.3.0 (no window-to-session link), so a
+        // terminal is an `app:` card like any app; a redacted window is never one.
+        let cards = sort_cards(&ctx).unwrap();
+        assert_eq!(cards.len(), 1);
+        assert_eq!(
+            (cards[0].key.as_str(), cards[0].label.as_str()),
+            ("app:kitty", "kitty")
+        );
+        assert_eq!((cards[0].seconds, cards[0].days), (20 * 60, 1));
+    }
+
+    #[test]
+    fn work_answer_creates_rule_and_reattributes() {
+        let mut ctx = sort_ctx(open_in_memory().unwrap(), T);
+        let topic = acme(ctx.db.conn());
+        put_window(
+            ctx.db.conn(),
+            T - 60 * MIN,
+            T - 30 * MIN,
+            "chromium",
+            Some("zz.example"),
+        );
+        assert_eq!(keys(&ctx), ["domain:zz.example"]);
+        let a = review::Answer::Work {
+            topic,
+            fallback: false,
+        };
+        answer(&mut ctx, None, "domain:zz.example", a).unwrap();
+        assert_eq!(keys(&ctx), Vec::<String>::new());
+        let c = ctx.db.conn();
+        let rule: (String, String, Option<i64>, bool) = c
+            .query_row(
+                "SELECT kind, pattern, topic_id, fallback FROM rules",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            rule,
+            ("domain".into(), "zz.example".into(), Some(topic.0), false)
+        );
+        let placed = count(
+            c,
+            &format!(
+                "SELECT count(*) FROM allocations WHERE topic_id = {}",
+                topic.0
+            ),
+        );
+        assert!(placed > 0, "time re-attributed to the topic");
+    }
+
+    #[test]
+    fn hobby_is_non_work_text_kept() {
+        let mut ctx = sort_ctx(open_in_memory().unwrap(), T);
+        put_window(ctx.db.conn(), T - 60 * MIN, T - 30 * MIN, "steam", None);
+        let days = open_days(&ctx);
+        refresh(&mut ctx, &days).unwrap();
+        assert!(count(ctx.db.conn(), "SELECT count(*) FROM allocations") > 0);
+        answer(&mut ctx, None, "app:steam", review::Answer::Hobby).unwrap();
+        let c = ctx.db.conn();
+        assert_eq!(
+            count(
+                c,
+                "SELECT count(*) FROM rules WHERE non_work = 1 AND redact = 0 AND topic_id IS NULL"
+            ),
+            1
+        );
+        assert_eq!(count(c, "SELECT count(*) FROM allocations"), 0, "no claim");
+        assert_eq!(
+            count(
+                c,
+                "SELECT count(*) FROM events WHERE data_json LIKE '%secret title%'"
+            ),
+            1,
+            "text kept"
+        );
+        assert_eq!(keys(&ctx), Vec::<String>::new());
+    }
+
+    #[test]
+    fn blocked_scrub_deferred_until_pending_run() {
+        let mut ctx = sort_ctx(open_in_memory().unwrap(), T);
+        put_window(ctx.db.conn(), T - 60 * MIN, T - 30 * MIN, "zzapp", None);
+        answer(&mut ctx, None, "app:zzapp", review::Answer::Blocked).unwrap();
+        assert_eq!(texts_gone(ctx.db.conn()), 0, "scrub deferred");
+        assert!(keys(&ctx).is_empty(), "masked already");
+        assert_eq!(run_pending_scrubs(&mut ctx).unwrap(), 1);
+        assert_eq!(texts_gone(ctx.db.conn()), 1);
+        assert_eq!(run_pending_scrubs(&mut ctx).unwrap(), 0, "flag cleared");
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("lt-sort-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn redact_toml(dir: &Path) -> String {
+        std::fs::read_to_string(dir.join(sensorlog::REDACT_FILE)).unwrap_or_default()
+    }
+
+    #[test]
+    fn blocked_exports_redact_toml_at_once() {
+        let dir = temp_dir("export");
+        let mut ctx = sort_ctx(open_in_memory().unwrap(), T);
+        put_window(ctx.db.conn(), T - 60 * MIN, T - 30 * MIN, "zzapp", None);
+        answer(&mut ctx, Some(&dir), "app:zzapp", review::Answer::Blocked).unwrap();
+        assert!(redact_toml(&dir).contains("zzapp"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn undo_blocked_before_leave_restores_all() {
+        let dir = temp_dir("undo");
+        let mut ctx = sort_ctx(open_in_memory().unwrap(), T);
+        put_window(ctx.db.conn(), T - 60 * MIN, T - 30 * MIN, "zzapp", None);
+        answer(&mut ctx, Some(&dir), "app:zzapp", review::Answer::Blocked).unwrap();
+        assert_eq!(
+            undo_answer(&mut ctx, Some(&dir)).unwrap(),
+            Some(review::UndoNote::Undone)
+        );
+        let c = ctx.db.conn();
+        assert_eq!(count(c, "SELECT count(*) FROM rules"), 0);
+        assert_eq!(count(c, "SELECT count(*) FROM sort_answers"), 0);
+        assert_eq!(texts_gone(c), 0);
+        assert!(!redact_toml(&dir).contains("zzapp"));
+        assert_eq!(keys(&ctx), ["app:zzapp"]);
+        assert_eq!(run_pending_scrubs(&mut ctx).unwrap(), 0);
+        assert_eq!(undo_answer(&mut ctx, None).unwrap(), None, "nothing left");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unblock_after_scrub_reports_text_gone() {
+        let mut ctx = sort_ctx(open_in_memory().unwrap(), T);
+        put_window(ctx.db.conn(), T - 60 * MIN, T - 40 * MIN, "zza", None);
+        put_window(ctx.db.conn(), T - 40 * MIN, T - 20 * MIN, "zzb", None);
+        answer(&mut ctx, None, "app:zza", review::Answer::Blocked).unwrap();
+        answer(&mut ctx, None, "app:zzb", review::Answer::Blocked).unwrap();
+        run_pending_scrubs(&mut ctx).unwrap();
+        assert_eq!(texts_gone(ctx.db.conn()), 2);
+        // Undo after leaving: rule gone, text stays gone.
+        assert_eq!(
+            undo_answer(&mut ctx, None).unwrap(),
+            Some(review::UndoNote::ScrubKept)
+        );
+        let (list, hidden) = blocked(&ctx).unwrap();
+        assert_eq!((list.len(), hidden), (1, 0));
+        assert_eq!(list[0].pattern, "zza");
+        assert!(list[0].hits > 0, "hit count from attribution");
+        assert_eq!(
+            unblock(&mut ctx, None, list[0].rule_id).unwrap(),
+            Some(review::UndoNote::ScrubKept)
+        );
+        let c = ctx.db.conn();
+        assert_eq!(count(c, "SELECT count(*) FROM rules"), 0);
+        assert_eq!(count(c, "SELECT count(*) FROM sort_answers"), 0);
+        assert_eq!(texts_gone(c), 2, "scrubbed text stays gone");
+        assert_eq!(unblock(&mut ctx, None, list[0].rule_id).unwrap(), None);
+    }
+
+    #[test]
+    fn hide_removes_from_blocked_list_keeps_rule_active() {
+        let dir = temp_dir("hide");
+        let mut ctx = sort_ctx(open_in_memory().unwrap(), T);
+        put_window(ctx.db.conn(), T - 60 * MIN, T - 30 * MIN, "zzapp", None);
+        answer(&mut ctx, Some(&dir), "app:zzapp", review::Answer::Blocked).unwrap();
+        let id = blocked(&ctx).unwrap().0[0].rule_id;
+        hide_blocked(&mut ctx, Some(&dir), id).unwrap();
+        let (list, hidden) = blocked(&ctx).unwrap();
+        assert_eq!(list, []);
+        assert_eq!(hidden, 1);
+        assert_eq!(hidden_blocked(&ctx).unwrap()[0].rule_id, id);
+        assert!(redact_toml(&dir).contains("zzapp"), "sensor still redacts");
+        assert!(
+            !matching::service::dump(ctx.db.conn())
+                .unwrap()
+                .contains("zzapp")
+        );
+        assert!(keys(&ctx).is_empty(), "still masks");
+        unhide_blocked(&mut ctx, Some(&dir), id).unwrap();
+        let (list, hidden) = blocked(&ctx).unwrap();
+        assert_eq!((list.len(), hidden), (1, 0));
+        assert_eq!(list[0].rule_id, id);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn set_blocked_pattern_validates_and_scrubs() {
+        let mut ctx = sort_ctx(open_in_memory().unwrap(), T);
+        put_window(ctx.db.conn(), T - 60 * MIN, T - 30 * MIN, "zzapp", None);
+        put_window(ctx.db.conn(), T - 30 * MIN, T - 10 * MIN, "zzother", None);
+        answer(&mut ctx, None, "app:zzapp", review::Answer::Blocked).unwrap();
+        let id = blocked(&ctx).unwrap().0[0].rule_id;
+        assert!(
+            set_blocked_pattern(&mut ctx, None, id, "")
+                .unwrap()
+                .is_err()
+        );
+        set_blocked_pattern(&mut ctx, None, id, "zz*")
+            .unwrap()
+            .unwrap();
+        assert_eq!(texts_gone(ctx.db.conn()), 2);
+    }
+
+    #[test]
+    fn sort_answers_hold_no_text() {
+        let mut ctx = sort_ctx(open_in_memory().unwrap(), T);
+        let topic = acme(ctx.db.conn());
+        let c = ctx.db.conn();
+        put_window(c, T - 90 * MIN, T - 70 * MIN, "zzsecretw", None);
+        put_window(c, T - 70 * MIN, T - 50 * MIN, "zzsecreth", None);
+        put_window(
+            c,
+            T - 50 * MIN,
+            T - 30 * MIN,
+            "chromium",
+            Some("zzsecret.example"),
+        );
+        put_window(c, T - 30 * MIN, T - 10 * MIN, "zzsecretl", None);
+        let answers = [
+            (
+                "app:zzsecretw",
+                review::Answer::Work {
+                    topic,
+                    fallback: true,
+                },
+            ),
+            ("app:zzsecreth", review::Answer::Hobby),
+            ("domain:zzsecret.example", review::Answer::Blocked),
+            ("app:zzsecretl", review::Answer::Later),
+        ];
+        for (k, a) in answers {
+            answer(&mut ctx, None, k, a).unwrap();
+        }
+        let c = ctx.db.conn();
+        let mut st = c
+            .prepare(
+                "SELECT coalesce(answer, '') || '|' || coalesce(rule_id, '') || '|' ||
+                        coalesce(key_hash, '') || '|' || coalesce(snooze_until_ts, '') || '|' ||
+                        scrub_pending || '|' || created_at_ts FROM sort_answers",
+            )
+            .unwrap();
+        let rows: Vec<String> = st
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(rows.len(), 4);
+        for r in rows {
+            assert!(!r.contains("zzsecret"), "{r}");
+        }
+    }
+
+    #[test]
+    fn later_hides_until_snooze_passes() {
+        let mut ctx = sort_ctx(open_in_memory().unwrap(), T);
+        put_window(ctx.db.conn(), T - 60 * MIN, T - 30 * MIN, "zzapp", None);
+        answer(&mut ctx, None, "app:zzapp", review::Answer::Later).unwrap();
+        assert_eq!(keys(&ctx), Vec::<String>::new());
+        assert_eq!(count(ctx.db.conn(), "SELECT count(*) FROM rules"), 0);
+        let six = T + 6 * DAY_MS;
+        put_window(ctx.db.conn(), six - 60 * MIN, six - 30 * MIN, "zzapp", None);
+        ctx.clock = Box::new(FixedClock(at(six)));
+        assert!(keys(&ctx).is_empty(), "still snoozed");
+        let eight = T + 8 * DAY_MS;
+        put_window(
+            ctx.db.conn(),
+            eight - 60 * MIN,
+            eight - 30 * MIN,
+            "zzapp",
+            None,
+        );
+        ctx.clock = Box::new(FixedClock(at(eight)));
+        assert_eq!(keys(&ctx), ["app:zzapp"]);
+    }
+
+    #[test]
+    fn answer_rebuilds_open_days_only() {
+        let mut ctx = sort_ctx(open_in_memory().unwrap(), T);
+        let topic = acme(ctx.db.conn());
+        let c = ctx.db.conn();
+        // A cached older day: a sort answer must leave it alone (plan 04 locks it).
+        let old = T - 9 * DAY_MS;
+        c.execute(
+            "INSERT INTO allocations(day, slice_start_ts, slice_end_ts, utc_offset, topic_id,
+                                     share_s, agent_only, evidence)
+             VALUES ('2026-03-01', ?1, ?2, 0, NULL, 60, 0, 'timer')",
+            rusqlite::params![old, old + MIN],
+        )
+        .unwrap();
+        put_window(c, old, old + 30 * MIN, "zzapp", None);
+        put_window(c, T - 60 * MIN, T - 30 * MIN, "zzapp", None);
+        let a = review::Answer::Work {
+            topic,
+            fallback: false,
+        };
+        answer(&mut ctx, None, "app:zzapp", a).unwrap();
+        let c = ctx.db.conn();
+        assert_eq!(
+            count(
+                c,
+                "SELECT count(*) FROM allocations WHERE day = '2026-03-01' AND topic_id IS NULL"
+            ),
+            1,
+            "older day untouched"
+        );
+        assert!(
+            count(
+                c,
+                &format!(
+                    "SELECT count(*) FROM allocations WHERE day = '2026-03-10' AND topic_id = {}",
+                    topic.0
+                )
+            ) > 0
+        );
+    }
+
+    #[test]
+    fn each_answer_persists_before_next() {
+        let dir = temp_dir("persist");
+        let path = dir.join("lt.db");
+        let mut ctx = sort_ctx(db::open(&path).unwrap(), T);
+        put_window(ctx.db.conn(), T - 90 * MIN, T - 50 * MIN, "zza", None);
+        put_window(ctx.db.conn(), T - 50 * MIN, T - 30 * MIN, "zzb", None);
+        assert_eq!(keys(&ctx), ["app:zza", "app:zzb"]);
+        answer(&mut ctx, None, "app:zza", review::Answer::Hobby).unwrap();
+        drop(ctx);
+        let ctx = sort_ctx(db::open(&path).unwrap(), T);
+        assert_eq!(keys(&ctx), ["app:zzb"]);
+        drop(ctx);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn pending_scrub_runs_on_next_start() {
+        let dir = temp_dir("start");
+        let path = dir.join("lt.db");
+        let mut ctx = sort_ctx(db::open(&path).unwrap(), T);
+        put_window(ctx.db.conn(), T - 60 * MIN, T - 30 * MIN, "zzapp", None);
+        answer(&mut ctx, None, "app:zzapp", review::Answer::Blocked).unwrap();
+        drop(ctx); // a crash before leaving the Sort tab
+        let mut ctx = sort_ctx(db::open(&path).unwrap(), T);
+        assert_eq!(texts_gone(ctx.db.conn()), 0);
+        let report = startup(
+            &mut ctx,
+            &Dirs {
+                spool: None,
+                sensors: None,
+            },
+        );
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+        assert_eq!(texts_gone(ctx.db.conn()), 1);
+        drop(ctx);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn rule_row(c: &Connection) -> (i64, Option<i64>, bool, bool, bool, i64) {
+        c.query_row(
+            "SELECT id, topic_id, fallback, non_work, redact, confirmed_at_ts FROM rules",
+            [],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn undo_restores_the_rule_an_answer_overwrote() {
+        let mut ctx = sort_ctx(open_in_memory().unwrap(), T);
+        let topic = acme(ctx.db.conn());
+        ctx.db
+            .conn()
+            .execute(
+                "INSERT INTO rules(kind, pattern, topic_id, fallback, created_at_ts, confirmed_at_ts)
+                 VALUES ('app', 'zzapp', ?1, 1, 5, 5)",
+                [topic.0],
+            )
+            .unwrap();
+        put_window(ctx.db.conn(), T - 60 * MIN, T - 30 * MIN, "zzapp", None);
+        assert_eq!(keys(&ctx), ["app:zzapp"], "fallback time is a card");
+        let before = rule_row(ctx.db.conn());
+        answer(&mut ctx, None, "app:zzapp", review::Answer::Hobby).unwrap();
+        assert!(rule_row(ctx.db.conn()).3, "now hobby");
+        undo_answer(&mut ctx, None).unwrap();
+        assert_eq!(rule_row(ctx.db.conn()), before, "original rule intact");
+        // Survives a restart: the prior state lives in the DB, not in memory.
+        answer(&mut ctx, None, "app:zzapp", review::Answer::Blocked).unwrap();
+        let c = ctx.db.conn();
+        assert_eq!(count(c, "SELECT count(*) FROM sort_answers"), 1);
+        undo_answer(&mut ctx, None).unwrap();
+        assert_eq!(rule_row(ctx.db.conn()), before);
+    }
+
+    #[test]
+    fn undo_after_pattern_edit_scrub_keeps_text_gone() {
+        let mut ctx = sort_ctx(open_in_memory().unwrap(), T);
+        put_window(ctx.db.conn(), T - 60 * MIN, T - 30 * MIN, "zzapp", None);
+        answer(&mut ctx, None, "app:zzapp", review::Answer::Blocked).unwrap();
+        let id = blocked(&ctx).unwrap().0[0].rule_id;
+        set_blocked_pattern(&mut ctx, None, id, "zz*")
+            .unwrap()
+            .unwrap();
+        assert_eq!(texts_gone(ctx.db.conn()), 1);
+        assert_eq!(
+            review::service::pending_scrubs(ctx.db.conn()).unwrap(),
+            0,
+            "inline scrub cleared the flag"
+        );
+        assert_eq!(
+            undo_answer(&mut ctx, None).unwrap(),
+            Some(review::UndoNote::ScrubKept)
+        );
+    }
+
+    #[test]
+    fn cards_count_only_time_resolved_to_rank_7_to_9() {
+        let mut ctx = sort_ctx(open_in_memory().unwrap(), T - 60 * MIN);
+        acme(ctx.db.conn());
+        put_window(ctx.db.conn(), T - 90 * MIN, T - 30 * MIN, "zzapp", None);
+        review::service::hint(&mut ctx, "acme", None).unwrap();
+        ctx.clock = Box::new(FixedClock(at(T)));
+        let cards = sort_cards(&ctx).unwrap();
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].seconds, 30 * 60, "hinted half does not count");
+    }
+
+    fn fallback_rule(c: &Connection, topic: i64, redact: bool) {
+        c.execute(
+            "INSERT INTO rules(kind, pattern, topic_id, fallback, redact, created_at_ts,
+                               confirmed_at_ts)
+             VALUES ('app', 'zzapp', ?1, 1, ?2, 5, 5)",
+            rusqlite::params![topic, redact],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn undo_over_redacting_rule_does_not_claim_scrub() {
+        let mut ctx = sort_ctx(open_in_memory().unwrap(), T);
+        let topic = acme(ctx.db.conn());
+        fallback_rule(ctx.db.conn(), topic.0, true);
+        ctx.db
+            .conn()
+            .execute(
+                "INSERT INTO events(ts, utc_offset, duration_ms, source, kind, data_json,
+                                    text_state, redact_rule_id, dedup)
+                 VALUES (?1, 0, ?2, 'sensor:hyprland', 'window', '{}', 1, 1, 1)",
+                rusqlite::params![T - 60 * MIN, 30 * MIN],
+            )
+            .unwrap();
+        answer(&mut ctx, None, "app:zzapp", review::Answer::Blocked).unwrap();
+        run_pending_scrubs(&mut ctx).unwrap();
+        assert_eq!(
+            undo_answer(&mut ctx, None).unwrap(),
+            Some(review::UndoNote::Undone),
+            "the prior rule already redacted; this answer scrubbed nothing"
+        );
+    }
+
+    #[test]
+    fn undo_survives_prior_topic_merge_and_loss() {
+        let mut ctx = sort_ctx(open_in_memory().unwrap(), T);
+        let topic = acme(ctx.db.conn());
+        let c = ctx.db.conn();
+        c.execute(
+            "INSERT INTO topics(name, created_at_ts) VALUES ('beta', 0)",
+            [],
+        )
+        .unwrap();
+        let beta = tracking::TopicId(c.last_insert_rowid());
+        fallback_rule(c, topic.0, false);
+        put_window(c, T - 60 * MIN, T - 30 * MIN, "zzapp", None);
+        answer(&mut ctx, None, "app:zzapp", review::Answer::Hobby).unwrap();
+        merge_topic(ctx.db.conn(), topic, beta).unwrap();
+        undo_answer(&mut ctx, None).unwrap();
+        assert_eq!(
+            rule_row(ctx.db.conn()).1,
+            Some(beta.0),
+            "merged topic followed"
+        );
+        // A prior topic that is gone restores as no topic.
+        answer(&mut ctx, None, "app:zzapp", review::Answer::Hobby).unwrap();
+        ctx.db
+            .conn()
+            .execute("UPDATE sort_answers SET prior_topic_id = 999", [])
+            .unwrap();
+        undo_answer(&mut ctx, None).unwrap();
+        assert_eq!(rule_row(ctx.db.conn()).1, None);
+    }
+
+    #[test]
+    fn undo_keeps_a_rule_edited_since() {
+        let mut ctx = sort_ctx(open_in_memory().unwrap(), T);
+        put_window(ctx.db.conn(), T - 60 * MIN, T - 30 * MIN, "zzapp", None);
+        answer(&mut ctx, None, "app:zzapp", review::Answer::Blocked).unwrap();
+        let id = blocked(&ctx).unwrap().0[0].rule_id;
+        ctx.clock = Box::new(FixedClock(at(T + MIN)));
+        set_blocked_pattern(&mut ctx, None, id, "zz*")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            undo_answer(&mut ctx, None).unwrap(),
+            Some(review::UndoNote::RuleChanged)
+        );
+        let c = ctx.db.conn();
+        assert_eq!(count(c, "SELECT count(*) FROM rules"), 1, "rule kept");
+        assert_eq!(count(c, "SELECT count(*) FROM sort_answers"), 0);
+        // Flags changed without a newer timestamp also count as an edit.
+        answer(&mut ctx, None, "app:zzb", review::Answer::Hobby).unwrap();
+        ctx.db
+            .conn()
+            .execute("UPDATE rules SET non_work = 0 WHERE pattern = 'zzb'", [])
+            .unwrap();
+        assert_eq!(
+            undo_answer(&mut ctx, None).unwrap(),
+            Some(review::UndoNote::RuleChanged)
+        );
+    }
+
+    #[test]
+    fn undo_of_changed_blocked_rule_runs_its_pending_scrub() {
+        let mut ctx = sort_ctx(open_in_memory().unwrap(), T);
+        put_window(ctx.db.conn(), T - 60 * MIN, T - 30 * MIN, "zzapp", None);
+        answer(&mut ctx, None, "app:zzapp", review::Answer::Blocked).unwrap();
+        ctx.db
+            .conn()
+            .execute("UPDATE rules SET confirmed_at_ts = confirmed_at_ts + 1", [])
+            .unwrap();
+        assert_eq!(
+            undo_answer(&mut ctx, None).unwrap(),
+            Some(review::UndoNote::RuleChanged)
+        );
+        assert_eq!(texts_gone(ctx.db.conn()), 1, "pending scrub not lost");
+    }
+
+    #[test]
+    fn undo_with_rule_already_gone_is_plain_undone() {
+        let mut ctx = sort_ctx(open_in_memory().unwrap(), T);
+        put_window(ctx.db.conn(), T - 60 * MIN, T - 30 * MIN, "zzapp", None);
+        answer(&mut ctx, None, "app:zzapp", review::Answer::Hobby).unwrap();
+        ctx.db
+            .conn()
+            .execute_batch(
+                "PRAGMA foreign_keys = OFF; DELETE FROM rules; PRAGMA foreign_keys = ON;",
+            )
+            .unwrap();
+        assert_eq!(
+            undo_answer(&mut ctx, None).unwrap(),
+            Some(review::UndoNote::Undone)
+        );
     }
 }

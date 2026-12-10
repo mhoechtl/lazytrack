@@ -1,4 +1,4 @@
-//! Rules that map Claude sessions (later: windows) to topics, plus privacy flags.
+//! Rules that map Claude sessions and focused windows to topics, plus privacy flags.
 //! Owns the `rules` table. Never imports `claude`; the composition root wires them.
 
 pub mod cmd;
@@ -7,5 +7,8 @@ mod model;
 pub mod service;
 mod store;
 
-pub use logic::normalize_remote;
-pub use model::{Hit, Matcher, Rule, RuleKind, Subject};
+pub use logic::{instance_key, normalize_remote};
+pub use model::{
+    BlockedEntry, Hit, InstanceKey, Matcher, PriorRule, Rule, RuleError, RuleKind, Subject,
+    WindowHit, WindowSubject,
+};

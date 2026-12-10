@@ -268,6 +268,36 @@ pub fn insert(ctx: &mut Ctx, start: Instant, end: Instant, name: &str) -> Result
 }
 
 /// Remove the newest edit. `false` when there is nothing to undo.
+/// Set a context hint (TUI `h`, `lazytrack hint`) as its own undo batch.
+pub fn hint(
+    ctx: &mut Ctx,
+    topic: &str,
+    note: Option<&str>,
+) -> Result<tracking::Topic, tracking::Error> {
+    let now = ctx.clock.now();
+    let tx = ctx.db.conn_mut().transaction()?;
+    let batch = store::new_batch(&tx, now.utc)?;
+    let t = tracking::service::hint_in(&tx, topic, note, now, batch)?;
+    tx.commit()?;
+    Ok(t)
+}
+
+/// End the active hint as its own undo batch. `away` (see
+/// `tracking::logic::hint_spans`) decides whether a hint is still active; an ended
+/// one gives [`tracking::Error::NoHint`] and writes nothing.
+pub fn end_hint(
+    ctx: &mut Ctx,
+    away: &[(Instant, Instant)],
+) -> Result<tracking::Topic, tracking::Error> {
+    let now = ctx.clock.now();
+    let cutoff = ctx.config.day_cutoff;
+    let tx = ctx.db.conn_mut().transaction()?;
+    let batch = store::new_batch(&tx, now.utc)?;
+    let t = tracking::service::end_hint_in(&tx, away, now, cutoff, batch)?;
+    tx.commit()?;
+    Ok(t)
+}
+
 pub fn undo(ctx: &mut Ctx) -> Result<bool, Error> {
     let tx = ctx.db.conn_mut().transaction()?;
     let Some(latest) = store::latest_batch(&tx)? else {
@@ -276,6 +306,64 @@ pub fn undo(ctx: &mut Ctx) -> Result<bool, Error> {
     store::delete_batch(&tx, latest)?;
     tx.commit()?;
     Ok(true)
+}
+
+/// Record a sort answer (inside the caller's transaction). A rule answer passes its
+/// rule and, when it overwrote one, the prior `(topic_id, flags, confirmed_at)`;
+/// `Later` passes the card key, stored only as a hash with the snooze end.
+pub fn record_answer(
+    conn: &Connection,
+    answer: super::Answer,
+    rule_id: Option<i64>,
+    prior: Option<(Option<i64>, i64, i64)>,
+    key: &str,
+    now_ms: i64,
+) -> crate::core::error::Result<i64> {
+    const DAY_MS: i64 = 86_400_000;
+    let snooze = matches!(answer, super::Answer::Later).then(|| {
+        (
+            super::sort::key_hash(key),
+            now_ms + super::sort::SNOOZE_DAYS * DAY_MS,
+        )
+    });
+    let pending = matches!(answer, super::Answer::Blocked);
+    store::insert_answer(
+        conn,
+        answer.as_str(),
+        rule_id,
+        snooze,
+        prior,
+        pending,
+        now_ms,
+    )
+}
+
+/// Key hashes of live snoozes, as [`super::sort::rank`] takes them.
+pub fn snoozed(
+    conn: &Connection,
+    now_ms: i64,
+) -> crate::core::error::Result<std::collections::HashSet<u64>> {
+    Ok(super::sort::snooze_set(&store::snoozed(conn, now_ms)?))
+}
+
+/// The newest sort answer, if any.
+pub fn last_answer(
+    conn: &Connection,
+) -> crate::core::error::Result<Option<super::model::LastAnswer>> {
+    store::last_answer(conn)
+}
+
+pub fn delete_answer(conn: &Connection, id: i64) -> crate::core::error::Result<()> {
+    store::delete_answer(conn, id)
+}
+
+/// How many Blocked answers still wait for their DB scrub.
+pub fn pending_scrubs(conn: &Connection) -> crate::core::error::Result<usize> {
+    store::pending_scrubs(conn)
+}
+
+pub fn clear_pending_scrubs(conn: &Connection) -> crate::core::error::Result<()> {
+    store::clear_pending_scrubs(conn)
 }
 
 #[cfg(test)]
@@ -312,6 +400,34 @@ mod tests {
             .iter()
             .map(|s| (s.start.utc.as_millisecond(), s.end.utc.as_millisecond()))
             .collect()
+    }
+
+    fn count(ctx: &Ctx, sql: &str) -> i64 {
+        ctx.db.conn().query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn undo_deletes_the_hint_and_its_note() {
+        let mut ctx = ctx_at(12 * H);
+        hint(&mut ctx, "acme", Some("review")).unwrap();
+        assert_eq!(count(&ctx, "SELECT COUNT(*) FROM notes"), 1);
+        assert!(undo(&mut ctx).unwrap());
+        assert_eq!(count(&ctx, "SELECT COUNT(*) FROM notes"), 0);
+        assert_eq!(count(&ctx, "SELECT COUNT(*) FROM manual_events"), 0);
+    }
+
+    #[test]
+    fn end_hint_after_long_away_writes_nothing() {
+        let mut ctx = ctx_at(9 * H);
+        hint(&mut ctx, "acme", None).unwrap();
+        set_now(&mut ctx, 11 * H);
+        let away = [(at(9 * H + H / 4), at(10 * H + H / 4))];
+        assert!(matches!(
+            end_hint(&mut ctx, &away),
+            Err(tracking::Error::NoHint)
+        ));
+        assert_eq!(count(&ctx, "SELECT COUNT(*) FROM manual_events"), 1);
+        assert!(end_hint(&mut ctx, &[]).is_ok());
     }
 
     #[test]

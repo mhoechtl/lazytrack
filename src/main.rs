@@ -81,7 +81,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     };
     let home = rules::home();
     let dirs = rules::Dirs::from_env();
-    let report = rules::ingest_all(&mut ctx, &dirs);
+    let report = rules::startup(&mut ctx, &dirs);
     for p in &report.problems {
         eprintln!("lazytrack: {p}");
     }
@@ -107,6 +107,26 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
         Command::Note { at, text } => {
             tracking::cmd::note(&mut ctx, at.as_deref(), &text.join(" "))?;
+        }
+        Command::Hint { topic, note, end } => {
+            if end {
+                tracking::cmd::hint(false, &rules::end_hint(&mut ctx)?);
+            } else {
+                let note = note.join(" ");
+                let t = review::service::hint(
+                    &mut ctx,
+                    topic.as_deref().unwrap_or(""),
+                    Some(note.as_str()),
+                )?;
+                tracking::cmd::hint(true, &t);
+            }
+        }
+        Command::Sort => return lazytrack::tui::run_at(&mut ctx, lazytrack::tui::StartTab::Sort),
+        Command::Blocked => {
+            // The user's own patterns; hidden entries never print.
+            for e in rules::blocked(&ctx)?.0 {
+                println!("{}\t{}\t{} hits", e.rule_id, e.pattern, e.hits);
+            }
         }
         Command::Report { range, format } => {
             let format = match format {

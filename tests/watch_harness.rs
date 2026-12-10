@@ -271,6 +271,7 @@ fn harness_redacts_via_redact_toml() {
         id: 7,
         kind: "title_regex".to_owned(),
         pattern: "SECRET".to_owned(),
+        title_regex: None,
     };
     let r = start(&rt, &[rule]);
     let _s2 = conns.recv_timeout(WAIT).unwrap();

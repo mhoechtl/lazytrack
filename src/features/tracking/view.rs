@@ -20,6 +20,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("S", "stop"),
     ("b", "break"),
     ("n", "note"),
+    ("h", "hint"),
     ("i", "insert"),
     ("a", "reassign"),
     ("e", "edit"),
@@ -67,6 +68,16 @@ pub enum Mode {
         name: String,
         into: String,
     },
+    /// Context hint modal (`h`): topic list filtered by `input`, then a note field
+    /// (Tab). With a hint active the list starts with "End hint", preselected.
+    Hint {
+        input: String,
+        note: TextInput,
+        selected: usize,
+        end_preselected: bool,
+        /// Keys go to the note field (after Tab).
+        on_note: bool,
+    },
     /// End the running timer: Enter on empty uses `hint`.
     EndAt {
         input: TextInput,
@@ -103,7 +114,7 @@ impl TextInput {
     }
 
     /// Apply an editing or cursor key. Returns false for keys it ignores.
-    fn key(&mut self, key: KeyEvent) -> bool {
+    pub fn key(&mut self, key: KeyEvent) -> bool {
         let len = self.text.chars().count();
         match key.code {
             KeyCode::Char(c) => {
@@ -164,6 +175,8 @@ pub struct State {
     pub message: Option<String>,
     /// Selected timeline row; follows the newest row while it is selected.
     pub selected: Option<usize>,
+    /// Sort cards waiting and their total seconds (spec S6), for the banner.
+    pub to_sort: (usize, i64),
 }
 
 pub enum Msg {
@@ -212,6 +225,12 @@ pub enum Effect {
         start: Instant,
         text: String,
     },
+    /// Set a context hint; `note: None` when the note field was empty.
+    Hint {
+        topic: String,
+        note: Option<String>,
+    },
+    EndHint,
     /// End the running timer at a typed `HH:MM`; `None` = at the hint.
     EndAt(Option<String>),
     Undo,
@@ -237,6 +256,7 @@ impl State {
             mode: Mode::Normal,
             message: None,
             selected: None,
+            to_sort: (0, 0),
         }
     }
 
@@ -337,6 +357,20 @@ fn on_key(state: &mut State, key: KeyEvent) -> Effect {
             }
             KeyCode::Char('S') => Effect::Stop,
             KeyCode::Char('b') => Effect::ToggleBreak,
+            KeyCode::Char('h') => {
+                let active = state
+                    .today
+                    .as_ref()
+                    .is_some_and(|t| t.context_hint.is_some());
+                state.mode = Mode::Hint {
+                    input: String::new(),
+                    note: TextInput::default(),
+                    selected: 0,
+                    end_preselected: active,
+                    on_note: false,
+                };
+                Effect::None
+            }
             KeyCode::Char('n') => {
                 state.mode = Mode::Note {
                     input: TextInput::default(),
@@ -375,8 +409,89 @@ fn on_key(state: &mut State, key: KeyEvent) -> Effect {
                 }
             }
         },
+        Mode::Hint {
+            input,
+            note,
+            selected,
+            end_preselected,
+            on_note,
+        } => hint_key(state, input, note, selected, end_preselected, on_note, key),
         other => edit_key(state, other, key),
     }
+}
+
+/// One row of the hint modal list.
+enum HintRow<'a> {
+    End,
+    Pick(Row<'a>),
+}
+
+/// "End hint" first while a hint is active and nothing is typed, then the picker rows.
+fn hint_rows<'a>(today: Option<&'a Today>, input: &'a str, end: bool) -> Vec<HintRow<'a>> {
+    let mut rows = Vec::new();
+    if end && input.trim().is_empty() {
+        rows.push(HintRow::End);
+    }
+    rows.extend(picker_rows(today, input).into_iter().map(HintRow::Pick));
+    rows
+}
+
+/// Keys in the hint modal: typing filters (or edits the note after Tab), Enter
+/// confirms the selected row, Esc cancels without change.
+fn hint_key(
+    state: &mut State,
+    mut input: String,
+    mut note: TextInput,
+    mut selected: usize,
+    end: bool,
+    mut on_note: bool,
+    key: KeyEvent,
+) -> Effect {
+    match key.code {
+        KeyCode::Esc => return Effect::None,
+        KeyCode::Enter => {
+            let text = note.text.trim();
+            let note = (!text.is_empty()).then(|| text.to_owned());
+            return match hint_rows(state.today.as_ref(), &input, end).get(selected) {
+                Some(HintRow::End) => Effect::EndHint,
+                Some(HintRow::Pick(Row::Topic(t))) => Effect::Hint {
+                    topic: t.name.clone(),
+                    note,
+                },
+                Some(HintRow::Pick(Row::New(n))) => Effect::Hint {
+                    topic: (*n).to_owned(),
+                    note,
+                },
+                None => Effect::None,
+            };
+        }
+        KeyCode::Tab => on_note = !on_note,
+        KeyCode::Up if !on_note => selected = selected.saturating_sub(1),
+        KeyCode::Down if !on_note => {
+            let len = hint_rows(state.today.as_ref(), &input, end).len();
+            selected = (selected + 1).min(len.saturating_sub(1));
+        }
+        _ if on_note => {
+            note.key(key);
+        }
+        KeyCode::Char(c) => {
+            input.push(c);
+            selected = 0;
+        }
+        KeyCode::Backspace => {
+            input.pop();
+            selected = 0;
+        }
+        _ => {}
+    }
+    state.mode = Mode::Hint {
+        input,
+        note,
+        selected,
+        end_preselected: end,
+        on_note,
+    };
+    Effect::None
 }
 
 fn reassign_key(
@@ -595,6 +710,10 @@ fn row_key(state: &mut State, key: char) -> Effect {
         state.message = Some("no row selected".to_owned());
         return Effect::None;
     };
+    if row.auto.is_some() {
+        state.message = Some("auto-tracked time: not editable".to_owned());
+        return Effect::None;
+    }
     let start = row.start;
     let now = state.today.as_ref().map_or(row.start, |t| t.now);
     if row.agent {
@@ -659,10 +778,40 @@ fn hhmm(at: Instant) -> String {
     at.offset.to_datetime(at.utc).strftime("%H:%M").to_string()
 }
 
+/// Today's one-line sort banner `N to sort · 1h20 · 1` (the trailing `1` is the key
+/// of the Sort tab); `None` when no card waits.
+///
+/// Seam: plan 04's unlocked-days nudge shares this line and wins over the banner when
+/// both apply; it is not on this branch.
+#[must_use]
+pub fn sort_banner(cards: usize, seconds: i64) -> Option<String> {
+    if cards == 0 {
+        return None;
+    }
+    let mins = seconds.max(0) / 60;
+    let time = if mins >= 60 {
+        format!("{}h{:02}", mins / 60, mins % 60)
+    } else {
+        format!("{mins}m")
+    };
+    Some(format!("{cards} to sort · {time} · 1"))
+}
+
 fn header(today: Option<&Today>) -> Line<'static> {
     let Some(t) = today else {
         return Line::raw("Loading…");
     };
+    let mut line = status_line(t);
+    if let Some(h) = &t.context_hint {
+        line.spans.push(Span::styled(
+            format!("  hint: {}", h.name),
+            Style::default().add_modifier(Modifier::DIM),
+        ));
+    }
+    line
+}
+
+fn status_line(t: &Today) -> Line<'static> {
     match &t.status {
         Some(Status::Running { topic, since, .. }) => Line::from(vec![
             Span::styled(
@@ -715,14 +864,18 @@ fn timeline(t: &Today, width: u16) -> Vec<ListItem<'static>> {
         .iter()
         .map(|r| {
             let end = r.end.map_or_else(|| "now  ".to_owned(), hhmm);
-            let name = r
-                .what
-                .as_ref()
-                .map_or(if r.agent { "unsorted" } else { "break" }, |t| {
-                    t.name.as_str()
-                });
+            let name = r.what.as_ref().map_or(
+                if r.agent || r.auto.is_some() {
+                    "unsorted"
+                } else {
+                    "break"
+                },
+                |t| t.name.as_str(),
+            );
             let what = if r.agent {
                 format!("agent: {name}")
+            } else if let Some(n @ 1..) = r.auto {
+                format!("{name} +{n} short")
             } else {
                 name.to_owned()
             };
@@ -731,7 +884,7 @@ fn timeline(t: &Today, width: u16) -> Vec<ListItem<'static>> {
                 |s| format_elapsed(SignedDuration::from_secs(s)),
             );
             let dim = Style::default().add_modifier(Modifier::DIM);
-            let style = if r.what.is_none() || r.agent {
+            let style = if r.what.is_none() || r.agent || r.auto.is_some() {
                 dim
             } else {
                 Style::default()
@@ -768,13 +921,24 @@ fn centred(area: Rect, w: u16, h: u16) -> Rect {
 }
 
 pub fn draw(state: &State, frame: &mut Frame, area: Rect) {
-    let [head, body, foot] = Layout::vertical([
+    let banner = sort_banner(state.to_sort.0, state.to_sort.1);
+    let [head, banner_area, body, foot] = Layout::vertical([
         Constraint::Length(1),
+        Constraint::Length(u16::from(banner.is_some())),
         Constraint::Min(0),
         Constraint::Length(1),
     ])
     .areas(area);
     frame.render_widget(Paragraph::new(header(state.today.as_ref())), head);
+    if let Some(b) = banner {
+        frame.render_widget(
+            Paragraph::new(Line::styled(
+                b,
+                Style::default().add_modifier(Modifier::DIM),
+            )),
+            banner_area,
+        );
+    }
     if let Some(t) = &state.today {
         let items = timeline(t, body.width);
         let mut list = ListState::default();
@@ -807,6 +971,22 @@ pub fn draw(state: &State, frame: &mut Frame, area: Rect) {
             " Reassign (Tab = fill, F2 = rename, Enter on empty = break) ",
         ),
         Mode::Note { input } => draw_input(frame, area, input, " Note "),
+        Mode::Hint {
+            input,
+            note,
+            selected,
+            end_preselected,
+            on_note,
+        } => draw_hint(
+            state,
+            frame,
+            area,
+            input,
+            note,
+            *selected,
+            *end_preselected,
+            *on_note,
+        ),
         Mode::EditTime { input } => draw_input(frame, area, input, " Edit HH:MM-HH:MM "),
         Mode::Cut { input } => draw_input(frame, area, input, " Cut at HH:MM "),
         Mode::Insert { input } => draw_input(frame, area, input, " Insert HH:MM-HH:MM topic "),
@@ -851,6 +1031,66 @@ fn draw_input(frame: &mut Frame, area: Rect, input: &TextInput, title: &str) {
                 .title(title.to_owned()),
         ),
         r,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_hint(
+    state: &State,
+    frame: &mut Frame,
+    area: Rect,
+    input: &str,
+    note: &TextInput,
+    selected: usize,
+    end: bool,
+    on_note: bool,
+) {
+    let r = centred(area, 50, 15);
+    frame.render_widget(Clear, r);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(" Hint (Tab = note, Enter = set, Esc = cancel) ");
+    let inner = block.inner(r);
+    frame.render_widget(block, r);
+    let [line, note_line, rest] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(0),
+    ])
+    .areas(inner);
+    let cursor = |on: bool| if on { "▏" } else { "" };
+    frame.render_widget(
+        Paragraph::new(format!("> {input}{}", cursor(!on_note))),
+        line,
+    );
+    let at = note.byte_at(note.cursor);
+    let (before, after) = note.text.split_at(at);
+    let note_text = if on_note {
+        format!("note: {before}▏{after}")
+    } else {
+        format!("note: {}", note.text)
+    };
+    frame.render_widget(
+        Paragraph::new(note_text).style(Style::default().add_modifier(Modifier::DIM)),
+        note_line,
+    );
+    let items: Vec<ListItem> = hint_rows(state.today.as_ref(), input, end)
+        .into_iter()
+        .map(|row| match row {
+            HintRow::End => ListItem::new("End hint"),
+            HintRow::Pick(Row::Topic(t)) => ListItem::new(t.name.clone()),
+            HintRow::Pick(Row::New(n)) => ListItem::new(format!("+ new \"{n}\"")),
+        })
+        .collect();
+    let mut list = ListState::default();
+    // Always highlighted: Enter picks `selected` even before anything is typed.
+    if !items.is_empty() {
+        list.select(Some(selected.min(items.len() - 1)));
+    }
+    frame.render_stateful_widget(
+        List::new(items).highlight_style(Style::default().add_modifier(Modifier::REVERSED)),
+        rest,
+        &mut list,
     );
 }
 
@@ -902,6 +1142,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn edit_keys_on_an_auto_row_do_nothing() {
+        let mut s = loaded(1, None, None);
+        if let Some(t) = s.today.as_mut() {
+            t.rows[0].auto = Some(0);
+        }
+        s.selected = Some(0);
+        for k in ['a', 'e', 'd', 'm', 'c'] {
+            assert_eq!(update(&mut s, key(KeyCode::Char(k))), Effect::None);
+            assert!(!s.is_typing(), "{k} opened an input");
+            assert!(s.message.is_some());
+        }
+    }
+
     fn key(c: KeyCode) -> Msg {
         Msg::Key(KeyEvent::new(c, KeyModifiers::NONE))
     }
@@ -920,6 +1174,7 @@ mod tests {
                     seconds: None,
                     active_seconds: None,
                     parts: vec![],
+                    auto: None,
                 }
             })
             .collect();
@@ -932,9 +1187,62 @@ mod tests {
                 recent: vec![],
                 now: at(100_000),
                 end_hint: hint,
+                context_hint: None,
             }),
         );
         s
+    }
+
+    fn with_topics(mut s: State, active: bool) -> State {
+        let acme = Topic {
+            id: TopicId(1),
+            name: "acme".to_owned(),
+        };
+        if let Some(t) = s.today.as_mut() {
+            t.topics = vec![acme.clone()];
+            t.context_hint = active.then_some(acme);
+        }
+        s
+    }
+
+    #[test]
+    fn h_opens_modal_without_typing_in_normal_mode() {
+        let mut s = with_topics(loaded(1, None, None), false);
+        assert_eq!(update(&mut s, key(KeyCode::Char('h'))), Effect::None);
+        assert!(matches!(s.mode, Mode::Hint { ref input, .. } if input.is_empty()));
+        for c in "ac".chars() {
+            update(&mut s, key(KeyCode::Char(c)));
+        }
+        update(&mut s, key(KeyCode::Tab));
+        for c in "review".chars() {
+            update(&mut s, key(KeyCode::Char(c)));
+        }
+        assert_eq!(
+            update(&mut s, key(KeyCode::Enter)),
+            Effect::Hint {
+                topic: "acme".to_owned(),
+                note: Some("review".to_owned())
+            }
+        );
+        // An empty note sets none.
+        update(&mut s, key(KeyCode::Char('h')));
+        update(&mut s, key(KeyCode::Char('a')));
+        assert_eq!(
+            update(&mut s, key(KeyCode::Enter)),
+            Effect::Hint {
+                topic: "acme".to_owned(),
+                note: None
+            }
+        );
+    }
+
+    #[test]
+    fn esc_in_hint_modal_changes_nothing() {
+        let mut s = with_topics(loaded(1, None, None), true);
+        update(&mut s, key(KeyCode::Char('h')));
+        update(&mut s, key(KeyCode::Char('a')));
+        assert_eq!(update(&mut s, key(KeyCode::Esc)), Effect::None);
+        assert!(matches!(s.mode, Mode::Normal));
     }
 
     #[test]

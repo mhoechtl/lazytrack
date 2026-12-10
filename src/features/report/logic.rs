@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use jiff::ToSpan;
 
 use super::model::{DayReport, Error, Format, Range, TopicNote, TopicTotal};
-use crate::core::time::{Cutoff, Day, day_of};
+use crate::core::time::{Cutoff, Day, Instant, day_of};
 use crate::features::attribution::Block;
 use crate::features::attribution::logic::note_owner;
 use crate::features::review::Span;
@@ -62,6 +62,7 @@ pub fn day_report(
     spans: &[(Day, Span)],
     topics: &[Topic],
     notes: &[Note],
+    hinted: &[(i64, Instant, Instant)],
     topic_notes: &[TopicNote],
 ) -> DayReport {
     let name = |id: Option<i64>| match id {
@@ -73,9 +74,18 @@ pub fn day_report(
     };
     let today: Vec<&Block> = blocks.iter().filter(|b| b.day == day).collect();
     // Each note goes to one block: the densest covering it (the timer's, when shared).
+    // A hint's note goes to the first block overlapping time its hint claimed (spec S5).
     let owners: Vec<Option<usize>> = notes
         .iter()
-        .map(|n| note_owner(today.iter().copied(), n.at.utc))
+        .map(|n| match n.hint {
+            Some(h) => today.iter().position(|b| {
+                !b.agent_only
+                    && hinted
+                        .iter()
+                        .any(|&(id, s, e)| id == h && s.utc < b.end.utc && b.start.utc < e.utc)
+            }),
+            None => note_owner(today.iter().copied(), n.at.utc),
+        })
         .collect();
     let mut totals: Vec<(TopicTotal, Vec<&Note>)> = Vec::new();
     let mut agent_only_seconds = 0;
@@ -368,6 +378,37 @@ mod tests {
     }
 
     #[test]
+    fn hint_note_goes_to_the_hinted_block() {
+        let base = 9 * H;
+        let blocks = [
+            block(Some(1), base, base + 30 * MIN, 1800, false),
+            block(Some(2), base + 30 * MIN, base + 60 * MIN, 1800, false),
+        ];
+        let note = Note {
+            at: at(base + 5 * MIN),
+            seq: 0,
+            text: "hinted".to_owned(),
+            hint: Some(7),
+        };
+        let hinted = [(7, at(base + 40 * MIN), at(base + 50 * MIN))];
+        let r = day_report(
+            Day(date(1970, 1, 1)),
+            &blocks,
+            &[],
+            &[topic(1, "a"), topic(2, "b")],
+            &[note],
+            &hinted,
+            &[],
+        );
+        let got: Vec<(&str, &str)> = r
+            .topics
+            .iter()
+            .map(|t| (t.topic.as_str(), t.description.as_str()))
+            .collect();
+        assert_eq!(got, vec![("a", ""), ("b", "hinted")]);
+    }
+
+    #[test]
     fn totals_from_blocks() {
         let base = 9 * H;
         let blocks = [
@@ -387,6 +428,7 @@ mod tests {
             at: at(base + 40 * MIN),
             seq: 0,
             text: "n".to_owned(),
+            hint: None,
         };
         let r = day_report(
             Day(date(1970, 1, 1)),
@@ -394,6 +436,7 @@ mod tests {
             &breaks,
             &[topic(1, "a")],
             &[note],
+            &[],
             &[],
         );
         let got: Vec<(&str, i64, &str)> = r
@@ -422,6 +465,7 @@ mod tests {
             at: at(base + 5 * MIN),
             seq: 0,
             text: "typed".to_owned(),
+            hint: None,
         };
         let notes = [
             tn(30, Some(1), "ABC-2"),
@@ -429,7 +473,7 @@ mod tests {
             tn(40, Some(1), "ABC-1"),
             tn(20, Some(2), "OTHER-9"),
         ];
-        let r = day_report(d, &blocks, &[], &[topic(1, "a")], &[note], &notes);
+        let r = day_report(d, &blocks, &[], &[topic(1, "a")], &[note], &[], &notes);
         assert_eq!(r.topics[0].description, "typed; ABC-1; ABC-2");
         assert_eq!(csv_field(&r.topics[0].description), "typed; ABC-1; ABC-2");
     }

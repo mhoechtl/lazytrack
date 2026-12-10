@@ -18,6 +18,9 @@ const REGEX_SIZE_LIMIT: usize = 1 << 20;
 /// Rule kinds a sensor applies. A kind not listed here makes the whole file unusable,
 /// so an older sensor fails closed on a newer file instead of skipping a rule.
 const TITLE_REGEX: &str = "title_regex";
+const APP: &str = "app";
+const APP_TITLE: &str = "app_title";
+const DOMAIN: &str = "domain";
 
 /// One exported redact rule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,6 +28,9 @@ pub struct RedactRule {
     pub id: i64,
     pub kind: String,
     pub pattern: String,
+    /// Title regex of an `app_title` rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_regex: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -53,11 +59,38 @@ pub struct WindowSubject<'a> {
     pub domain: Option<&'a str>,
 }
 
+/// What a compiled rule looks at.
+#[derive(Debug)]
+enum Target {
+    Title(Regex),
+    App(Regex),
+    AppTitle(Regex, Regex),
+    Domain(Regex),
+}
+
+impl Target {
+    fn is_match(&self, s: &WindowSubject<'_>) -> bool {
+        let app = || Some(s.app).filter(|a| !a.is_empty());
+        let title = || Some(s.title).filter(|t| !t.is_empty());
+        match self {
+            Target::Title(re) => title().is_some_and(|t| re.is_match(t)),
+            Target::App(re) => app().is_some_and(|a| re.is_match(a)),
+            Target::AppTitle(a, t) => {
+                app().is_some_and(|x| a.is_match(x)) && title().is_some_and(|x| t.is_match(x))
+            }
+            Target::Domain(re) => s
+                .domain
+                .filter(|d| !d.is_empty())
+                .is_some_and(|d| re.is_match(d)),
+        }
+    }
+}
+
 #[derive(Debug)]
 enum Rules {
     /// No usable file: everything is redacted under rule 0.
     FailClosed,
-    Rules(Vec<(i64, Regex)>),
+    Rules(Vec<(i64, Target)>),
 }
 
 /// Compiled rules of `redact.toml`, reloaded when the file's identity changes.
@@ -73,23 +106,49 @@ fn stamp(path: &Path) -> Option<(u64, i64, i64, u64)> {
     Some((m.ino(), m.mtime(), m.mtime_nsec(), m.len()))
 }
 
-fn compile(text: &str) -> Option<Vec<(i64, Regex)>> {
+// As `matching::logic::compile`; duplicated, not imported, so the contract stays free
+// of crate code.
+fn regex(src: &str) -> Option<Regex> {
+    RegexBuilder::new(src)
+        .case_insensitive(true)
+        .size_limit(REGEX_SIZE_LIMIT)
+        .build()
+        .ok()
+}
+
+/// A window glob (app class, domain): `*` any run, `?` one character, anchored.
+fn glob(pattern: &str) -> Option<Regex> {
+    if pattern.is_empty() {
+        return None;
+    }
+    let mut re = String::from("^");
+    for c in pattern.chars() {
+        match c {
+            '*' => re.push_str(".*"),
+            '?' => re.push('.'),
+            c => re.push_str(&regex::escape(c.encode_utf8(&mut [0; 4]))),
+        }
+    }
+    re.push('$');
+    regex(&re)
+}
+
+fn compile(text: &str) -> Option<Vec<(i64, Target)>> {
     let file: RedactFile = toml::from_str(text).ok()?;
     if file.contract != CONTRACT {
         return None;
     }
     file.rule
         .iter()
-        .map(|r| match r.kind.as_str() {
-            // As `title_regex` in `matching::logic::compile`; duplicated, not imported,
-            // so the contract stays free of crate code.
-            TITLE_REGEX => RegexBuilder::new(&r.pattern)
-                .case_insensitive(true)
-                .size_limit(REGEX_SIZE_LIMIT)
-                .build()
-                .ok()
-                .map(|re| (r.id, re)),
-            _ => None,
+        .map(|r| {
+            let target = match r.kind.as_str() {
+                TITLE_REGEX => Target::Title(regex(&r.pattern)?),
+                APP => Target::App(glob(&r.pattern)?),
+                APP_TITLE => Target::AppTitle(glob(&r.pattern)?, regex(r.title_regex.as_deref()?)?),
+                DOMAIN => Target::Domain(glob(&r.pattern)?),
+                _ => return None,
+            };
+            Some((r.id, target))
         })
         .collect()
 }
@@ -120,10 +179,7 @@ impl Redactor {
     pub fn check(&self, s: &WindowSubject<'_>) -> Option<i64> {
         match &self.rules {
             Rules::FailClosed => Some(0),
-            Rules::Rules(rules) => rules
-                .iter()
-                .find(|(_, re)| re.is_match(s.title))
-                .map(|(id, _)| *id),
+            Rules::Rules(rules) => rules.iter().find(|(_, t)| t.is_match(s)).map(|(id, _)| *id),
         }
     }
 }
@@ -150,10 +206,15 @@ mod tests {
     }
 
     fn rule(id: i64, pattern: &str) -> RedactRule {
+        kind_rule(id, "title_regex", pattern)
+    }
+
+    fn kind_rule(id: i64, kind: &str, pattern: &str) -> RedactRule {
         RedactRule {
             id,
-            kind: "title_regex".to_owned(),
+            kind: kind.to_owned(),
             pattern: pattern.to_owned(),
+            title_regex: None,
         }
     }
 
@@ -225,5 +286,40 @@ mod tests {
         let p = temp("empty");
         replace(&p, &encode_redact(&[]));
         assert_eq!(Redactor::load(&p).check(&subject("editor")), None);
+    }
+
+    #[test]
+    fn sensor_redacts_blocked_domain() {
+        let p = temp("domain");
+        let mut at = kind_rule(4, "app_title", "slack");
+        at.title_regex = Some("payroll".to_owned());
+        replace(
+            &p,
+            &encode_redact(&[
+                kind_rule(2, "domain", "*.bank.example"),
+                kind_rule(3, "app", "KeePass*"),
+                at,
+            ]),
+        );
+        let r = Redactor::load(&p);
+        let w = |app, title, domain| WindowSubject { app, title, domain };
+        assert_eq!(r.check(&w("webapp", "x", Some("my.bank.example"))), Some(2));
+        assert_eq!(r.check(&w("webapp", "x", Some("bank.example.org"))), None);
+        assert_eq!(r.check(&w("webapp", "x", None)), None);
+        assert_eq!(r.check(&w("keepassxc", "db", None)), Some(3));
+        assert_eq!(r.check(&w("Slack", "Payroll Q3", None)), Some(4));
+        assert_eq!(r.check(&w("Slack", "general", None)), None);
+        assert_eq!(
+            r.check(&w("", "payroll", None)),
+            None,
+            "empty app matches nothing"
+        );
+    }
+
+    #[test]
+    fn app_title_without_title_regex_fails_closed() {
+        let p = temp("apptitle");
+        replace(&p, &encode_redact(&[kind_rule(4, "app_title", "slack")]));
+        assert_eq!(Redactor::load(&p).check(&subject("editor")), Some(0));
     }
 }

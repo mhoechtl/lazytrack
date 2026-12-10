@@ -14,10 +14,27 @@ pub enum RuleKind {
     GitRemote,
     /// Case-insensitive regex on the session title.
     TitleRegex,
+    /// Case-insensitive glob on the focused window's class.
+    App,
+    /// App glob in `pattern` plus a case-insensitive regex on the window title in
+    /// `title_regex`.
+    AppTitle,
+    /// Case-insensitive glob on the web-app domain the sensor parsed.
+    Domain,
+    /// Exact workspace name.
+    Workspace,
 }
 
 impl RuleKind {
-    pub const ALL: [Self; 3] = [Self::Cwd, Self::GitRemote, Self::TitleRegex];
+    pub const ALL: [Self; 7] = [
+        Self::Cwd,
+        Self::GitRemote,
+        Self::TitleRegex,
+        Self::App,
+        Self::AppTitle,
+        Self::Domain,
+        Self::Workspace,
+    ];
 
     #[must_use]
     pub fn as_str(self) -> &'static str {
@@ -25,7 +42,20 @@ impl RuleKind {
             Self::Cwd => "cwd",
             Self::GitRemote => "git_remote",
             Self::TitleRegex => "title_regex",
+            Self::App => "app",
+            Self::AppTitle => "app_title",
+            Self::Domain => "domain",
+            Self::Workspace => "workspace",
         }
+    }
+
+    /// Whether the rule matches focused windows rather than Claude sessions.
+    #[must_use]
+    pub fn is_window(self) -> bool {
+        matches!(
+            self,
+            Self::App | Self::AppTitle | Self::Domain | Self::Workspace
+        )
     }
 
     #[must_use]
@@ -34,7 +64,8 @@ impl RuleKind {
     }
 }
 
-/// One stored rule.
+/// One stored rule. Its flags mirror the `rules` columns one to one.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rule {
     pub id: i64,
@@ -50,6 +81,13 @@ pub struct Rule {
     /// Regex that pulls the note out of a branch name for sessions this rule placed,
     /// instead of [`DEFAULT_NOTE_REGEX`](super::logic::DEFAULT_NOTE_REGEX).
     pub note_regex: Option<String>,
+    /// A window hit of this rule ranks below a context hint (spec S3 rank 7). Privacy
+    /// flags apply regardless.
+    pub fallback: bool,
+    /// Left out of every view and of `rules edit`; still matches.
+    pub hidden: bool,
+    /// Title regex of an `app_title` rule; `None` for every other kind.
+    pub title_regex: Option<String>,
 }
 
 /// What a session offers for matching. Text never leaves this struct.
@@ -67,9 +105,27 @@ pub struct Hit {
     pub topic_id: i64,
 }
 
+/// What a focused window offers for matching. Empty or missing text never matches.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WindowSubject<'a> {
+    pub app: Option<&'a str>,
+    pub title: Option<&'a str>,
+    pub domain: Option<&'a str>,
+    pub workspace: Option<&'a str>,
+}
+
+/// A window rule that assigns a topic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowHit {
+    pub rule_id: i64,
+    pub topic_id: i64,
+    pub fallback: bool,
+}
+
 /// Rules compiled once, with the set of active topics.
 pub struct Matcher {
-    pub(super) rules: Vec<(Rule, Regex)>,
+    /// Each rule with its pattern regex and, for `app_title`, its title regex.
+    pub(super) rules: Vec<(Rule, Regex, Option<Regex>)>,
     pub(super) active: HashSet<i64>,
     /// Compiled `note_regex` of the rules that have a valid one.
     pub(super) notes: Vec<(i64, Regex)>,
@@ -92,6 +148,10 @@ pub struct RuleDoc {
     pub non_work: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note_regex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_regex: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fallback: bool,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -128,5 +188,87 @@ impl Diff {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.added.is_empty() && self.changed.is_empty() && self.removed.is_empty()
+    }
+}
+
+/// What one sort card stands for (spec S6): a web-app domain, else an app class.
+/// Never holds a title; lives in memory only.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum InstanceKey {
+    App(String),
+    Domain(String),
+}
+
+impl InstanceKey {
+    /// `app:<class>` or `domain:<host>`.
+    #[must_use]
+    pub fn as_str(&self) -> String {
+        match self {
+            Self::App(a) => format!("app:{a}"),
+            Self::Domain(d) => format!("domain:{d}"),
+        }
+    }
+
+    /// The inverse of [`Self::as_str`]; `None` for anything else or an empty value.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        let (kind, value) = s.split_once(':')?;
+        if value.is_empty() {
+            return None;
+        }
+        match kind {
+            "app" => Some(Self::App(value.to_owned())),
+            "domain" => Some(Self::Domain(value.to_owned())),
+            _ => None,
+        }
+    }
+
+    /// Rule kind and pattern a sort answer creates for this key.
+    #[must_use]
+    pub fn rule(&self) -> (RuleKind, &str) {
+        match self {
+            Self::App(a) => (RuleKind::App, a),
+            Self::Domain(d) => (RuleKind::Domain, d),
+        }
+    }
+}
+
+/// One Blocked rule (redact and non-work, app or domain) as the Blocked list shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockedEntry {
+    pub rule_id: i64,
+    pub pattern: String,
+    /// UTC unix ms.
+    pub created_at: i64,
+    pub hits: i64,
+}
+
+/// Topic, flags and confirmation time of a rule before a sort answer overwrote it.
+/// Ids and flags only, so it may be stored with the answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PriorRule {
+    pub topic_id: Option<i64>,
+    pub redact: bool,
+    pub non_work: bool,
+    pub fallback: bool,
+    pub confirmed_at: i64,
+}
+
+impl PriorRule {
+    /// Bits: 1 `redact`, 2 `non_work`, 4 `fallback`.
+    #[must_use]
+    pub fn flags(self) -> i64 {
+        i64::from(self.redact) | i64::from(self.non_work) << 1 | i64::from(self.fallback) << 2
+    }
+
+    #[must_use]
+    pub fn from_flags(topic_id: Option<i64>, flags: i64, confirmed_at: i64) -> Self {
+        Self {
+            topic_id,
+            redact: flags & 1 != 0,
+            non_work: flags & 2 != 0,
+            fallback: flags & 4 != 0,
+            confirmed_at,
+        }
     }
 }

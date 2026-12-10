@@ -101,6 +101,33 @@ pub fn blocks(conn: &Connection, from: Day, to: Day) -> Result<Vec<Block>> {
     Ok(out)
 }
 
+/// `(start, end, evidence)` of day `day`'s allocations whose evidence contains `needle`.
+pub fn allocations_with(
+    conn: &Connection,
+    day: Day,
+    needle: &str,
+) -> Result<Vec<(Instant, Instant, String)>> {
+    let mut st = conn.prepare(
+        "SELECT slice_start_ts, slice_end_ts, utc_offset, evidence FROM allocations \
+         WHERE day = ?1 AND instr(evidence, ?2) > 0 ORDER BY slice_start_ts",
+    )?;
+    let rows = st
+        .query_map(params![day_text(day), needle], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i32>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut out = Vec::with_capacity(rows.len());
+    for (s, e, off, ev) in rows {
+        out.push((instant(s, off)?, instant(e, off)?, ev));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
