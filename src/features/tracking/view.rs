@@ -1435,7 +1435,11 @@ mod tests {
                 .to_owned()
         };
         assert_eq!(row(1), "3 days not locked (oldest 2026-01-01) \u{2014} T");
-        assert_eq!(row(2), "00:00-00:00  break  0m", "one banner line, nudge wins");
+        assert_eq!(
+            row(2),
+            "00:00-00:00  break  0m",
+            "one banner line, nudge wins"
+        );
     }
 
     /// Ticket 27: zero, one, several notes; a narrow row cuts wide-char notes by display
