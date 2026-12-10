@@ -274,14 +274,25 @@ impl Nudge {
     }
 }
 
-/// `lazytrack: yesterday 7h12 tracked`, or `None` when `yesterday` is an off day or
-/// nothing was tracked. `tracked` is the formatted time.
+/// `lazytrack: yesterday 7h12 tracked, 3 to sort`, or `None` when `yesterday` is an off
+/// day or nothing was tracked. `tracked` is the formatted time; `to_sort` the number of
+/// sort cards waiting, left out when zero.
 #[must_use]
-pub fn summary(yesterday: Day, off_days: &[Weekday], tracked: Option<&str>) -> Option<String> {
+pub fn summary(
+    yesterday: Day,
+    off_days: &[Weekday],
+    tracked: Option<&str>,
+    to_sort: usize,
+) -> Option<String> {
     if off_days.contains(&yesterday.0.weekday()) {
         return None;
     }
-    tracked.map(|t| format!("lazytrack: yesterday {t} tracked"))
+    let sort = if to_sort > 0 {
+        format!(", {to_sort} to sort")
+    } else {
+        String::new()
+    };
+    tracked.map(|t| format!("lazytrack: yesterday {t} tracked{sort}"))
 }
 
 /// The one `status --line` line, first match wins: a failing check, the unlocked nudge,
@@ -442,12 +453,16 @@ mod tests {
         let sat = day("2026-03-07");
         let mon = day("2026-03-09");
         let off = [Weekday::Saturday, Weekday::Sunday];
-        assert_eq!(summary(sat, &off, Some("7h12")), None);
+        assert_eq!(summary(sat, &off, Some("7h12"), 3), None);
         assert_eq!(
-            summary(mon, &off, Some("7h12")).as_deref(),
+            summary(mon, &off, Some("7h12"), 0).as_deref(),
             Some("lazytrack: yesterday 7h12 tracked")
         );
-        assert_eq!(summary(mon, &off, None), None);
+        assert_eq!(
+            summary(mon, &off, Some("7h12"), 3).as_deref(),
+            Some("lazytrack: yesterday 7h12 tracked, 3 to sort")
+        );
+        assert_eq!(summary(mon, &off, None, 3), None);
     }
 
     #[test]

@@ -819,7 +819,10 @@ pub fn status_line(ctx: &Ctx, dirs: &Dirs, home: &Path) -> String {
     let tracked = today.0.yesterday().ok().and_then(|y| {
         let secs = tracked_seconds(ctx, Day(y)).ok()?;
         let text = (secs > 0).then(|| report::logic::hm(secs));
-        hl::summary(Day(y), &ctx.config.off_days, text.as_deref())
+        // Count only: the cards cover the two open days, so the cost does not grow
+        // with the DB. A read error leaves the part out.
+        let to_sort = sort_cards(ctx).map_or(0, |c| c.len());
+        hl::summary(Day(y), &ctx.config.off_days, text.as_deref(), to_sort)
     });
     hl::pick_line(
         &health(ctx, dirs, home),
