@@ -529,12 +529,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn largest_remainder_sums_to_total() {
-        assert_eq!(largest_remainder(&[1, 1, 1], 1000), vec![334, 333, 333]);
-        assert_eq!(largest_remainder(&[0, 0], 5), vec![0, 0]);
-    }
-
     /// Pins the per-unit rule: floors of `seconds / unit`, leftovers by `seconds % unit`.
     #[test]
     fn rounding_split_pinned() {

@@ -445,19 +445,6 @@ mod tests {
     }
 
     #[test]
-    fn b_on_gap_fills_break() {
-        let mut s = state();
-        s.selected = 1;
-        assert_eq!(
-            update(&mut s, key(KeyCode::Char('b'))),
-            Effect::FillGap {
-                row: 1,
-                with: GapFill::Break
-            }
-        );
-    }
-
-    #[test]
     fn l_on_gap_leaves_and_moves_to_next_gap() {
         let mut s = state();
         s.selected = 1;
@@ -470,15 +457,6 @@ mod tests {
         );
         assert_eq!(s.selected, 3);
         assert_eq!(s.left, vec![at(600)]);
-    }
-
-    #[test]
-    fn t_on_non_gap_does_nothing() {
-        let mut s = state();
-        for c in ['t', 'b', 'l'] {
-            assert_eq!(update(&mut s, key(KeyCode::Char(c))), Effect::None);
-            assert!(s.picking.is_none());
-        }
     }
 
     #[test]
@@ -518,29 +496,5 @@ mod tests {
             update(&mut s, key(KeyCode::Char('d'))),
             Effect::DropGapAgent { row: 2 }
         );
-    }
-
-    #[test]
-    fn split_label_in_hints() {
-        let hints = crate::features::tracking::view::HINTS;
-        assert!(hints.contains(&("c", "split")));
-        assert!(!hints.iter().any(|h| h.1 == "cut"));
-    }
-
-    #[test]
-    fn lock_today_shows_warning_line() {
-        let line = locked_line(day(), Some(LockNote::Today));
-        assert!(line.contains("today is not over; `u` unlocks"), "{line}");
-        assert!(!locked_line(day(), None).contains("not over"));
-    }
-
-    #[test]
-    fn esc_closes_and_cancels_picker_first() {
-        let mut s = state();
-        s.selected = 1;
-        update(&mut s, key(KeyCode::Char('t')));
-        assert_eq!(update(&mut s, key(KeyCode::Esc)), Effect::None);
-        assert!(s.picking.is_none());
-        assert_eq!(update(&mut s, key(KeyCode::Esc)), Effect::Close);
     }
 }

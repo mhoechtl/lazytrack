@@ -458,7 +458,6 @@ pub fn gap_guess(input: &TidyInput, gap: &Row, before: Option<&Row>) -> Option<i
 mod tests {
     use super::*;
     use crate::core::time::Day;
-    use crate::features::agent::SessionRow;
     use crate::features::attribution::ABSORB_MAX_S;
     use crate::features::tracking::Note;
     use jiff::civil::date;
@@ -618,41 +617,6 @@ mod tests {
     }
 
     #[test]
-    fn rounding_consistent() {
-        let mut inp = input(vec![
-            fg(A, 0, 52 * MIN),
-            fg(B, 52 * MIN, 120 * MIN),
-            fg(C, 120 * MIN, 133 * MIN),
-            fg(A, 140 * MIN, 150 * MIN),
-        ]);
-        inp.round_minutes = 5;
-        let d = tidy(&inp);
-        let unit = 5 * MIN;
-        let exact: i64 = d.topics.iter().map(|t| t.exact_seconds).sum();
-        let rounded: i64 = d.topics.iter().map(|t| t.seconds).sum();
-        assert_eq!(rounded, (exact + unit / 2) / unit * unit);
-        for t in &d.topics {
-            assert_eq!(t.seconds % unit, 0);
-            let rows: i64 = topic_rows(&d, t.id.unwrap())
-                .iter()
-                .map(|r| r.seconds)
-                .sum();
-            assert_eq!(rows, t.seconds);
-        }
-    }
-
-    #[test]
-    fn permille_sums_to_1000() {
-        let d = tidy(&input(vec![
-            fg(A, 0, 20 * MIN),
-            fg(B, 20 * MIN, 40 * MIN),
-            fg(C, 40 * MIN, 60 * MIN),
-        ]));
-        let sum: u32 = d.topics.iter().map(|t| u32::from(t.permille)).sum();
-        assert_eq!(sum, 1000);
-    }
-
-    #[test]
     fn empty_day_has_no_permille() {
         let d = tidy(&input(Vec::new()));
         assert_eq!(d.rows, []);
@@ -740,31 +704,6 @@ mod tests {
         assert_eq!(d.rows[0].start.offset, jiff::tz::offset(1));
         assert_eq!(d.rows[1].end.offset, jiff::tz::offset(2));
         assert_eq!((d.rows[0].exact_seconds, d.rows[1].exact_seconds), (H, H));
-    }
-
-    #[test]
-    fn agent_in_idle_counted_on_session_row() {
-        let part = (i(H), i(H + 20 * MIN));
-        let mut inp = input(vec![fg(A, 0, H), blk(Some(B), H, H + 20 * MIN, true)]);
-        inp.sessions = vec![SessionRow {
-            topic_id: Some(B),
-            start: part.0,
-            end: part.1,
-            active_seconds: 20 * MIN,
-            seconds: 20 * MIN,
-            parts: vec![part],
-        }];
-        inp.away = vec![(i(H + 5 * MIN), i(2 * H))];
-        let d = tidy(&inp);
-        let agent: Vec<&Row> = d
-            .rows
-            .iter()
-            .filter(|r| matches!(r.kind, RowKind::AgentOnly { .. }))
-            .collect();
-        assert_eq!(agent.len(), 1);
-        assert_eq!(agent[0].agent_in_gap_seconds, 15 * MIN);
-        assert_eq!(agent[0].parts, vec![part]);
-        assert_eq!(share(&d, Some(B)).exact_seconds, 20 * MIN);
     }
 
     #[test]

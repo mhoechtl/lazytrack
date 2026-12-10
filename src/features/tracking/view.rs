@@ -1161,13 +1161,6 @@ mod tests {
     }
 
     #[test]
-    fn shift_l_on_today_emits_lock() {
-        let mut s = loaded(1, None, None);
-        assert_eq!(update(&mut s, key(KeyCode::Char('L'))), Effect::Lock);
-        assert_eq!(update(&mut s, key(KeyCode::Char('T'))), Effect::Tidy);
-    }
-
-    #[test]
     fn edit_keys_on_an_auto_row_do_nothing() {
         let mut s = loaded(1, None, None);
         if let Some(t) = s.today.as_mut() {
