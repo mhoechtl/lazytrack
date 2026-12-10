@@ -267,11 +267,14 @@ impl Matcher {
             .min()
     }
 
-    /// Whether a Blocked or Hobby (`non_work`) rule hits this window: it masks the
-    /// foreground (spec S3).
+    /// The Blocked or Hobby (`non_work`) rule hitting this window, lowest id: it masks
+    /// the foreground (spec S3).
     #[must_use]
-    pub fn non_work_window(&self, s: &WindowSubject<'_>) -> bool {
-        self.matching_window(s, true).any(|r| r.non_work)
+    pub fn non_work_window(&self, s: &WindowSubject<'_>) -> Option<i64> {
+        self.matching_window(s, true)
+            .filter(|r| r.non_work)
+            .map(|r| r.id)
+            .min()
     }
 
     /// The topic rule for `s`: longest pattern, then most recently confirmed, then
@@ -315,6 +318,14 @@ impl Matcher {
         self.rules
             .iter()
             .any(|(r, _, _)| r.id == rule_id && r.non_work)
+    }
+
+    /// Whether rule `rule_id` is a fallback rule (spec S2).
+    #[must_use]
+    pub fn is_fallback(&self, rule_id: i64) -> bool {
+        self.rules
+            .iter()
+            .any(|(r, _, _)| r.id == rule_id && r.fallback)
     }
 
     /// Active topic of one redact rule; `None` for any other rule, so a stale id
@@ -779,6 +790,11 @@ mod tests {
         assert!(m.is_non_work(4));
         assert!(!m.is_non_work(5));
         assert!(!m.is_non_work(6));
+        let mut fb = rule(8, RuleKind::App, "slack", Some(1));
+        fb.fallback = true;
+        let m = matcher(vec![fb], &[1]);
+        assert!(m.is_fallback(8));
+        assert!(!m.is_fallback(9));
     }
 
     fn doc(id: Option<i64>, kind: &str, pattern: &str) -> RuleDoc {
@@ -1032,8 +1048,11 @@ mod tests {
             None,
             "workspace is not private"
         );
-        assert!(m.non_work_window(&win("webapp", "v", Some("youtube.com"))));
-        assert!(!m.non_work_window(&win("kitty", "v", None)));
+        assert!(
+            m.non_work_window(&win("webapp", "v", Some("youtube.com")))
+                .is_some()
+        );
+        assert_eq!(m.non_work_window(&win("kitty", "v", None)), None);
     }
 
     #[test]

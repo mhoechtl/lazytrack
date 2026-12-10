@@ -1,6 +1,6 @@
 //! The only code touching `rules`.
 
-use rusqlite::{Connection, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use super::model::{Rule, RuleKind};
 use crate::core::error::Result;
@@ -156,6 +156,36 @@ pub fn record_hits(conn: &Connection, ids: &[i64], now_ms: i64) -> Result<()> {
         conn.prepare("UPDATE rules SET hits = hits + 1, last_hit_ts = ?2 WHERE id = ?1")?;
     for id in ids {
         st.execute(params![id, now_ms])?;
+    }
+    Ok(())
+}
+
+/// Count window hits idempotently: per `(rule id, interval end ms)`, only ends after the
+/// rule's `last_hit_ts` count, and `last_hit_ts` moves to the latest end. Rebuilding
+/// the same focus data again adds nothing.
+pub fn record_window_hits(conn: &Connection, hits: &[(i64, i64)]) -> Result<()> {
+    let mut ids: Vec<i64> = hits.iter().map(|h| h.0).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    for id in ids {
+        let last: Option<i64> = conn
+            .query_row("SELECT last_hit_ts FROM rules WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .flatten();
+        let fresh: Vec<i64> = hits
+            .iter()
+            .filter(|h| h.0 == id && last.is_none_or(|l| h.1 > l))
+            .map(|h| h.1)
+            .collect();
+        let Some(&max) = fresh.iter().max() else {
+            continue;
+        };
+        conn.execute(
+            "UPDATE rules SET hits = hits + ?2, last_hit_ts = ?3 WHERE id = ?1",
+            params![id, i64::try_from(fresh.len()).unwrap_or(i64::MAX), max],
+        )?;
     }
     Ok(())
 }

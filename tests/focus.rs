@@ -261,3 +261,72 @@ fn idle_under_30_min_keeps_timer() {
     let rows = allocs(&c);
     assert_eq!(secs_in(&rows, NINE, NINE + 180 * MIN, |r| !r.4), 180 * 60);
 }
+
+fn hits(c: &Ctx, pattern: &str) -> i64 {
+    c.db.conn()
+        .query_row(
+            "SELECT hits FROM rules WHERE pattern = ?1",
+            [pattern],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+/// A Blocked/Hobby window claims nothing but still counts as a hit of its rule.
+#[test]
+fn non_work_window_hit_is_recorded() {
+    let mut c = ctx(NINE);
+    rule(&c, "app", "steam", None, false, true);
+    window(&c, NINE, NINE + 10 * MIN, "steam");
+    refresh(&mut c, NINE + 60 * MIN);
+    assert_eq!(hits(&c, "steam"), 1);
+}
+
+/// Rebuilding the same day again counts no new hits.
+#[test]
+fn refresh_twice_keeps_window_hits() {
+    let mut c = ctx(NINE);
+    let acme = topic(&c, "acme");
+    rule(&c, "app", "code", Some(acme), false, false);
+    window(&c, NINE, NINE + 10 * MIN, "code");
+    window(&c, NINE + 10 * MIN, NINE + 20 * MIN, "slack");
+    window(&c, NINE + 20 * MIN, NINE + 30 * MIN, "code");
+    refresh(&mut c, NINE + 60 * MIN);
+    assert_eq!(hits(&c, "code"), 2);
+    refresh(&mut c, NINE + 61 * MIN);
+    assert_eq!(hits(&c, "code"), 2);
+    window(&c, NINE + 30 * MIN, NINE + 40 * MIN, "slack");
+    window(&c, NINE + 40 * MIN, NINE + 50 * MIN, "code");
+    refresh(&mut c, NINE + 62 * MIN);
+    assert_eq!(hits(&c, "code"), 3);
+}
+
+/// A redacted window placed by a fallback redact rule claims as a fallback.
+#[test]
+fn redacted_window_keeps_rule_fallback() {
+    let mut c = ctx(NINE);
+    let acme = topic(&c, "acme");
+    c.db.conn()
+        .execute(
+            "INSERT INTO rules(kind, pattern, topic_id, redact, fallback, created_at_ts, \
+               confirmed_at_ts) VALUES ('app', 'keepass', ?1, 1, 1, 0, 0)",
+            [acme],
+        )
+        .unwrap();
+    let id = c.db.conn().last_insert_rowid();
+    c.db.conn()
+        .execute(
+            "INSERT INTO events(ts, utc_offset, boot_id, duration_ms, source, kind, data_json, \
+               text_state, redact_rule_id, dedup, ext_id) VALUES (?1, 0, 'b', ?2, \
+               'sensor:hyprland', 'window', '{}', 1, ?3, 1, 'r')",
+            params![NINE, 10 * MIN, id],
+        )
+        .unwrap();
+    refresh(&mut c, NINE + 60 * MIN);
+    let rows = allocs(&c);
+    assert_eq!(secs_in(&rows, NINE, NINE + 10 * MIN, |_| true), 10 * 60);
+    assert!(
+        rows.iter()
+            .all(|r| r.2 == Some(acme) && r.5 == format!("fallback:{id}"))
+    );
+}

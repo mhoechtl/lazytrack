@@ -363,8 +363,8 @@ struct Focus {
     candidates: Vec<Assembled>,
     /// Windows a Blocked or Hobby rule hits: masks, never candidates.
     non_work: Vec<(Instant, Instant)>,
-    /// Rules that placed a window.
-    hits: Vec<i64>,
+    /// `(rule id, interval end ms)` of every rule that placed or masked a window.
+    hits: Vec<(i64, i64)>,
 }
 
 /// Resolve each focus interval: non-work windows become mask spans, the rest a
@@ -386,18 +386,27 @@ fn focus(m: &Matcher, intervals: &[sensors::FocusInterval]) -> Focus {
             domain: f.domain.as_deref(),
             workspace: f.workspace.as_deref(),
         };
+        let end_ms = f.end.utc.as_millisecond();
         let non_work = match f.redact_rule_id {
-            Some(id) => m.is_non_work(id),
+            Some(id) => m.is_non_work(id).then_some(id),
             None => m.non_work_window(&s),
         };
-        if non_work {
+        if let Some(id) = non_work {
             out.non_work.push(span);
+            out.hits.push((id, end_ms));
             continue;
         }
         let redact_hit = f
             .redact_rule_id
             .and_then(|id| Some((id, m.topic_of(id)?)))
-            .map(|(id, t)| (FgSource::Rule(id), Some(t)));
+            .map(|(id, t)| {
+                let src = if m.is_fallback(id) {
+                    FgSource::Fallback(id)
+                } else {
+                    FgSource::Rule(id)
+                };
+                (src, Some(t))
+            });
         let hit = redact_hit.or_else(|| {
             m.resolve_window(&s).map(|h| {
                 let src = if h.fallback {
@@ -410,7 +419,7 @@ fn focus(m: &Matcher, intervals: &[sensors::FocusInterval]) -> Focus {
         });
         let (source, topic) = hit.unwrap_or((FgSource::Unsorted, None));
         if let Some(id) = source.id() {
-            out.hits.push(id);
+            out.hits.push((id, end_ms));
         }
         out.candidates.push(Assembled {
             c: FgCandidate {
@@ -462,6 +471,10 @@ fn auto_candidates(
     let plain: Vec<attribution::FgCandidate> = f.candidates.iter().map(|a| a.c).collect();
     let layered = attribution::logic::sandwich(&plain, attribution::logic::SANDWICH_MAX_S);
     for (a, c) in f.candidates.iter_mut().zip(layered) {
+        debug_assert!(
+            a.c.start == c.start && a.c.end == c.end,
+            "sandwich reordered candidates"
+        );
         a.c = c;
     }
     Ok(f)
@@ -494,12 +507,12 @@ pub fn attribution_inputs(
     Ok(inputs_and_hits(ctx, from, to)?.0)
 }
 
-/// [`attribution_inputs`] plus the ids of the window rules that placed focus.
+/// [`attribution_inputs`] plus `(rule id, interval end ms)` of window rule hits.
 fn inputs_and_hits(
     ctx: &Ctx,
     from: jiff::Timestamp,
     to: jiff::Timestamp,
-) -> std::result::Result<(attribution::Inputs, Vec<i64>), review::Error> {
+) -> std::result::Result<(attribution::Inputs, Vec<(i64, i64)>), review::Error> {
     let mut input = attribution::Inputs::default();
     let mut timer = Vec::new();
     for s in review::service::spans(ctx)? {
@@ -569,14 +582,11 @@ fn inputs_and_hits(
             order: (o.batch, o.id),
         });
     }
-    let mut hits = auto.hits;
-    hits.sort_unstable();
-    hits.dedup();
-    Ok((input, hits))
+    Ok((input, auto.hits))
 }
 
 /// Rebuild attribution for `days`. No day can be approved yet, so all are rebuilt.
-/// Window rules that placed focus in the window get a hit.
+/// Window rules that placed or masked focus get a hit, once per interval.
 pub fn refresh(ctx: &mut Ctx, days: &[Day]) -> std::result::Result<(), review::Error> {
     let Some((from, to)) = day_window(ctx, days)? else {
         return Ok(());
@@ -588,8 +598,7 @@ pub fn refresh(ctx: &mut Ctx, days: &[Day]) -> std::result::Result<(), review::E
     };
     let cutoff = ctx.config.day_cutoff;
     attribution::service::rebuild(ctx.db.conn_mut(), days, &input, w, cutoff, &|_| false)?;
-    let now = ctx.clock.now().utc.as_millisecond();
-    matching::service::record_hits(ctx.db.conn(), &hits, now)?;
+    matching::service::record_window_hits(ctx.db.conn(), &hits)?;
     Ok(())
 }
 

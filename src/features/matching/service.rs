@@ -201,6 +201,12 @@ pub fn move_topic(conn: &Connection, from: i64, to: i64) -> Result<()> {
     store::move_topic(conn, from, to)
 }
 
+/// Count window hits `(rule id, interval end ms)` once each, however often the same
+/// focus data is rebuilt.
+pub fn record_window_hits(conn: &Connection, hits: &[(i64, i64)]) -> Result<()> {
+    store::record_window_hits(conn, hits)
+}
+
 /// Count a match for each rule id and stamp it.
 pub fn record_hits(conn: &Connection, ids: &[i64], now_ms: i64) -> Result<()> {
     store::record_hits(conn, ids, now_ms)
