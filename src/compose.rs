@@ -4280,12 +4280,83 @@ mod tidy_tests {
         let mut ctx = ctx_at(T);
         timer(&mut ctx, "a", 0, 60, T + 3 * DAY);
         tidy::service::lock(&mut ctx, day(), &gather).unwrap();
-        assert!(review::service::undo(&mut ctx).unwrap());
+        assert!(review::service::undo(&mut ctx).unwrap().is_some());
         assert!(!tidy::service::is_locked(&ctx, day()).unwrap());
         let b = tracking::service::ensure_topic(&mut ctx, "b").unwrap();
         review::service::set_slot(&mut ctx, at(T), at(T + 60 * MIN), Slot::Topic(b.id)).unwrap();
         refresh(&mut ctx, &[day()]).unwrap();
         assert_eq!(block_view(&ctx), vec![(Some(b.id.0), false, 3600)]);
+    }
+
+    #[test]
+    fn unlock_keeps_later_edits() {
+        let mut ctx = ctx_at(T);
+        timer(&mut ctx, "a", 0, 60, T + 3 * DAY);
+        tidy::service::lock(&mut ctx, day(), &gather).unwrap();
+        let b = tracking::service::ensure_topic(&mut ctx, "b").unwrap();
+        let later = T + 3 * DAY - 120 * MIN;
+        review::service::set_slot(&mut ctx, at(later), at(later + 10 * MIN), Slot::Topic(b.id))
+            .unwrap();
+        let batches = count(&ctx, "SELECT COUNT(*) FROM batches");
+        assert!(tidy::service::unlock(&mut ctx, day()).unwrap());
+        assert!(!tidy::service::is_locked(&ctx, day()).unwrap());
+        assert_eq!(count(&ctx, "SELECT COUNT(*) FROM batches"), batches - 1);
+        assert_eq!(count(&ctx, "SELECT COUNT(*) FROM overrides"), 1);
+        assert!(!tidy::service::unlock(&mut ctx, day()).unwrap());
+    }
+
+    #[test]
+    fn unlock_refused_after_expiry() {
+        let mut ctx = ctx_at(T);
+        timer(&mut ctx, "a", 0, 60, T + 3 * DAY);
+        tidy::service::lock(&mut ctx, day(), &gather).unwrap();
+        retention::mark_expired(ctx.db.conn(), day(), at(T + 3 * DAY).utc).unwrap();
+        assert!(matches!(
+            tidy::service::unlock(&mut ctx, day()),
+            Err(tidy::Error::UndoBlocked)
+        ));
+        assert!(tidy::service::is_locked(&ctx, day()).unwrap());
+    }
+
+    #[test]
+    fn undo_names_the_unlock() {
+        let mut ctx = ctx_at(T);
+        timer(&mut ctx, "a", 0, 60, T + 3 * DAY);
+        tidy::service::lock(&mut ctx, day(), &gather).unwrap();
+        assert_eq!(
+            review::service::undo(&mut ctx).unwrap(),
+            Some(review::Undone::Unlocked(day()))
+        );
+        assert_eq!(review::service::undo(&mut ctx).unwrap(), None);
+    }
+
+    #[test]
+    fn undo_hint_after_stop_removes_it() {
+        let mut ctx = ctx_at(T);
+        tracking::service::start(&mut ctx, Some("a")).unwrap();
+        set_now(&mut ctx, T + 5 * MIN);
+        review::service::hint(&mut ctx, "b", Some("pr")).unwrap();
+        set_now(&mut ctx, T + 10 * MIN);
+        tracking::service::stop(&mut ctx).unwrap();
+        assert_eq!(
+            review::service::undo(&mut ctx).unwrap(),
+            Some(review::Undone::Hint)
+        );
+        assert_eq!(
+            count(
+                &ctx,
+                "SELECT COUNT(*) FROM manual_events WHERE kind = 'hint'"
+            ),
+            0
+        );
+        assert_eq!(count(&ctx, "SELECT COUNT(*) FROM notes"), 0);
+        assert_eq!(
+            count(
+                &ctx,
+                "SELECT COUNT(*) FROM manual_events WHERE kind = 'stop'"
+            ),
+            1
+        );
     }
 
     #[test]
@@ -4345,7 +4416,7 @@ mod tidy_tests {
         let t = tidy::service::preview(&mut ctx, day(), &gather).unwrap();
         assert_eq!(gaps(&t), 0);
         assert_eq!(t.topics[0].exact_seconds, 90 * 60);
-        assert!(review::service::undo(&mut ctx).unwrap());
+        assert!(review::service::undo(&mut ctx).unwrap().is_some());
         let t = tidy::service::preview(&mut ctx, day(), &gather).unwrap();
         assert_eq!(gaps(&t), 1);
     }
@@ -4427,7 +4498,7 @@ mod tidy_tests {
         let t = tidy::service::preview(&mut ctx, day(), &gather).unwrap();
         assert_eq!(t.topics[0].exact_seconds, 30 * 60);
         assert_eq!(t.agent_only_seconds, 0);
-        assert!(review::service::undo(&mut ctx).unwrap());
+        assert!(review::service::undo(&mut ctx).unwrap().is_some());
         let t = tidy::service::preview(&mut ctx, day(), &gather).unwrap();
         assert_eq!(t.topics[0].exact_seconds, 40 * 60);
     }

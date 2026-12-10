@@ -3,10 +3,11 @@
 use rusqlite::Connection;
 
 use super::logic::{apply_overrides, closed, join_at};
-use super::model::{Action, Error, Span};
+use super::model::{Action, Error, Span, Undone};
 use super::store;
 use crate::core::ctx::Ctx;
-use crate::core::time::Instant;
+use crate::core::time::{Day, Instant};
+use crate::features::retention;
 use crate::features::tracking::{self, Slot, TopicId};
 
 /// Timer intervals up to now with every override applied, oldest first.
@@ -273,7 +274,6 @@ pub fn insert(ctx: &mut Ctx, start: Instant, end: Instant, name: &str) -> Result
     Ok(())
 }
 
-/// Remove the newest edit. `false` when there is nothing to undo.
 /// Set a context hint (TUI `h`, `lazytrack hint`) as its own undo batch.
 pub fn hint(
     ctx: &mut Ctx,
@@ -304,12 +304,52 @@ pub fn end_hint(
     Ok(t)
 }
 
-pub fn undo(ctx: &mut Ctx) -> Result<bool, Error> {
+/// Remove the newest edit and say what it was. `None` when there is nothing to undo.
+pub fn undo(ctx: &mut Ctx) -> Result<Option<Undone>, Error> {
     let tx = ctx.db.conn_mut().transaction()?;
     let Some(latest) = store::latest_batch(&tx)? else {
+        return Ok(None);
+    };
+    let undone = delete_in(&tx, latest)?;
+    tx.commit()?;
+    Ok(Some(undone))
+}
+
+/// Unlock `day` alone: delete only its lock batch, newer edits stay. `false` when the
+/// day is not locked; [`Error::UndoBlocked`] after its raw text expired.
+pub fn unlock(ctx: &mut Ctx, day: Day) -> Result<bool, Error> {
+    let tx = ctx.db.conn_mut().transaction()?;
+    let Some(batch) = retention::lock_batch(&tx, day).map_err(retention_err)? else {
         return Ok(false);
     };
-    match store::delete_batch(&tx, latest) {
+    delete_in(&tx, batch)?;
+    tx.commit()?;
+    Ok(true)
+}
+
+fn retention_err(e: retention::Error) -> Error {
+    match e {
+        retention::Error::Core(e) => Error::Core(e),
+        // Only `lock` returns `Locked`; reading never does.
+        retention::Error::Locked => Error::UndoBlocked,
+    }
+}
+
+/// Delete `batch` inside `tx` and say what it held.
+fn delete_in(tx: &Connection, batch: i64) -> Result<Undone, Error> {
+    let undone = if let Some(day) = retention::day_of_batch(tx, batch).map_err(retention_err)? {
+        Undone::Unlocked(day)
+    } else {
+        let kinds = store::batch_kinds(tx, batch)?;
+        if kinds.iter().any(|k| k == "hint") {
+            Undone::Hint
+        } else if kinds.iter().any(|k| k == "hint_end") {
+            Undone::HintEnd
+        } else {
+            Undone::Edit
+        }
+    };
+    match store::delete_batch(tx, batch) {
         Ok(_) => {}
         // The `days` trigger refuses to delete the batch of an expired lock; the
         // dropped transaction rolls back everything `delete_batch` did before.
@@ -321,8 +361,7 @@ pub fn undo(ctx: &mut Ctx) -> Result<bool, Error> {
         }
         Err(e) => return Err(e.into()),
     }
-    tx.commit()?;
-    Ok(true)
+    Ok(undone)
 }
 
 /// Record a sort answer (inside the caller's transaction). A rule answer passes its
@@ -428,7 +467,7 @@ mod tests {
         let mut ctx = ctx_at(12 * H);
         hint(&mut ctx, "acme", Some("review")).unwrap();
         assert_eq!(count(&ctx, "SELECT COUNT(*) FROM notes"), 1);
-        assert!(undo(&mut ctx).unwrap());
+        assert!(undo(&mut ctx).unwrap().is_some());
         assert_eq!(count(&ctx, "SELECT COUNT(*) FROM notes"), 0);
         assert_eq!(count(&ctx, "SELECT COUNT(*) FROM manual_events"), 0);
     }
@@ -458,7 +497,7 @@ mod tests {
             all.iter()
                 .all(|o| o.batch == batch && o.action == Action::DropAgent)
         );
-        assert!(undo(&mut ctx).unwrap());
+        assert!(undo(&mut ctx).unwrap().is_some());
         assert_eq!(overrides(&ctx).unwrap().len(), 0);
     }
 
@@ -471,7 +510,7 @@ mod tests {
         let before = spans(&ctx).unwrap();
         edit(&mut ctx, &before[0], at(9 * H + H / 2), at(10 * H)).unwrap();
         assert_eq!(ms(&spans(&ctx).unwrap()), vec![(9 * H + H / 2, 10 * H)]);
-        assert!(undo(&mut ctx).unwrap());
+        assert!(undo(&mut ctx).unwrap().is_some());
         assert_eq!(spans(&ctx).unwrap(), before);
     }
 
@@ -485,11 +524,11 @@ mod tests {
         edit(&mut ctx, &before[0], at(9 * H + H / 2), at(11 * H)).unwrap();
         let once = spans(&ctx).unwrap();
         edit(&mut ctx, &once[0], at(10 * H), at(11 * H)).unwrap();
-        assert!(undo(&mut ctx).unwrap());
+        assert!(undo(&mut ctx).unwrap().is_some());
         assert_eq!(spans(&ctx).unwrap(), once);
-        assert!(undo(&mut ctx).unwrap());
+        assert!(undo(&mut ctx).unwrap().is_some());
         assert_eq!(spans(&ctx).unwrap(), before);
-        assert!(!undo(&mut ctx).unwrap());
+        assert!(undo(&mut ctx).unwrap().is_none());
     }
 
     #[test]
@@ -617,7 +656,7 @@ mod tests {
         set_now(&mut ctx, 11 * H);
         stop_at(&mut ctx, at(9 * H + 30 * MIN)).unwrap();
         assert_eq!(rows(&ctx), vec![("a".into(), 9 * H, 9 * H + 30 * MIN)]);
-        assert!(undo(&mut ctx).unwrap());
+        assert!(undo(&mut ctx).unwrap().is_some());
         assert_eq!(running_name(&ctx).as_deref(), Some("a"));
     }
 
@@ -652,7 +691,7 @@ mod tests {
         start_at(&mut ctx, Some("a"), at(9 * H + 30 * MIN)).unwrap();
         set_now(&mut ctx, 12 * H + 30 * MIN);
         tracking::service::stop(&mut ctx).unwrap();
-        assert!(undo(&mut ctx).unwrap());
+        assert!(undo(&mut ctx).unwrap().is_some());
         assert_eq!(
             rows(&ctx),
             vec![("a".into(), 10 * H + 30 * MIN, 12 * H + 30 * MIN)]
@@ -679,10 +718,10 @@ mod tests {
                 ("beta".into(), 10 * H + 30 * MIN, 11 * H),
             ]
         );
-        assert!(undo(&mut ctx).unwrap());
+        assert!(undo(&mut ctx).unwrap().is_some());
         assert_eq!(running_name(&ctx).as_deref(), Some("acme"));
         assert_eq!(rows(&ctx), vec![("acme".into(), 10 * H, 11 * H)]);
-        assert!(!undo(&mut ctx).unwrap());
+        assert!(undo(&mut ctx).unwrap().is_none());
     }
 
     #[test]
@@ -727,7 +766,7 @@ mod tests {
         tracking::service::start(&mut ctx, Some("acme")).unwrap();
         set_now(&mut ctx, 10 * H);
         start_at(&mut ctx, Some("acme"), at(10 * H)).unwrap();
-        assert!(!undo(&mut ctx).unwrap());
+        assert!(undo(&mut ctx).unwrap().is_none());
     }
 
     fn ins(ctx: &mut Ctx, s: i64, e: i64, name: &str) {
@@ -741,7 +780,7 @@ mod tests {
         set_now(&mut ctx, 10 * H);
         ins(&mut ctx, 9 * H + 30 * MIN, 10 * H, "beta");
         assert_eq!(running_name(&ctx).as_deref(), Some("beta"));
-        assert!(undo(&mut ctx).unwrap());
+        assert!(undo(&mut ctx).unwrap().is_some());
         assert_eq!(running_name(&ctx).as_deref(), Some("acme"));
         assert_eq!(rows(&ctx), vec![("acme".into(), 9 * H, 10 * H)]);
     }
@@ -767,7 +806,7 @@ mod tests {
                 ("acme".into(), 11 * H, 12 * H),
             ]
         );
-        assert!(undo(&mut ctx).unwrap());
+        assert!(undo(&mut ctx).unwrap().is_some());
         assert_eq!(rows(&ctx), before);
     }
 
@@ -813,6 +852,6 @@ mod tests {
     #[test]
     fn undo_empty_is_none() {
         let mut ctx = ctx_at(0);
-        assert!(!undo(&mut ctx).unwrap());
+        assert!(undo(&mut ctx).unwrap().is_none());
     }
 }

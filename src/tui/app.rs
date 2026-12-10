@@ -397,6 +397,7 @@ fn run_week_effect(ctx: &mut Ctx, app: &mut App, effect: report::view::Effect) {
         E::None => return,
         E::Tidy(day) => return open_tidy(ctx, app, day),
         E::Lock(day) => lock_day(ctx, day),
+        E::Unlock(day) => unlock_day(ctx, day),
         E::Undo => undo_line(ctx),
     };
     reload(ctx, app);
@@ -405,7 +406,20 @@ fn run_week_effect(ctx: &mut Ctx, app: &mut App, effect: report::view::Effect) {
 
 fn undo_line(ctx: &mut Ctx) -> Result<String, String> {
     review::service::undo(ctx)
-        .map(|done| if done { "undone" } else { "nothing to undo" }.to_owned())
+        .map(|done| done.map_or_else(|| "nothing to undo".to_owned(), |u| u.to_string()))
+        .map_err(|e| e.to_string())
+}
+
+/// Unlock `day` alone (`u` on a locked day in Week or the overlay); the line to show.
+fn unlock_day(ctx: &mut Ctx, day: Day) -> Result<String, String> {
+    tidy::service::unlock(ctx, day)
+        .map(|done| {
+            if done {
+                review::Undone::Unlocked(day).to_string()
+            } else {
+                "nothing to undo".to_owned()
+            }
+        })
         .map_err(|e| e.to_string())
 }
 
@@ -431,6 +445,7 @@ fn run_tidy_effect(ctx: &mut Ctx, app: &mut App, effect: tidy_view::Effect) {
             return;
         }
         E::Lock(d) => lock_day(ctx, d),
+        E::Undo if st.locked => unlock_day(ctx, day),
         E::Undo => undo_line(ctx),
         E::FillGap { row: i, with } => match row(i) {
             None => Err("that row changed; try again".to_owned()),
@@ -912,11 +927,7 @@ fn edit_effect(ctx: &mut Ctx, effect: Effect) -> Result<String, String> {
     let now = ctx.clock.now();
     let err = |e: &dyn std::fmt::Display| e.to_string();
     match effect {
-        Effect::Undo => Ok(if review::service::undo(ctx).map_err(|e| err(&e))? {
-            "undone".to_owned()
-        } else {
-            "nothing to undo".to_owned()
-        }),
+        Effect::Undo => undo_line(ctx),
         Effect::Reassign { start, topic } => {
             let (span, _) = span_at(ctx, start)?;
             let slot = match topic {

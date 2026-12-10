@@ -37,6 +37,8 @@ pub enum Effect {
     None,
     Tidy(Day),
     Lock(Day),
+    /// `u` on a locked day: unlock that day alone.
+    Unlock(Day),
     Undo,
 }
 
@@ -73,7 +75,10 @@ pub fn update(state: &mut State, msg: Msg) -> Effect {
                 }
                 KeyCode::Char('T') => state.selected_day().map_or(Effect::None, Effect::Tidy),
                 KeyCode::Char('L') => state.selected_day().map_or(Effect::None, Effect::Lock),
-                KeyCode::Char('u') => Effect::Undo,
+                KeyCode::Char('u') => match state.selected_day() {
+                    Some(d) if state.locked.get(i).copied().unwrap_or(false) => Effect::Unlock(d),
+                    _ => Effect::Undo,
+                },
                 _ => Effect::None,
             }
         }
@@ -214,5 +219,16 @@ mod tests {
         update(&mut s, key('l'));
         update(&mut s, key('l'));
         assert_eq!(s.selected, Some(2), "stops at the last day");
+    }
+
+    #[test]
+    fn u_on_a_locked_day_unlocks_only_it() {
+        let mut s = State::default();
+        update(&mut s, Msg::Loaded(vec![day(0, &[]), day(1, &[])]));
+        s.locked = vec![false, true];
+        s.selected = Some(0);
+        assert_eq!(update(&mut s, key('u')), Effect::Undo);
+        s.selected = Some(1);
+        assert_eq!(update(&mut s, key('u')), Effect::Unlock(day(1, &[]).day));
     }
 }

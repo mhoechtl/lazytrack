@@ -86,6 +86,12 @@ pub fn lock(
     Ok((tidied, note))
 }
 
+/// Unlock `day` alone (`u` on a locked day in Week or the overlay): later edits stay.
+/// `false` when it is not locked; [`Error::UndoBlocked`] once its raw text expired.
+pub fn unlock(ctx: &mut Ctx, day: Day) -> Result<bool, Error> {
+    Ok(review::service::unlock(ctx, day)?)
+}
+
 /// Whether `day` is locked.
 pub fn is_locked(ctx: &Ctx, day: Day) -> Result<bool, Error> {
     Ok(retention::is_locked(ctx.db.conn(), day)?)

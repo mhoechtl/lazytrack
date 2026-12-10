@@ -109,37 +109,47 @@ pub fn move_topic(conn: &Connection, from: TopicId, to: TopicId) -> Result<()> {
 /// Delete one batch: its rows in every table that carries `batch_id`, then the batch.
 /// When a later timer event exists (the timer moved on since), the batch's timer
 /// events stay and lose their batch: only the overrides go, so no tracked time is lost
-/// (D26). Returns how many rows went.
+/// (D26). Hint events never move the timer: they always go, and a later hint does not
+/// count as the timer moving on. Returns how many rows went.
 pub fn delete_batch(conn: &Connection, batch: i64) -> Result<usize> {
+    // A hint's note goes with it; the event references it, so it is deleted after.
+    let mut st = conn
+        .prepare("SELECT note_id FROM manual_events WHERE batch_id = ?1 AND note_id IS NOT NULL")?;
+    let notes = st
+        .query_map([batch], |r| r.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<i64>>>()?;
+    let mut events = conn.execute(
+        "DELETE FROM manual_events WHERE batch_id = ?1 AND kind IN ('hint', 'hint_end')",
+        [batch],
+    )?;
+    for id in notes {
+        conn.execute("DELETE FROM notes WHERE id = ?1", [id])?;
+    }
     let moved_on: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM manual_events WHERE id > \
-         (SELECT MAX(id) FROM manual_events WHERE batch_id = ?1))",
+        "SELECT EXISTS(SELECT 1 FROM manual_events WHERE kind NOT IN ('hint', 'hint_end') \
+         AND id > (SELECT MAX(id) FROM manual_events WHERE batch_id = ?1))",
         [batch],
         |r| r.get(0),
     )?;
-    let events = if moved_on {
+    if moved_on {
         conn.execute(
             "UPDATE manual_events SET batch_id = NULL WHERE batch_id = ?1",
             [batch],
         )?;
-        0
     } else {
-        // A hint's note goes with it; the event references it, so it is deleted after.
-        let mut st = conn.prepare(
-            "SELECT note_id FROM manual_events WHERE batch_id = ?1 AND note_id IS NOT NULL",
-        )?;
-        let notes = st
-            .query_map([batch], |r| r.get::<_, i64>(0))?
-            .collect::<rusqlite::Result<Vec<i64>>>()?;
-        let n = conn.execute("DELETE FROM manual_events WHERE batch_id = ?1", [batch])?;
-        for id in notes {
-            conn.execute("DELETE FROM notes WHERE id = ?1", [id])?;
-        }
-        n
-    };
+        events += conn.execute("DELETE FROM manual_events WHERE batch_id = ?1", [batch])?;
+    }
     let n = conn.execute("DELETE FROM overrides WHERE batch_id = ?1", [batch])? + events;
     conn.execute("DELETE FROM batches WHERE id = ?1", [batch])?;
     Ok(n)
+}
+
+/// The timer event kinds stored in `batch`.
+pub fn batch_kinds(conn: &Connection, batch: i64) -> Result<Vec<String>> {
+    let mut st = conn.prepare("SELECT kind FROM manual_events WHERE batch_id = ?1")?;
+    Ok(st
+        .query_map([batch], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
 /// The newest batch, if any.

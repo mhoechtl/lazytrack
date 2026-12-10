@@ -10,5 +10,6 @@ pub use logic::{SENSOR_KEEP, deletable, retention_cutoff, rows_of_day, strip_sen
 pub use model::{Error, Result};
 pub use service::{CHECKPOINT_TRIES, checkpoint, expire_events, prune_sensor_files};
 pub use store::{
-    due_days, expired_days, is_expired, is_locked, lock, locked, locked_days, mark_expired,
+    day_of_batch, due_days, expired_days, is_expired, is_locked, lock, lock_batch, locked,
+    locked_days, mark_expired,
 };
