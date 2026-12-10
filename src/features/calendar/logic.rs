@@ -39,10 +39,12 @@ impl fmt::Display for UrlError {
 
 impl std::error::Error for UrlError {}
 
-/// Splits `scheme://rest`; `None` when the input has no URL scheme (a file path).
+/// Splits `scheme:rest` when the input starts like a URL (`^[A-Za-z][A-Za-z0-9+.-]+:`);
+/// `None` means a file path. A one-letter scheme stays a path (`C:/x`).
 fn split_scheme(input: &str) -> Option<(&str, &str)> {
-    let (scheme, rest) = input.split_once("://")?;
-    let valid = scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+    let (scheme, rest) = input.split_once(':')?;
+    let valid = scheme.len() >= 2
+        && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
         && scheme
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
@@ -63,12 +65,37 @@ fn strip_userinfo(authority: &str) -> (&str, bool) {
     }
 }
 
-/// The host of an authority (no userinfo), without port or IPv6 brackets.
-fn host_of(hostport: &str) -> &str {
-    if let Some(inner) = hostport.strip_prefix('[') {
-        return inner.split(']').next().unwrap_or_default();
+/// Host (IPv6 without brackets) and port of an authority without userinfo.
+/// `None` when the port is not empty or all digits, or text follows `]`.
+fn host_port(hostport: &str) -> Option<(&str, &str)> {
+    let (host, port) = if let Some(inner) = hostport.strip_prefix('[') {
+        let (host, after) = inner.split_once(']')?;
+        let port = if after.is_empty() {
+            ""
+        } else {
+            after.strip_prefix(':')?
+        };
+        (host, port)
+    } else {
+        hostport.split_once(':').unwrap_or((hostport, ""))
+    };
+    port.chars()
+        .all(|c| c.is_ascii_digit())
+        .then_some((host, port))
+}
+
+/// Shows a host and port: IPv6 in brackets, the port only when non-empty.
+fn join_host_port(host: &str, port: &str) -> String {
+    let host = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
+    if port.is_empty() {
+        host
+    } else {
+        format!("{host}:{port}")
     }
-    hostport.split(':').next().unwrap_or_default()
 }
 
 fn is_loopback(host: &str) -> bool {
@@ -82,6 +109,7 @@ pub fn normalize_url(input: &str) -> Result<(SourceKind, String, bool), UrlError
     let Some((scheme, rest)) = split_scheme(input) else {
         return Ok((SourceKind::File, input.to_owned(), false));
     };
+    let rest = rest.strip_prefix("//").ok_or(UrlError::Invalid)?;
     if input.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err(UrlError::Invalid);
     }
@@ -91,8 +119,11 @@ pub fn normalize_url(input: &str) -> Result<(SourceKind, String, bool), UrlError
         _ => return Err(UrlError::Scheme),
     };
     let (authority, tail) = split_authority(rest);
+    if authority.contains('\\') {
+        return Err(UrlError::Invalid);
+    }
     let (hostport, stripped) = strip_userinfo(authority);
-    let host = host_of(hostport);
+    let (host, _) = host_port(hostport).ok_or(UrlError::Invalid)?;
     if host.is_empty() {
         return Err(UrlError::Invalid);
     }
@@ -107,14 +138,28 @@ pub fn normalize_url(input: &str) -> Result<(SourceKind, String, bool), UrlError
 }
 
 /// A URL safe to show: scheme and host only, since feeds often carry a token in
-/// the path or query. A file path is returned as is.
+/// the path or query. A port is kept only when it is all digits. A file path is
+/// returned as is.
 pub fn redact_url(url: &str) -> String {
     let Some((scheme, rest)) = split_scheme(url) else {
         return url.to_owned();
     };
+    let scheme = scheme.to_ascii_lowercase();
+    let Some(rest) = rest.strip_prefix("//") else {
+        return format!("{scheme}:…");
+    };
     let (authority, _) = split_authority(rest);
     let (hostport, _) = strip_userinfo(authority);
-    format!("{}://{hostport}/…", scheme.to_ascii_lowercase())
+    let shown = if let Some((host, port)) = host_port(hostport) {
+        join_host_port(host, port)
+    } else {
+        let host = match hostport.strip_prefix('[') {
+            Some(inner) => inner.split(']').next().unwrap_or_default(),
+            None => hostport.split(':').next().unwrap_or_default(),
+        };
+        join_host_port(host, "")
+    };
+    format!("{scheme}://{shown}/…")
 }
 
 /// Quotes a value for curl's config file: inside double quotes, `\` and `"` are
@@ -137,16 +182,19 @@ fn quote(value: &str) -> String {
 }
 
 /// The config curl reads on stdin (`--config -`), so the URL never reaches argv.
-/// Adds conditional-GET headers for the stored validators.
+/// Adds conditional-GET headers for the stored validators; a validator holding a
+/// control character is omitted, not escaped. The URL has passed `normalize_url`,
+/// which refuses control characters; `quote` still escapes newlines as a backstop.
 pub fn curl_config(url: &str, etag: Option<&str>, lm: Option<&str>) -> String {
     let mut lines = vec![format!("url = {}", quote(url))];
-    if let Some(etag) = etag {
+    let clean = |v: &&str| !v.chars().any(char::is_control);
+    if let Some(etag) = etag.filter(clean) {
         lines.push(format!(
             "header = {}",
             quote(&format!("If-None-Match: {etag}"))
         ));
     }
-    if let Some(lm) = lm {
+    if let Some(lm) = lm.filter(clean) {
         lines.push(format!(
             "header = {}",
             quote(&format!("If-Modified-Since: {lm}"))
@@ -158,7 +206,9 @@ pub fn curl_config(url: &str, etag: Option<&str>, lm: Option<&str>) -> String {
 }
 
 /// `(ETag, Last-Modified)` from a curl `-D` dump. Only the last response block
-/// counts (earlier ones are redirects); header names match case-insensitively.
+/// counts (earlier ones are redirects); header names match case-insensitively. A
+/// value holding a control character is dropped. On a 304 the 304 block is the
+/// one read; the caller stores validators only after a 200.
 pub fn parse_headers(raw: &str) -> (Option<String>, Option<String>) {
     let normalized = raw.replace("\r\n", "\n");
     let last = normalized
@@ -173,7 +223,7 @@ pub fn parse_headers(raw: &str) -> (Option<String>, Option<String>) {
             continue;
         };
         let value = value.trim();
-        if value.is_empty() {
+        if value.is_empty() || value.chars().any(char::is_control) {
             continue;
         }
         if name.trim().eq_ignore_ascii_case("etag") {
@@ -187,7 +237,8 @@ pub fn parse_headers(raw: &str) -> (Option<String>, Option<String>) {
 
 /// Guesses the calendar owner's address: the one appearing (as ORGANIZER or
 /// ATTENDEE, once per event) in the most events, if it reaches
-/// `OWNER_DOMINANCE_PERMILLE` of them. Instances of one series count once.
+/// `OWNER_DOMINANCE_PERMILLE` of them. Instances of one series count once: the
+/// first occurrence seen per UID is the one whose addresses are counted.
 pub fn owner_email(occ: &[Occurrence]) -> Option<String> {
     let mut seen = HashSet::new();
     let mut counts: HashMap<&str, usize> = HashMap::new();
@@ -402,13 +453,87 @@ mod tests {
     #[test]
     fn curl_config_newline_cannot_inject() {
         let url = "https://h.example/a\"\noutput = \"/tmp/x\r\nurl = \"https://evil.example/";
-        let cfg = curl_config(url, Some("e\nproxy = \"x\""), None);
+        let cfg = curl_config(url, Some("e\nproxy = \"x\""), Some("Tue\r\nproxy = x"));
         let lines: Vec<_> = cfg.lines().collect();
-        assert_eq!(lines.len(), 2);
+        assert_eq!(lines.len(), 1, "headers with control chars are omitted");
         assert!(lines[0].starts_with("url = "));
-        assert!(lines[1].starts_with("header = "));
         assert!(!cfg.contains('\r'));
         assert_eq!(unquote(lines[0]), url);
+        let ok = curl_config(
+            "https://h.example/",
+            Some("\"v\""),
+            Some("Tue, 01 Dec 2026"),
+        );
+        for line in ok.lines().skip(1) {
+            let decoded = unquote(line);
+            assert!(!decoded.contains(['\r', '\n']), "{decoded:?}");
+        }
+        assert_eq!(ok.lines().count(), 3);
+    }
+
+    #[test]
+    fn parse_headers_drops_control_chars() {
+        let raw = "HTTP/1.1 200 OK\nETag: \"a\u{7}b\"\nLast-Modified: x\u{0}y\n\n";
+        assert_eq!(parse_headers(raw), (None, None));
+    }
+
+    #[test]
+    fn parse_headers_redirect_then_304() {
+        let raw = "HTTP/1.1 302 Found\r\nETag: \"r\"\r\n\r\nHTTP/1.1 304 Not Modified\r\nETag: \"n\"\r\n\r\n";
+        assert_eq!(parse_headers(raw), (Some("\"n\"".to_owned()), None));
+    }
+
+    #[test]
+    fn malformed_urls_invalid() {
+        for bad in [
+            "https:h.example/a",
+            "webcal:/h.example/a",
+            "http:localhost/a",
+            "https://[::1]x/a",
+            "https://[::1]:8x/a",
+            "https://h.example:8x/a",
+        ] {
+            assert_eq!(normalize_url(bad), Err(UrlError::Invalid), "{bad}");
+        }
+        assert_eq!(
+            normalize_url("C:/cal.ics"),
+            Ok((SourceKind::File, "C:/cal.ics".to_owned(), false))
+        );
+        assert!(normalize_url("https://[::1]:8443/a").is_ok());
+        assert!(normalize_url("https://[::1]/a").is_ok());
+    }
+
+    #[test]
+    fn hostile_userinfo() {
+        assert_eq!(
+            normalize_url("http://localhost@evil.example"),
+            Err(UrlError::PlainHttp)
+        );
+        assert_eq!(
+            normalize_url("http://127.0.0.1:80@evil.example"),
+            Err(UrlError::PlainHttp)
+        );
+        assert_eq!(
+            normalize_url("http://evil.example\\@localhost/"),
+            Err(UrlError::Invalid)
+        );
+        // `#` ends the authority: the request goes to localhost; the fragment is kept
+        // but never sent by curl.
+        assert_eq!(
+            normalize_url("http://localhost#@evil.example"),
+            Ok((
+                SourceKind::Url,
+                "http://localhost#@evil.example".to_owned(),
+                false
+            ))
+        );
+    }
+
+    #[test]
+    fn redact_hides_non_numeric_port() {
+        assert_eq!(redact_url("https://h.example:tok/x"), "https://h.example/…");
+        assert_eq!(redact_url("https://[::1]:tok/x"), "https://[::1]/…");
+        assert_eq!(redact_url("https://[::1]:8443/x"), "https://[::1]:8443/…");
     }
 
     #[test]
