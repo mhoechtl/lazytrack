@@ -136,9 +136,11 @@ pub fn instance_key(app: Option<&str>, domain: Option<&str>) -> Option<InstanceK
     })
 }
 
+/// `.` also matches a newline, so a title with an embedded newline cannot slip past.
 fn ci_regex(src: &str) -> Option<Regex> {
     RegexBuilder::new(src)
         .case_insensitive(true)
+        .dot_matches_new_line(true)
         .size_limit(REGEX_SIZE_LIMIT)
         .build()
         .ok()
@@ -159,6 +161,7 @@ pub fn compile(kind: RuleKind, pattern: &str, home: &str) -> Option<Regex> {
         RuleKind::Workspace => format!("^{}$", regex::escape(pattern)),
     };
     RegexBuilder::new(&src)
+        .dot_matches_new_line(true)
         .size_limit(REGEX_SIZE_LIMIT)
         .build()
         .ok()
@@ -667,6 +670,17 @@ mod tests {
 
     fn hit(m: &Matcher, s: &Subject<'_>) -> Option<i64> {
         m.resolve(s).map(|h| h.rule_id)
+    }
+
+    #[test]
+    fn title_regex_matches_across_a_newline() {
+        let re = compile(RuleKind::TitleRegex, "secret.*bank", "/h").unwrap();
+        assert!(re.is_match("secret\nbank"));
+        assert!(
+            compile_title("secret.*bank")
+                .unwrap()
+                .is_match("secret\nbank")
+        );
     }
 
     #[test]
