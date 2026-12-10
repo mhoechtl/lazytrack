@@ -6,7 +6,7 @@ use jiff::civil::{Date, Weekday};
 use serde_json::Value;
 
 use super::model::{Check, Level};
-use crate::core::time::Day;
+use crate::core::time::{Day, HOUR_MS};
 
 const MINUTE_MS: i64 = 60_000;
 /// A sensor heartbeat older than this warns.
@@ -181,6 +181,46 @@ pub fn retention_check(waiting: usize) -> Check {
         level,
         format!("{waiting} locked days waiting for expiry"),
     )
+}
+
+/// Hours after which a calendar source counts as stale.
+const CALENDAR_STALE_HOURS: i64 = 24;
+
+/// `calendar`: per source id, the age in ms of its last successful sync or, for a file
+/// source, read (`None`: never). Warns when one is older than `CALENDAR_STALE_HOURS`;
+/// skips without sources. Ids and ages only, never an address.
+#[must_use]
+pub fn calendar_check(ages: &[(String, Option<i64>)]) -> Check {
+    if ages.is_empty() {
+        return check("calendar", Level::Skip, "no sources");
+    }
+    let stale: Vec<String> = ages
+        .iter()
+        .filter(|(_, a)| a.is_none_or(|a| a > CALENDAR_STALE_HOURS * HOUR_MS))
+        .map(|(id, a)| match a {
+            Some(a) => format!("source {id} synced {} ago", hours(a / HOUR_MS)),
+            None => format!("source {id} never synced"),
+        })
+        .collect();
+    if stale.is_empty() {
+        let n = ages.len();
+        let noun = if n == 1 { "source" } else { "sources" };
+        return check(
+            "calendar",
+            Level::Ok,
+            format!("{n} {noun} synced within {}", hours(CALENDAR_STALE_HOURS)),
+        );
+    }
+    check("calendar", Level::Warn, stale.join(", "))
+}
+
+/// `n` hours as words, singular for one.
+fn hours(n: i64) -> String {
+    if n == 1 {
+        "1 hour".to_owned()
+    } else {
+        format!("{n} hours")
+    }
 }
 
 /// `unlocked`: oldest unlocked work day with tracked time, and how many there are.
@@ -417,6 +457,24 @@ mod tests {
     fn retention_waiting_warns() {
         assert_eq!(retention_check(0).level, Level::Ok);
         assert_eq!(retention_check(2).level, Level::Warn);
+    }
+
+    #[test]
+    fn calendar_check_warns_after_24h_and_skips_without_sources() {
+        let h = 3_600_000;
+        assert_eq!(calendar_check(&[]).level, Level::Skip);
+        let fresh = [("1".to_owned(), Some(23 * h))];
+        assert_eq!(calendar_check(&fresh).level, Level::Ok);
+        let stale = [("1".to_owned(), Some(h)), ("2".to_owned(), Some(25 * h))];
+        let c = calendar_check(&stale);
+        assert_eq!(c.level, Level::Warn);
+        assert!(c.state.contains("source 2 synced 25 hours ago"));
+        let one = [("1".to_owned(), Some(h))];
+        assert_eq!(
+            calendar_check(&one).state,
+            "1 source synced within 24 hours"
+        );
+        assert_eq!(calendar_check(&[("3".to_owned(), None)]).level, Level::Warn);
     }
 
     fn c(name: &str, level: Level) -> Check {

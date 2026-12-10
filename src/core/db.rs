@@ -61,6 +61,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "days",
         sql: include_str!("../../migrations/004_days.sql"),
     },
+    Migration {
+        version: 5,
+        name: "calendar",
+        sql: include_str!("../../migrations/005_calendar.sql"),
+    },
 ];
 
 /// Default database location under `XDG_DATA_HOME`, falling back to `$HOME/.local/share`.
@@ -370,7 +375,8 @@ mod tests {
                 (1, "initial".to_owned()),
                 (2, "sensors".to_owned()),
                 (3, "window_rules".to_owned()),
-                (4, "days".to_owned())
+                (4, "days".to_owned()),
+                (5, "calendar".to_owned())
             ]
         );
         for t in [
@@ -609,6 +615,16 @@ mod tests {
         ("days", "day", Class::Struct),
         // Frozen tidied day: user text only (topic names, notes), no raw activity.
         ("days", "clean_json", Class::Label),
+        // The feed URL often carries a token; uid, title and owner email are feed text.
+        ("calendar_sources", "kind", Class::Struct),
+        ("calendar_sources", "url", Class::Raw),
+        ("calendar_sources", "etag", Class::Struct),
+        ("calendar_sources", "last_modified", Class::Struct),
+        ("calendar_sources", "last_status", Class::Struct),
+        ("calendar_sources", "owner_email", Class::Raw),
+        ("calendar_events", "uid", Class::Raw),
+        ("calendar_events", "title", Class::Raw),
+        ("calendar_events", "day", Class::Struct),
     ];
 
     #[test]

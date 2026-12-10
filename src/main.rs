@@ -1,14 +1,16 @@
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
 use clap::Parser;
-use lazytrack::cli::{Cli, Command, FormatArg, RulesCommand, SetupWhat, TopicCommand};
+use lazytrack::cli::{
+    CalendarCommand, Cli, Command, FormatArg, RulesCommand, SetupWhat, TopicCommand,
+};
 use lazytrack::compose as rules;
 use lazytrack::core::config;
 use lazytrack::core::ctx::Ctx;
 use lazytrack::core::db;
 use lazytrack::core::time::{SystemClock, day_of};
 use lazytrack::features::{
-    claude, health, matching, report, review, setup, spool, tidy, tracking, update,
+    calendar, claude, health, matching, report, review, setup, spool, tidy, tracking, update,
 };
 
 fn main() -> std::process::ExitCode {
@@ -126,6 +128,49 @@ fn hint(
     Ok(())
 }
 
+fn report_cmd(
+    ctx: &mut Ctx,
+    range: Option<&str>,
+    format: FormatArg,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let format = match format {
+        FormatArg::Md => report::Format::Md,
+        FormatArg::Csv => report::Format::Csv,
+    };
+    report::cmd::report(ctx, range, format, &|c, days| {
+        rules::refresh(c, days)?;
+        Ok(rules::branch_notes(c, days)?)
+    })?;
+    Ok(())
+}
+
+/// The background calendar sync of the startup block (see
+/// [`Command::syncs_calendar_in_background`]). A CLI run does not wait for it; a sync
+/// cut short by the process exiting is retried once its lease runs out.
+fn calendar_in_background(ctx: &Ctx, command: Option<&Command>) {
+    if command.is_some_and(Command::syncs_calendar_in_background) {
+        drop(rules::calendar_sync_if_due(ctx));
+    }
+}
+
+/// `calendar …`; `Ok(true)` asks for exit code 1.
+fn calendar_cmd(
+    ctx: &mut Ctx,
+    command: CalendarCommand,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    Ok(match command {
+        CalendarCommand::Add { source } => {
+            calendar::cmd::added(&rules::calendar_add(ctx, &source)?)
+        }
+        CalendarCommand::List => {
+            calendar::cmd::list(ctx)?;
+            false
+        }
+        CalendarCommand::Remove { id } => calendar::cmd::remove(ctx, id)?,
+        CalendarCommand::Sync => calendar::cmd::synced(&rules::calendar_sync(ctx)?),
+    })
+}
+
 /// `Ok(true)` when the command ran but asks for exit code 1 (`doctor` found a failure).
 fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
     // Hooks call this; it must not depend on config, and only reads the DB.
@@ -161,6 +206,7 @@ fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
     if let Some(problem) = rules::daily(&mut ctx, &dirs) {
         eprintln!("lazytrack: {problem}");
     }
+    calendar_in_background(&ctx, cli.command.as_ref());
     let Some(command) = cli.command else {
         lazytrack::tui::run(&mut ctx)?;
         return Ok(false);
@@ -192,16 +238,7 @@ fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
                 println!("{}\t{}\t{} hits", e.rule_id, e.pattern, e.hits);
             }
         }
-        Command::Report { range, format } => {
-            let format = match format {
-                FormatArg::Md => report::Format::Md,
-                FormatArg::Csv => report::Format::Csv,
-            };
-            report::cmd::report(&mut ctx, range.as_deref(), format, &|c, days| {
-                rules::refresh(c, days)?;
-                Ok(rules::branch_notes(c, days)?)
-            })?;
-        }
+        Command::Report { range, format } => report_cmd(&mut ctx, range.as_deref(), format)?,
         Command::Tidy { range, json } => {
             tidy::cmd::tidy(&mut ctx, range.as_deref(), json, &rules::tidy_input)?;
         }
@@ -214,6 +251,7 @@ fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
                 rules::after_rules_change(conn, &home, now, scrub, dirs.sensors.as_deref())
             })?;
         }
+        Command::Calendar { command } => return calendar_cmd(&mut ctx, command),
         Command::Topic {
             command: TopicCommand::Rename { old, new },
         } => tracking::cmd::rename(&mut ctx, &old, &new, &rules::merge_topic)?,

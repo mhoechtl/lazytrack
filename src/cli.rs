@@ -98,6 +98,11 @@ pub enum Command {
         #[command(subcommand)]
         command: RulesCommand,
     },
+    /// Calendar feeds (ICS): meetings claim tracked time. Synced in the background.
+    Calendar {
+        #[command(subcommand)]
+        command: CalendarCommand,
+    },
     /// Manage topics.
     Topic {
         #[command(subcommand)]
@@ -128,10 +133,38 @@ pub enum Command {
     },
 }
 
+impl Command {
+    /// Whether the startup block starts a background calendar sync for this command.
+    /// The TUI (`sort` opens it too) starts its own so it can refresh when it ends;
+    /// `calendar` commands sync in the foreground.
+    #[must_use]
+    pub fn syncs_calendar_in_background(&self) -> bool {
+        !matches!(self, Self::Sort | Self::Calendar { .. })
+    }
+}
+
 #[derive(Debug, Subcommand)]
 pub enum RulesCommand {
     /// Edit all rules as TOML in `$EDITOR`; shows the changes before saving.
     Edit,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CalendarCommand {
+    /// Add a feed: a local .ics path or an https/webcal URL. Syncs it once now.
+    Add {
+        /// Path or URL. A user name and password in the URL are removed.
+        source: String,
+    },
+    /// List feeds: id, kind, host only (`file` for a file), last sync, events, status.
+    List,
+    /// Remove a feed, its events and its cache.
+    Remove {
+        /// Id from `calendar list`.
+        id: i64,
+    },
+    /// Fetch every feed now instead of waiting for the background sync.
+    Sync,
 }
 
 #[derive(Debug, Subcommand)]

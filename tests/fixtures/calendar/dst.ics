@@ -1,0 +1,10 @@
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//lazytrack//synthetic//EN
+BEGIN:VEVENT
+UID:dst@example.invalid
+SUMMARY:Synthetic night shift
+DTSTART;TZID=Europe/Vienna:20261025T010000
+DTEND;TZID=Europe/Vienna:20261025T040000
+END:VEVENT
+END:VCALENDAR
