@@ -2,6 +2,7 @@
 //! rules handed to `claude` as closures, and attribution inputs gathered from
 //! `review` and `claude` (attribution sits upstream of `review`).
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
@@ -11,6 +12,7 @@ use crate::core::db;
 use crate::core::error::Result;
 use crate::core::time::{Cutoff, Day, Instant, day_of};
 use crate::features::agent::{self, Assignment, Rules, SessionFacts};
+use crate::features::calendar;
 use crate::features::claude;
 use crate::features::health::{self, Check, Level, logic as hl};
 use crate::features::matching::{self, Matcher, Subject, WindowSubject};
@@ -893,6 +895,88 @@ pub fn oldest_unlocked(ctx: &Ctx) -> Result<Option<(Day, usize)>> {
         }
     }
     Ok(days.first().map(|&d| (d, days.len())))
+}
+
+/// The calendar sync window and its locked days: `[oldest unlocked, tomorrow]`,
+/// bounded by `calendar::sync_window`; locked days inside it are frozen.
+fn calendar_plan(ctx: &Ctx) -> Result<((Day, Day), BTreeSet<Day>)> {
+    let today = day_of(ctx.clock.now(), ctx.config.day_cutoff);
+    let window = calendar::sync_window(today, oldest_unlocked(ctx)?.map(|(d, _)| d));
+    let mut frozen = BTreeSet::new();
+    let mut d = window.0;
+    while d <= window.1 {
+        if retention::is_locked(ctx.db.conn(), d).map_err(retention_err)? {
+            frozen.insert(d);
+        }
+        d = Day(d.0.saturating_add(jiff::ToSpan::day(1)));
+    }
+    Ok((window, frozen))
+}
+
+/// The calendar title scrub for a sync, built from the redact rules before it starts.
+/// It owns its matcher, so it can move to the sync thread.
+fn calendar_redact(conn: &Connection) -> Result<impl Fn(&str) -> bool + Send + 'static> {
+    let m = matching::service::load_redact(conn, &home())?;
+    Ok(move |t: &str| {
+        let s = Subject {
+            calendar: Some(t),
+            ..Subject::default()
+        };
+        m.privacy(&s).is_some()
+    })
+}
+
+/// Background calendar sync for the startup block and the TUI tick, never for
+/// `refresh`: starts one thread when a source is due and none runs. Every failure is
+/// swallowed (the thread writes it into the source status); `None` when nothing started.
+#[must_use]
+pub fn calendar_sync_if_due(
+    ctx: &Ctx,
+) -> Option<std::thread::JoinHandle<calendar::Result<Vec<calendar::SyncOutcome>>>> {
+    let path = PathBuf::from(ctx.db.conn().path().filter(|p| !p.is_empty())?);
+    let (window, frozen) = calendar_plan(ctx).ok()?;
+    let redact = calendar_redact(ctx.db.conn()).ok()?;
+    calendar::spawn_sync_if_due(
+        path,
+        window,
+        frozen,
+        ctx.clock.now(),
+        ctx.config.day_cutoff,
+        jiff::tz::TimeZone::system(),
+        Box::new(redact),
+    )
+}
+
+/// `calendar add`: store the source and sync it once in the foreground.
+pub fn calendar_add(ctx: &mut Ctx, input: &str) -> calendar::Result<calendar::Added> {
+    let (window, frozen) = calendar_plan(ctx)?;
+    let redact = calendar_redact(ctx.db.conn())?;
+    calendar::add(
+        ctx,
+        input,
+        window,
+        &|d| frozen.contains(&d),
+        &jiff::tz::TimeZone::system(),
+        &redact,
+    )
+}
+
+/// `calendar sync`: fetch every source now, in the foreground.
+pub fn calendar_sync(ctx: &mut Ctx) -> calendar::Result<Vec<calendar::SyncOutcome>> {
+    let (window, frozen) = calendar_plan(ctx)?;
+    let redact = calendar_redact(ctx.db.conn())?;
+    let now = ctx.clock.now();
+    let cutoff = ctx.config.day_cutoff;
+    calendar::sync(
+        ctx.db.conn_mut(),
+        None,
+        window,
+        &|d| frozen.contains(&d),
+        now,
+        cutoff,
+        &jiff::tz::TimeZone::system(),
+        &redact,
+    )
 }
 
 /// The Today banner for plan 04's unlocked-day nudge; `None` when there is none or it
@@ -2086,6 +2170,122 @@ mod tests {
         tracking::service::start(ctx, Some("b")).unwrap();
         ctx.clock = Box::new(FixedClock(at(T + e * MIN)));
         tracking::service::stop(ctx).unwrap();
+    }
+
+    /// A file-backed ctx at `T` with `meeting_ctx`'s topics and rules and a file
+    /// calendar source holding a standup (minute 0-30) and a secret meeting (60-90).
+    fn calendar_file_ctx(name: &str) -> (PathBuf, Ctx) {
+        let dir =
+            std::env::temp_dir().join(format!("lt-compose-cal-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let feed = dir.join("cal.ics");
+        std::fs::write(
+            &feed,
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n\
+             BEGIN:VEVENT\r\nUID:a\r\nDTSTAMP:20260301T000000Z\r\n\
+             DTSTART:20260310T100000Z\r\nDTEND:20260310T103000Z\r\n\
+             SUMMARY:Daily Standup\r\nEND:VEVENT\r\n\
+             BEGIN:VEVENT\r\nUID:b\r\nDTSTAMP:20260301T000000Z\r\n\
+             DTSTART:20260310T110000Z\r\nDTEND:20260310T113000Z\r\n\
+             SUMMARY:secret review\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        )
+        .unwrap();
+        let mut ctx = sort_ctx(db::open(&dir.join("lazytrack.db")).unwrap(), T);
+        ctx.db
+            .conn()
+            .execute_batch(
+                "INSERT INTO topics(name, created_at_ts) VALUES ('acme', 0), ('beta', 0);
+                 INSERT INTO rules(kind, pattern, topic_id, created_at_ts, confirmed_at_ts)
+                   VALUES ('calendar_title', 'standup', 1, 0, 0),
+                          ('calendar_title', 'review', 2, 0, 0);
+                 INSERT INTO rules(kind, pattern, topic_id, redact, created_at_ts, confirmed_at_ts)
+                   VALUES ('calendar_title', 'secret', 1, 1, 0, 0);",
+            )
+            .unwrap();
+        let added = calendar_add(&mut ctx, feed.to_str().unwrap()).unwrap();
+        assert_eq!(added.outcome.events, 2);
+        (dir, ctx)
+    }
+
+    #[test]
+    fn refresh_gives_meeting_time_to_rule_topic() {
+        let (dir, mut ctx) = calendar_file_ctx("refresh");
+        ctx.clock = Box::new(FixedClock(at(T + 180 * MIN)));
+        let d = day_of(at(T), ctx.config.day_cutoff);
+        refresh(&mut ctx, &[d]).unwrap();
+        let rows: Vec<(Option<i64>, i64, String)> = {
+            let c = ctx.db.conn();
+            let mut st = c
+                .prepare(
+                    "SELECT topic_id, SUM(share_s), evidence FROM allocations \
+                     WHERE evidence LIKE 'meeting:%' GROUP BY topic_id, evidence",
+                )
+                .unwrap();
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .map(std::result::Result::unwrap)
+                .collect()
+        };
+        let id: i64 = ctx
+            .db
+            .conn()
+            .query_row("SELECT id FROM calendar_events WHERE uid = 'a'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(rows, vec![(Some(1), 30 * 60, format!("meeting:{id}"))]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn redacted_meeting_title_not_stored() {
+        let (dir, mut ctx) = calendar_file_ctx("redact");
+        let titles = |ctx: &Ctx| -> Vec<Option<String>> {
+            let c = ctx.db.conn();
+            let mut st = c
+                .prepare("SELECT title FROM calendar_events ORDER BY uid")
+                .unwrap();
+            st.query_map([], |r| r.get(0))
+                .unwrap()
+                .map(std::result::Result::unwrap)
+                .collect()
+        };
+        assert_eq!(titles(&ctx), [Some("Daily Standup".to_owned()), None]);
+        // A foreground sync scrubs the same way.
+        calendar_sync(&mut ctx).unwrap();
+        assert_eq!(titles(&ctx), [Some("Daily Standup".to_owned()), None]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn refresh_never_fetches() {
+        let dir = std::env::temp_dir().join(format!("lt-compose-nofetch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut ctx = sort_ctx(db::open(&dir.join("lazytrack.db")).unwrap(), T);
+        // Due (never attempted) and pointing at a port that would hold a fetch.
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        held.set_nonblocking(true).unwrap();
+        let url = format!(
+            "http://127.0.0.1:{}/feed.ics",
+            held.local_addr().unwrap().port()
+        );
+        let id = calendar::insert_source(
+            ctx.db.conn(),
+            calendar::SourceKind::Url,
+            &calendar::SecretUrl::new(url),
+            0,
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+        let d = day_of(at(T), ctx.config.day_cutoff);
+        refresh(&mut ctx, &[d]).unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert!(held.accept().is_err(), "no connection reached the feed");
+        let src = calendar::source(ctx.db.conn(), id).unwrap().unwrap();
+        assert_eq!(src.last_attempt_ms, None, "no sync was started or stamped");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

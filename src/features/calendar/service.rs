@@ -49,6 +49,9 @@ fn data_dir(conn: &Connection) -> Result<PathBuf> {
         .ok_or(Error::NoDataDir)
 }
 
+/// Title scrub: true when a redact rule hits the title, which is then stored as NULL.
+pub type Redact = dyn Fn(&str) -> bool;
+
 /// Stores a new source and syncs it once. When the first fetch fails the source
 /// stays stored and the outcome says so; a later sync fills it.
 pub fn add(
@@ -57,6 +60,7 @@ pub fn add(
     window: (Day, Day),
     frozen: &dyn Fn(Day) -> bool,
     tz: &TimeZone,
+    redact: &Redact,
 ) -> Result<Added> {
     let (kind, url, userinfo_stripped) = logic::normalize_url(input)?;
     let now = ctx.clock.now();
@@ -64,7 +68,7 @@ pub fn add(
     let conn = ctx.db.conn_mut();
     data_dir(conn)?;
     let id = store::insert_source(conn, kind, &SecretUrl::new(url), now.utc.as_millisecond())?;
-    let outcome = sync(conn, Some(id), window, frozen, now, cutoff, tz)?
+    let outcome = sync(conn, Some(id), window, frozen, now, cutoff, tz, redact)?
         .into_iter()
         .next()
         .unwrap_or(SyncOutcome {
@@ -113,6 +117,8 @@ pub fn remove(ctx: &Ctx, id: i64) -> Result<bool> {
 
 /// Syncs one source (`id`) or all: fetch, parse, replace the events of the open days
 /// in `window` (both ends included). Days where `frozen` holds are never touched.
+/// Titles `redact` hits are stored as NULL.
+#[allow(clippy::too_many_arguments)]
 pub fn sync(
     conn: &mut Connection,
     id: Option<i64>,
@@ -121,6 +127,7 @@ pub fn sync(
     now: Instant,
     cutoff: Cutoff,
     tz: &TimeZone,
+    redact: &Redact,
 ) -> Result<Vec<SyncOutcome>> {
     // An unusable cache dir is a per-source status, not an error: file sources
     // still sync.
@@ -132,13 +139,25 @@ pub fn sync(
     let days = open_days(window, frozen);
     sources
         .iter()
-        .map(|s| sync_one(conn, dir.as_deref(), s, window, &days, tz, now, cutoff))
+        .map(|s| {
+            sync_one(
+                conn,
+                dir.as_deref(),
+                s,
+                window,
+                &days,
+                (tz, redact),
+                now,
+                cutoff,
+            )
+        })
         .collect()
 }
 
 /// Starts one background sync when no sync runs in this process and some source's
 /// last attempt is older than `SYNC_EVERY`. The attempt is stamped before the thread
-/// starts. The thread opens its own connection to `db_path`.
+/// starts. The thread opens its own connection to `db_path`; `redact` is owned so it
+/// can move there.
 #[must_use]
 pub fn spawn_sync_if_due(
     db_path: PathBuf,
@@ -147,6 +166,7 @@ pub fn spawn_sync_if_due(
     now: Instant,
     cutoff: Cutoff,
     tz: TimeZone,
+    redact: Box<dyn Fn(&str) -> bool + Send>,
 ) -> Option<JoinHandle<Result<Vec<SyncOutcome>>>> {
     if SYNCING
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -171,6 +191,7 @@ pub fn spawn_sync_if_due(
             now,
             cutoff,
             &tz,
+            &*redact,
         )
     }))
 }
@@ -221,7 +242,7 @@ fn sync_one(
     src: &Source,
     window: (Day, Day),
     days: &[Day],
-    tz: &TimeZone,
+    (tz, redact): (&TimeZone, &Redact),
     now: Instant,
     cutoff: Cutoff,
 ) -> Result<SyncOutcome> {
@@ -235,7 +256,7 @@ fn sync_one(
     };
     let parse = |text: Option<String>, status| match text {
         None => (SyncStatus::Offline, None),
-        Some(t) => match events_of(&t, window, tz, cutoff) {
+        Some(t) => match events_of(&t, window, tz, cutoff, redact) {
             Some(rows) => (status, Some(rows)),
             None => (SyncStatus::ParseError, None),
         },
@@ -328,13 +349,14 @@ fn read_bounded(path: &Path) -> Option<String> {
 }
 
 /// Kept occurrences around `window` as rows, each on its tracking day by the local
-/// offset at its start, plus the guessed owner address. `None` when the text does not
+/// offset at its start, plus the guessed owner address. A redacted title is `None`. `None` when the text does not
 /// parse.
 fn events_of(
     text: &str,
     window: (Day, Day),
     tz: &TimeZone,
     cutoff: Cutoff,
+    redact: &Redact,
 ) -> Option<(Vec<NewEvent>, Option<String>)> {
     let from = day_span_any_offset(window.0, cutoff).ok()?.0;
     let to = day_span_any_offset(window.1, cutoff).ok()?.1;
@@ -356,7 +378,7 @@ fn events_of(
                 recurrence_ms: o.recurrence_ms,
                 start_ms: o.start.as_millisecond(),
                 end_ms: o.end.as_millisecond(),
-                title: o.details.summary.clone(),
+                title: o.details.summary.clone().filter(|t| !redact(t)),
                 tentative,
                 day: day_of(at, cutoff),
             })

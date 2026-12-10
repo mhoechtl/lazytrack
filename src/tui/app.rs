@@ -15,6 +15,7 @@ use crate::core::ctx::Ctx;
 use crate::core::time::{Day, day_of};
 use crate::features::agent;
 use crate::features::attribution;
+use crate::features::calendar;
 use crate::features::matching;
 use crate::features::report;
 use crate::features::review;
@@ -87,6 +88,29 @@ struct App {
     update: Option<String>,
     /// Background refresh of the update cache; never waited on by the loop.
     update_check: Option<std::thread::JoinHandle<Option<String>>>,
+    /// Background calendar sync; never waited on by the loop.
+    calendar_sync: Option<CalendarSync>,
+}
+
+type CalendarSync = std::thread::JoinHandle<calendar::Result<Vec<calendar::SyncOutcome>>>;
+
+/// Calendar step of a tick: when `due`, start a background sync unless one runs. True
+/// once a started sync has ended, so the caller reloads; its result is already in the
+/// source status.
+fn calendar_tick(ctx: &Ctx, slot: &mut Option<CalendarSync>, due: bool) -> bool {
+    if slot
+        .as_ref()
+        .is_some_and(std::thread::JoinHandle::is_finished)
+    {
+        if let Some(h) = slot.take() {
+            drop(h.join());
+        }
+        return true;
+    }
+    if due && slot.is_none() {
+        *slot = compose::calendar_sync_if_due(ctx);
+    }
+    false
 }
 
 impl App {
@@ -101,6 +125,7 @@ impl App {
             tidy: None,
             update: None,
             update_check: None,
+            calendar_sync: None,
         }
     }
 }
@@ -146,6 +171,7 @@ fn event_loop(ctx: &mut Ctx, start: StartTab) -> Result<(), Box<dyn std::error::
         app.update = update::service::notice();
         app.update_check = update::service::refresh_on_thread(ctx.clock.now().utc.as_millisecond());
     }
+    calendar_tick(ctx, &mut app.calendar_sync, true);
     reload(ctx, &mut app);
     // `main` ingested just before the TUI opened.
     let mut ingest = IngestTimer::started(ctx.clock.now().utc.as_millisecond());
@@ -600,15 +626,20 @@ fn lane_effect(ctx: &mut Ctx, effect: agent::view::Effect) -> Result<String, Str
     }
 }
 
-/// One idle tick: ingest when due, reload so CLI changes from other terminals and day
+/// One idle tick: ingest and start a calendar sync when due, reload after either or once
+/// a calendar sync ended, reload so CLI changes from other terminals and day
 /// rollover show up, and pick up a finished update check. Sort cards (and the Today
 /// banner) are recomputed only after an ingest.
 fn on_idle(ctx: &mut Ctx, app: &mut App, ingest: &mut IngestTimer, dirs: &compose::Dirs) {
-    if ingest.due(ctx.clock.now().utc.as_millisecond()) {
+    let due = ingest.due(ctx.clock.now().utc.as_millisecond());
+    let synced = calendar_tick(ctx, &mut app.calendar_sync, due);
+    if due {
         let report = compose::ingest_all(ctx, dirs);
         if let Some(p) = report.problems.into_iter().next() {
             view::update(&mut app.today, Msg::Failed(p));
         }
+        reload(ctx, app);
+    } else if synced {
         reload(ctx, app);
     } else {
         reload_tick(ctx, app);
@@ -1182,6 +1213,59 @@ mod tests {
         );
         switch_tab(&mut ctx, &mut app, TODAY);
         assert_eq!(review::service::pending_scrubs(ctx.db.conn()).unwrap(), 0);
+    }
+
+    /// The only unit test that starts a background sync: the in-process sync flag is
+    /// global to this test binary.
+    #[test]
+    fn tui_tick_spawns_one_sync() {
+        let dir = std::env::temp_dir().join(format!("lt-tui-cal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = Ctx {
+            db: crate::core::db::open(&dir.join("lazytrack.db")).unwrap(),
+            clock: Box::new(crate::core::time::FixedClock(at(0))),
+            config: crate::core::config::Config::default(),
+        };
+        // A port that takes the connection but never answers holds the sync.
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!(
+            "http://127.0.0.1:{}/feed.ics",
+            held.local_addr().unwrap().port()
+        );
+        let id = calendar::insert_source(
+            ctx.db.conn(),
+            calendar::SourceKind::Url,
+            &calendar::SecretUrl::new(url),
+            0,
+        )
+        .unwrap();
+        let mut slot = None;
+        assert!(
+            !calendar_tick(&ctx, &mut slot, false),
+            "not due: nothing starts"
+        );
+        assert!(slot.is_none());
+        assert!(!calendar_tick(&ctx, &mut slot, true));
+        let first = slot.as_ref().unwrap().thread().id();
+        assert!(!calendar_tick(&ctx, &mut slot, true));
+        assert_eq!(
+            slot.as_ref().unwrap().thread().id(),
+            first,
+            "one sync at a time"
+        );
+        drop(held);
+        while !slot.as_ref().unwrap().is_finished() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            calendar_tick(&ctx, &mut slot, false),
+            "an ended sync asks for a reload"
+        );
+        assert!(slot.is_none());
+        let src = calendar::source(ctx.db.conn(), id).unwrap().unwrap();
+        assert_eq!(src.last_status.as_deref(), Some("offline"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

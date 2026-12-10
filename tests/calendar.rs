@@ -49,6 +49,10 @@ fn open(_: Day) -> bool {
     false
 }
 
+fn keep(_: &str) -> bool {
+    false
+}
+
 impl Env {
     fn new(name: &str) -> Self {
         let root = std::env::temp_dir().join(format!("lt-cal-{name}-{}", std::process::id()));
@@ -79,6 +83,7 @@ impl Env {
             now(),
             cutoff,
             &TimeZone::UTC,
+            &keep,
         )
         .unwrap()
     }
@@ -214,6 +219,7 @@ fn add_file_source_syncs_events() {
         window(),
         &open,
         &TimeZone::UTC,
+        &keep,
     )
     .unwrap();
     assert_eq!(added.outcome.status, SyncStatus::Fetched);
@@ -227,7 +233,15 @@ fn add_file_source_syncs_events() {
 fn add_loopback_url_syncs_events() {
     let mut env = Env::new("url");
     let srv = Server::start(two_days());
-    let added = calendar::add(&mut env.ctx, &srv.url(), window(), &open, &TimeZone::UTC).unwrap();
+    let added = calendar::add(
+        &mut env.ctx,
+        &srv.url(),
+        window(),
+        &open,
+        &TimeZone::UTC,
+        &keep,
+    )
+    .unwrap();
     assert_eq!(added.outcome.status, SyncStatus::Fetched);
     assert_eq!(added.outcome.events, 2);
     let cache = env.cache(added.outcome.source_id);
@@ -266,7 +280,15 @@ fn second_sync_is_idempotent() {
     let mut env = Env::new("idem");
     let srv = Server::start(two_days());
     *srv.ignore_validators.lock().unwrap() = true;
-    calendar::add(&mut env.ctx, &srv.url(), window(), &open, &TimeZone::UTC).unwrap();
+    calendar::add(
+        &mut env.ctx,
+        &srv.url(),
+        window(),
+        &open,
+        &TimeZone::UTC,
+        &keep,
+    )
+    .unwrap();
     let before = env.events();
     let out = env.sync(&open);
     assert_eq!(out[0].status, SyncStatus::Fetched);
@@ -287,6 +309,7 @@ fn deleted_event_disappears_on_open_day() {
         window(),
         &open,
         &TimeZone::UTC,
+        &keep,
     )
     .unwrap();
     write(&path, &feed(&[("a", "20261209T120000", "Standup A")]));
@@ -305,6 +328,7 @@ fn locked_day_frozen() {
         window(),
         &open,
         &TimeZone::UTC,
+        &keep,
     )
     .unwrap();
     // Day A (12-09) is locked: its edited and deleted events must not change it.
@@ -325,10 +349,17 @@ fn locked_day_frozen() {
 fn offline_keeps_cache() {
     let mut env = Env::new("offline");
     let srv = Server::start(two_days());
-    let id = calendar::add(&mut env.ctx, &srv.url(), window(), &open, &TimeZone::UTC)
-        .unwrap()
-        .outcome
-        .source_id;
+    let id = calendar::add(
+        &mut env.ctx,
+        &srv.url(),
+        window(),
+        &open,
+        &TimeZone::UTC,
+        &keep,
+    )
+    .unwrap()
+    .outcome
+    .source_id;
     let before = env.events();
     // Point the source at a loopback port nothing listens on.
     let closed = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -363,7 +394,7 @@ fn offline_add_keeps_source() {
     let port = closed.local_addr().unwrap().port();
     drop(closed);
     let url = format!("http://127.0.0.1:{port}/{SECRET}");
-    let added = calendar::add(&mut env.ctx, &url, window(), &open, &TimeZone::UTC).unwrap();
+    let added = calendar::add(&mut env.ctx, &url, window(), &open, &TimeZone::UTC, &keep).unwrap();
     assert_eq!(added.outcome.status, SyncStatus::Offline);
     assert_eq!(calendar::list(&env.ctx).unwrap().len(), 1);
 }
@@ -372,7 +403,15 @@ fn offline_add_keeps_source() {
 fn changed_feed_is_refetched() {
     let mut env = Env::new("changed");
     let srv = Server::start(two_days());
-    calendar::add(&mut env.ctx, &srv.url(), window(), &open, &TimeZone::UTC).unwrap();
+    calendar::add(
+        &mut env.ctx,
+        &srv.url(),
+        window(),
+        &open,
+        &TimeZone::UTC,
+        &keep,
+    )
+    .unwrap();
     srv.set_body(feed(&[("b", "20261210T120000", "Review B")]));
     let out = env.sync(&open);
     assert_eq!(out[0].status, SyncStatus::Fetched);
@@ -383,10 +422,17 @@ fn changed_feed_is_refetched() {
 fn bad_body_keeps_old_cache_and_events() {
     let mut env = Env::new("bad");
     let srv = Server::start(two_days());
-    let id = calendar::add(&mut env.ctx, &srv.url(), window(), &open, &TimeZone::UTC)
-        .unwrap()
-        .outcome
-        .source_id;
+    let id = calendar::add(
+        &mut env.ctx,
+        &srv.url(),
+        window(),
+        &open,
+        &TimeZone::UTC,
+        &keep,
+    )
+    .unwrap()
+    .outcome
+    .source_id;
     srv.set_body("not a calendar".into());
     let out = env.sync(&open);
     assert_eq!(out[0].status, SyncStatus::ParseError);
@@ -400,10 +446,17 @@ fn bad_body_keeps_old_cache_and_events() {
 fn remove_deletes_cache() {
     let mut env = Env::new("remove");
     let srv = Server::start(two_days());
-    let id = calendar::add(&mut env.ctx, &srv.url(), window(), &open, &TimeZone::UTC)
-        .unwrap()
-        .outcome
-        .source_id;
+    let id = calendar::add(
+        &mut env.ctx,
+        &srv.url(),
+        window(),
+        &open,
+        &TimeZone::UTC,
+        &keep,
+    )
+    .unwrap()
+    .outcome
+    .source_id;
     assert!(env.cache(id).exists());
     assert!(calendar::remove(&env.ctx, id).unwrap());
     assert!(!env.cache(id).exists());
@@ -419,7 +472,8 @@ fn list_never_shows_path() {
         "http://user:pw@127.0.0.1:{}/{SECRET}/feed.ics?k={SECRET}",
         srv.port
     );
-    let added = calendar::add(&mut env.ctx, &input, window(), &open, &TimeZone::UTC).unwrap();
+    let added =
+        calendar::add(&mut env.ctx, &input, window(), &open, &TimeZone::UTC, &keep).unwrap();
     assert!(added.userinfo_stripped);
     let list = calendar::list(&env.ctx).unwrap();
     assert_eq!(list.len(), 1);
@@ -440,10 +494,17 @@ fn list_never_shows_path() {
 fn not_modified_without_cache_recovers() {
     let mut env = Env::new("nocache");
     let srv = Server::start(two_days());
-    let id = calendar::add(&mut env.ctx, &srv.url(), window(), &open, &TimeZone::UTC)
-        .unwrap()
-        .outcome
-        .source_id;
+    let id = calendar::add(
+        &mut env.ctx,
+        &srv.url(),
+        window(),
+        &open,
+        &TimeZone::UTC,
+        &keep,
+    )
+    .unwrap()
+    .outcome
+    .source_id;
     std::fs::remove_file(env.cache(id)).unwrap();
     let out = env.sync(&open);
     assert_eq!(out[0].status, SyncStatus::Fetched);
@@ -457,10 +518,17 @@ fn not_modified_without_cache_recovers() {
 fn offline_without_cache_clears_validators() {
     let mut env = Env::new("clear");
     let srv = Server::start(two_days());
-    let id = calendar::add(&mut env.ctx, &srv.url(), window(), &open, &TimeZone::UTC)
-        .unwrap()
-        .outcome
-        .source_id;
+    let id = calendar::add(
+        &mut env.ctx,
+        &srv.url(),
+        window(),
+        &open,
+        &TimeZone::UTC,
+        &keep,
+    )
+    .unwrap()
+    .outcome
+    .source_id;
     std::fs::remove_file(env.cache(id)).unwrap();
     let closed = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = closed.local_addr().unwrap().port();
@@ -482,7 +550,15 @@ fn offline_without_cache_clears_validators() {
 fn cache_dir_failure_is_a_status_and_sync_continues() {
     let mut env = Env::new("cacheerr");
     let srv = Server::start(two_days());
-    calendar::add(&mut env.ctx, &srv.url(), window(), &open, &TimeZone::UTC).unwrap();
+    calendar::add(
+        &mut env.ctx,
+        &srv.url(),
+        window(),
+        &open,
+        &TimeZone::UTC,
+        &keep,
+    )
+    .unwrap();
     let path = env.root.join("cal.ics");
     write(&path, &two_days());
     calendar::add(
@@ -491,6 +567,7 @@ fn cache_dir_failure_is_a_status_and_sync_continues() {
         window(),
         &open,
         &TimeZone::UTC,
+        &keep,
     )
     .unwrap();
     let dir = env.root.join("data").join("calendar");
@@ -513,7 +590,15 @@ fn cache_dir_failure_is_a_status_and_sync_continues() {
 fn spawn_sync_if_due_runs_one_at_a_time() {
     let mut env = Env::new("spawn");
     let srv = Server::start(two_days());
-    calendar::add(&mut env.ctx, &srv.url(), window(), &open, &TimeZone::UTC).unwrap();
+    calendar::add(
+        &mut env.ctx,
+        &srv.url(),
+        window(),
+        &open,
+        &TimeZone::UTC,
+        &keep,
+    )
+    .unwrap();
     let db_path = env.root.join("data").join("lazytrack.db");
     let cutoff = env.ctx.config.day_cutoff;
     let spawn = |at: Instant| {
@@ -524,6 +609,7 @@ fn spawn_sync_if_due_runs_one_at_a_time() {
             at,
             cutoff,
             TimeZone::UTC,
+            Box::new(keep),
         )
     };
     // `add` stamped the attempt at `now`: not due yet.
@@ -547,4 +633,43 @@ fn spawn_sync_if_due_runs_one_at_a_time() {
         h.join().unwrap().unwrap()[0].status,
         SyncStatus::NotModified
     );
+}
+
+/// Review Focus 3: offline at the first `calendar add`, through the binary.
+#[test]
+fn add_offline_url_saves_source_and_exits_nonzero() {
+    let env = Env::new("cli-offline");
+    let dir = &env.root;
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let url = format!("http://127.0.0.1:{port}/{SECRET}/feed.ics");
+    let run = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_lazytrack"))
+            .args(args)
+            .env("HOME", dir)
+            .env("XDG_DATA_HOME", dir.join("xdg-data"))
+            .env("XDG_CONFIG_HOME", dir.join("config"))
+            .env("XDG_STATE_HOME", dir.join("state"))
+            .env("XDG_CACHE_HOME", dir.join("cache"))
+            .env("LAZYTRACK_NO_UPDATE_CHECK", "1")
+            .output()
+            .unwrap()
+    };
+    let db = dir.join("cli").join("lazytrack.db");
+    let db = db.to_str().unwrap();
+    let out = run(&["--db", db, "calendar", "add", &url]);
+    assert!(!out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("fetch failed, will retry"), "{stderr}");
+    for text in [&stdout, &stderr] {
+        assert!(!text.contains(SECRET), "{text}");
+    }
+    let out = run(&["--db", db, "calendar", "list"]);
+    assert!(out.status.success());
+    let listed = String::from_utf8_lossy(&out.stdout);
+    assert!(listed.starts_with("1\turl\t"), "{listed}");
+    assert!(listed.contains("offline"), "{listed}");
+    assert!(!listed.contains(SECRET), "{listed}");
 }

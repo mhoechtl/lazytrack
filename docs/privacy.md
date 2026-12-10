@@ -1,6 +1,6 @@
 # Privacy: what lazytrack reads and stores
 
-lazytrack runs on your machine only. It calls no LLM. Its only network call is the update check below, which sends nothing about you or your work. Everything it records stays in local files you can read and delete.
+lazytrack runs on your machine only. It calls no LLM. Its network calls are the update check below, which sends nothing about you or your work, and the calendar feeds you add yourself. Everything it records stays in local files you can read and delete.
 
 This page covers what the current version builds. Field lists live in the code; each section links to the code that decides them.
 
@@ -141,6 +141,10 @@ The plugin's hook wrapper ([`claude-plugin/bin/lazytrack-hook`](../claude-plugin
 
 - Toggl sync: not built in this version; nothing is sent to Toggl.
 - Usage counters: not built in this version; nothing counts or sends usage.
+
+## Calendar feeds
+
+`lazytrack calendar add <path|url>` stores the feed address in the database (`calendar_sources.url`); a user name and password in it are removed first. lazytrack hands the address to `curl` on stdin, never on the command line, so other processes cannot read it; only https is allowed (plain http only to your own machine), and curl sends its own generic User-Agent with nothing about lazytrack or you ([`src/features/calendar/fetch.rs`](../src/features/calendar/fetch.rs)). The downloaded feed is cached under the data dir in `calendar/`, readable only by you; `calendar remove` deletes it, and so does retention once the feed has not synced for `raw_retention_days`. Event titles stay local: a title a redact rule matches is never stored, `calendar list` shows only the host, and titles expire with raw retention like other activity text.
 
 ## Update check
 

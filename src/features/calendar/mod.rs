@@ -1,6 +1,7 @@
 //! Calendar (ICS) import: meetings from a feed claim tracked time. Only `ics.rs`
 //! names the parser crate; the feed URL and event titles never leave this feature as text.
 
+pub mod cmd;
 mod fetch;
 mod ics;
 mod logic;
@@ -14,7 +15,7 @@ pub use model::{
     Added, Error, FetchState, Meeting, NewEvent, Result, SecretUrl, Source, SourceKind, SourceView,
     SyncOutcome, SyncStatus,
 };
-pub use service::{SYNC_EVERY, add, list, remove, spawn_sync_if_due, sync};
+pub use service::{Redact, SYNC_EVERY, add, list, remove, spawn_sync_if_due, sync};
 pub use store::{
     delete_source, events_between, insert_source, replace_events, set_fetch_state, set_owner_email,
     source, sources,
