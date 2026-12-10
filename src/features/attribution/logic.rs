@@ -217,7 +217,7 @@ pub fn allocate(
     out
 }
 
-/// Longest unsorted run (seconds) a sandwich absorbs (spec S4). Ticket 14's 40 s
+/// Longest unsorted run (seconds) a sandwich absorbs. A 40 s
 /// Slack glance between two Acme windows fits.
 pub const SANDWICH_MAX_S: i64 = 120;
 
@@ -239,7 +239,7 @@ fn covers(s: Instant, e: Instant, a: i64, b: i64) -> bool {
     sec(s) <= a && b <= sec(e)
 }
 
-/// Automatic foreground (spec S3 ranks 4..=10) as intervals for `allocate`.
+/// Automatic foreground (ranks 4..=10, see [`FgSource::rank`]) as intervals for `allocate`.
 ///
 /// Per elementary slice: nothing where a timer or break span covers it; under an
 /// away or non-work mask only a firm meeting claims; a tentative meeting claims
@@ -307,7 +307,7 @@ pub fn layer_foreground(
     out.into_iter().map(|(v, _)| v).collect()
 }
 
-/// Away spans at least `min` long: the ones that cut the timer (spec S3).
+/// Away spans at least `min` long: the ones that cut the timer.
 #[must_use]
 pub fn long_away(
     away: &[(Instant, Instant)],
@@ -350,7 +350,7 @@ pub fn mask_timer(timer: &[Interval], long_away: &[(Instant, Instant)]) -> Vec<I
     out
 }
 
-/// Spec S4: a run of `Unsorted` candidates chained end to start, at most
+/// A run of `Unsorted` candidates chained end to start, at most
 /// `max_secs` long in total, becomes a `Sandwich` on topic `t` when a side
 /// candidate ending exactly at the run start and one starting exactly at the run
 /// end both carry `t`. Runs and sides must touch at whole seconds: any gap breaks
@@ -445,7 +445,7 @@ pub fn blocks(allocs: &[Allocation]) -> Vec<Block> {
 }
 
 /// Longest block (seconds) the overview absorbs into the surrounding same-topic row
-/// (spec S4). The one absorb threshold: tidy (plan 06) imports it instead of a setting.
+///. The one absorb threshold: tidy imports it instead of a setting.
 /// Below [`SANDWICH_MAX_S`]: attribution fills gaps up to two minutes, but the overview
 /// only hides what is clearly a glance (ticket 14's 40 s Slack check), so a full minute
 /// of real work never disappears from the list.
@@ -456,7 +456,7 @@ pub const ABSORB_MAX_S: i64 = 60;
 /// its own, but one the overview can still show beside its neighbours.
 pub const MIN_BLOCK_S: i64 = 30;
 
-/// One overview row (spec S4). Display only: stored blocks and totals are untouched.
+/// One overview row. Display only: stored blocks and totals are untouched.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DisplayBlock {
     /// The row itself. When rows merged, `start..end` spans them and `share_seconds` is
@@ -480,7 +480,7 @@ impl DisplayBlock {
     }
 }
 
-/// Fold overview noise into display rows (spec S4). Timer (non-agent-only) blocks only;
+/// Fold overview noise into display rows. Timer (non-agent-only) blocks only;
 /// agent-only blocks pass through untouched. A run of blocks shorter than
 /// `absorb_max_s` that sits between two blocks of one other topic (each gap and the
 /// run's whole span at most `absorb_max_s`) is absorbed: the two neighbours become one
@@ -1062,6 +1062,7 @@ mod tests {
             (Fallback(3), Sandwich, "fallback:3"),
             (Sandwich, Unsorted, "sandwich"),
             (Meeting(4), Rule(1), "meeting:4"),
+            (Meeting(4), Hint(2), "meeting:4"),
             (Unsorted, TentativeMeeting(5), "focus"),
             (Meeting(4), TentativeMeeting(5), "meeting:4"),
             (Rule(1), Fallback(3), "rule:1"),

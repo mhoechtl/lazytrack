@@ -767,7 +767,7 @@ fn reload_view(ctx: &mut Ctx, app: &mut App) {
         Err(e) => Msg::Failed(e),
     };
     view::update(&mut app.today, msg);
-    // Only the nudge exists so far; plan 03's sort banner shares this line and loses.
+    // The sort banner shares this line and loses to the nudge.
     app.today.banner = compose::nudge_banner(ctx);
 }
 

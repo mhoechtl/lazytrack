@@ -1,4 +1,4 @@
-//! Blocked list (spec S6), opened with `B` on the Sort tab: Elm-style `State`, `Msg`,
+//! Blocked list, opened with `B` on the Sort tab: Elm-style `State`, `Msg`,
 //! `Effect`, pure `update` and `draw`. Labels are the user's own patterns.
 
 use crossterm::event::{KeyCode, KeyEvent};

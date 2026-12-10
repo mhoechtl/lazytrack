@@ -209,7 +209,7 @@ pub fn record_window_hits(conn: &Connection, hits: &[(i64, i64, i64)]) -> Result
     store::record_window_hits(conn, hits)
 }
 
-/// What a sort answer makes of its key's rule (spec S6).
+/// What a sort answer makes of its key's rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortRule {
     /// Places the key on `topic`; a fallback ranks below a context hint.

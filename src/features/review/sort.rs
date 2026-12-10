@@ -1,4 +1,4 @@
-//! Swipe sorting (spec S6): which instances become cards, in what order. Pure; keys
+//! Swipe sorting: which instances become cards, in what order. Pure; keys
 //! are `app:<class>` or `domain:<host>` and never hold a title.
 
 use std::collections::{BTreeMap, HashSet};

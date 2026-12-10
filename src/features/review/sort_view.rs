@@ -1,4 +1,4 @@
-//! Sort tab (spec S6): one card at a time, answered with one key. Elm-style `State`,
+//! Sort tab: one card at a time, answered with one key. Elm-style `State`,
 //! `Msg`, `Effect`, pure `update` and `draw`; `tui::app` runs the effects through
 //! `compose` and reloads. Cards show the domain or app class only, never a title.
 

@@ -1,6 +1,5 @@
-//! Pure tidy: one day's blocks, breaks and notes into a [`TidyDay`] (plan 06 spec,
-//! "Algorithm"). No clock, no IO. Exact seconds always come from the input blocks;
-//! rows only decide how the day is shown.
+//! Pure tidy: one day's blocks, breaks and notes into a [`TidyDay`]. No clock, no IO.
+//! Exact seconds always come from the input blocks; rows only decide how the day is shown.
 
 use std::cmp::Reverse;
 
@@ -397,7 +396,7 @@ fn shares(
     out
 }
 
-/// Tidy one day (plan 06 spec, steps 1-8). Pure and deterministic.
+/// Tidy one day. Pure and deterministic.
 #[must_use]
 pub fn tidy(input: &TidyInput) -> TidyDay {
     let name = |id: Option<i64>| match id {
@@ -441,7 +440,7 @@ pub fn tidy(input: &TidyInput) -> TidyDay {
     }
 }
 
-/// The topic `Enter` picks for a gap: a tentative meeting overlapping it (plan 05),
+/// The topic `Enter` picks for a gap: a tentative meeting overlapping it,
 /// else the topic of the row before it.
 #[must_use]
 pub fn gap_guess(input: &TidyInput, gap: &Row, before: Option<&Row>) -> Option<i64> {
@@ -798,7 +797,7 @@ mod tests {
             assert_eq!(permille, if total > 0 { 1000 } else { 0 }, "case {case}");
             // (c) sorted; no two non-AgentOnly rows overlap and no two AgentOnly rows
             // overlap. Rows of one topic never overlap. One exception is unavoidable: a
-            // cap merge (spec step 3) spans the gap between two rows of a topic, so it
+            // cap merge spans the gap between two rows of a topic, so it
             // covers other topics' rows in that gap, and two merged topics can
             // interleave. So only Topic rows of different topics may overlap, and only
             // when one of them was actually cap-merged.

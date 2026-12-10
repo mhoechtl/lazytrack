@@ -1,4 +1,4 @@
-//! Tidy: a deterministic, tidied copy of one day (plan 06): preview, gap fill, lock.
+//! Tidy: a deterministic, tidied copy of one day: preview, gap fill, lock.
 
 pub mod cmd;
 pub mod logic;

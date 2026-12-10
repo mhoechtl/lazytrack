@@ -74,7 +74,7 @@ pub fn day_report(
     };
     let today: Vec<&Block> = blocks.iter().filter(|b| b.day == day).collect();
     // Each note goes to one block: the densest covering it (the timer's, when shared).
-    // A hint's note goes to the first block overlapping time its hint claimed (spec S5),
+    // A hint's note goes to the first block overlapping time its hint claimed,
     // else to its time like any note.
     let owners: Vec<Option<usize>> = notes
         .iter()

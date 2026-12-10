@@ -596,7 +596,7 @@ pub struct TodayRow {
     /// Agent-only blocks a session row covers; `d` drops these. Empty otherwise.
     pub parts: Vec<(Instant, Instant)>,
     /// Foreground time attributed from window rules or a hint, outside every timer span
-    /// (spec S4 display rows, not editable spans). `Some(n)`: `n` folded "+N short"
+    /// (display rows, not editable spans). `Some(n)`: `n` folded "+N short"
     /// blocks when this is a remainder row, else `Some(0)`. `None` for span and agent rows.
     pub auto: Option<u32>,
 }
@@ -613,7 +613,7 @@ pub struct Today {
     pub now: Instant,
     /// Suggested end for a running timer (see [`overnight_hint`]).
     pub end_hint: Option<Instant>,
-    /// Topic of the active context hint (spec S5); filled by the TUI loader, which
+    /// Topic of the active context hint; filled by the TUI loader, which
     /// knows the away spans.
     pub context_hint: Option<Topic>,
     /// Today is locked: attribution stops until it is unlocked. Filled by the TUI

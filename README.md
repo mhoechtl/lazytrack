@@ -18,7 +18,7 @@ Design: [lazy-track-design.md](lazy-track-design.md)
 
 ## Status
 
-Early development, version 0.x. The manual timer, breaks, notes, reports, the TUI and the Claude Code hook work. Directory rules for Claude sessions work. The window watcher records focus, idle and suspend (`lazytrack setup watcher` on Hyprland); window rules, swipe sorting and hints sort that time into topics; Toggl sync is not built yet.
+Early development, version 0.x. The manual timer, breaks, notes, reports, the TUI and the Claude Code hook work. Directory rules for Claude sessions work. The window watcher records focus, idle and suspend (`lazytrack setup watcher` on Hyprland); window rules, swipe sorting and hints sort that time into topics, and meetings from an ICS calendar fill time away from the keyboard. `tidy` previews a clean day and `lock` approves it, which starts the clock for deleting its raw text. Toggl sync is not built yet (0.4.0).
 
 What is planned next, and how to suggest something: [ROADMAP.md](ROADMAP.md). Bugs and ideas go to [GitHub issues](https://github.com/mhoechtl/lazytrack/issues/new/choose), questions to [Discussions](https://github.com/mhoechtl/lazytrack/discussions).
 
@@ -75,6 +75,11 @@ lazytrack stop
 lazytrack status
 lazytrack report week     # totals per day; --help for formats and ranges
 lazytrack topic rename "acme corp" Acme   # rename everywhere; a taken name offers a merge
+lazytrack hint acme       # name what you are doing for time no rule matches
+lazytrack sort            # answer cards for unsorted apps: Work, Hobby or Blocked
+lazytrack tidy            # preview today as clean rows; lazytrack lock approves it
+lazytrack calendar add <path|url>   # once: meetings from an ICS feed
+lazytrack doctor          # check sensors, hook and retention
 ```
 
 `--db PATH` uses another database file.
@@ -85,6 +90,8 @@ Everything stays on your machine. Default locations follow the XDG base director
 
 - Database: `$XDG_DATA_HOME/lazytrack/lazytrack.db`, usually `~/.local/share/lazytrack/lazytrack.db`.
 - Spool for hook events: `$XDG_DATA_HOME/lazytrack/spool/`.
+- Sensor logs from the window watcher: `$XDG_DATA_HOME/lazytrack/sensors/`.
+- Calendar feed cache: `$XDG_DATA_HOME/lazytrack/calendar/`.
 - Config (optional): `$XDG_CONFIG_HOME/lazytrack/config.toml`, usually `~/.config/lazytrack/config.toml`.
 
 See `default_path` in [`src/core/db.rs`](src/core/db.rs) and [`src/core/config.rs`](src/core/config.rs).

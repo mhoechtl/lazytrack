@@ -177,7 +177,7 @@ pub struct State {
     pub message: Option<String>,
     /// Selected timeline row; follows the newest row while it is selected.
     pub selected: Option<usize>,
-    /// Sort cards waiting and their total seconds (spec S6), for the banner.
+    /// Sort cards waiting and their total seconds, for the banner.
     pub to_sort: (usize, i64),
     /// One line above the timeline, set by the caller; none when there is nothing to say.
     pub banner: Option<String>,
