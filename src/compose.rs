@@ -1689,8 +1689,9 @@ pub fn attach_topic_notes(
 /// note to the agent row built from it (one of a session row's `parts`); anything else goes to the non-agent row covering the note
 /// (blocks merge same-topic neighbours, so a block can span several rows). A row covers
 /// `[start, end)`, an open row up to `now`. Notes of other days or covered by no row are
-/// not shown. A hint's note (spec S5) instead goes to every row overlapping time that
-/// hint claimed (`hinted`: `(hint id, start, end)`, see [`attribution::service::hinted`]).
+/// not shown. A hint's note (spec S5) instead goes to every non-agent row overlapping
+/// time that hint claimed (`hinted`: `(hint id, start, end)`, see
+/// [`attribution::service::hinted`]); a hint that claimed nothing falls back to the rule.
 pub fn attach_notes(
     rows: &mut [TodayRow],
     blocks: &[attribution::Block],
@@ -1709,15 +1710,20 @@ pub fn attach_notes(
     for n in sorted {
         if let Some(h) = n.hint {
             let spans: Vec<_> = hinted.iter().filter(|x| x.0 == h).collect();
-            for r in rows.iter_mut() {
+            let mut placed = false;
+            for r in rows.iter_mut().filter(|r| !r.agent) {
                 let (rs, re) = (r.start.utc, r.end.unwrap_or(now).utc);
-                if spans.iter().any(|&&(_, s, e)| s.utc < re && rs < e.utc)
-                    && !r.notes.contains(&n.text)
-                {
-                    r.notes.push(n.text.clone());
+                if spans.iter().any(|&&(_, s, e)| s.utc < re && rs < e.utc) {
+                    placed = true;
+                    if !r.notes.contains(&n.text) {
+                        r.notes.push(n.text.clone());
+                    }
                 }
             }
-            continue;
+            // A hint that claimed no time keeps its note by time, like the report.
+            if placed {
+                continue;
+            }
         }
         let at = n.at.utc;
         let owner = attribution::logic::note_owner(blocks.iter().copied(), at)
@@ -2839,6 +2845,26 @@ mod tests {
         rows.iter()
             .map(|r| r.notes.iter().map(String::as_str).collect())
             .collect()
+    }
+
+    #[test]
+    fn hint_note_skips_agent_rows_and_falls_back_without_hinted_time() {
+        let cutoff = Config::default().day_cutoff;
+        let blocks = [blk(T, T + 60 * MIN, 60, false)];
+        let hinted = [(7, at(T), at(T + 30 * MIN))];
+        let mut n = note(0, T + 10 * MIN, "pr");
+        n.hint = Some(7);
+        let d = day_of(at(T), cutoff);
+        let mut rows = [
+            row(T, Some(T + 60 * MIN), false),
+            row(T, Some(T + 60 * MIN), true),
+        ];
+        attach_notes(&mut rows, &blocks, &[n.clone()], &hinted, d, cutoff, at(T));
+        assert_eq!(got(&rows), vec![vec!["pr"], vec![]]);
+        // The hint claimed nothing (a timer covered it): the note still shows.
+        let mut rows = [row(T, Some(T + 60 * MIN), false)];
+        attach_notes(&mut rows, &blocks, &[n], &[], d, cutoff, at(T));
+        assert_eq!(got(&rows), vec![vec!["pr"]]);
     }
 
     /// Acceptance: a note lands on the row covering it and nowhere else, also when one

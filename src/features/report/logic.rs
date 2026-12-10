@@ -74,17 +74,22 @@ pub fn day_report(
     };
     let today: Vec<&Block> = blocks.iter().filter(|b| b.day == day).collect();
     // Each note goes to one block: the densest covering it (the timer's, when shared).
-    // A hint's note goes to the first block overlapping time its hint claimed (spec S5).
+    // A hint's note goes to the first block overlapping time its hint claimed (spec S5),
+    // else to its time like any note.
     let owners: Vec<Option<usize>> = notes
         .iter()
-        .map(|n| match n.hint {
-            Some(h) => today.iter().position(|b| {
-                !b.agent_only
-                    && hinted
-                        .iter()
-                        .any(|&(id, s, e)| id == h && s.utc < b.end.utc && b.start.utc < e.utc)
-            }),
-            None => note_owner(today.iter().copied(), n.at.utc),
+        .map(|n| {
+            // A hint that claimed no time (a timer covered it) keeps its note by time.
+            n.hint
+                .and_then(|h| {
+                    today.iter().position(|b| {
+                        !b.agent_only
+                            && hinted.iter().any(|&(id, s, e)| {
+                                id == h && s.utc < b.end.utc && b.start.utc < e.utc
+                            })
+                    })
+                })
+                .or_else(|| note_owner(today.iter().copied(), n.at.utc))
         })
         .collect();
     let mut totals: Vec<(TopicTotal, Vec<&Note>)> = Vec::new();
@@ -439,6 +444,28 @@ mod tests {
             .map(|t| (t.topic.as_str(), t.description.as_str()))
             .collect();
         assert_eq!(got, vec![("a", ""), ("b", "hinted")]);
+    }
+
+    #[test]
+    fn hint_note_without_hinted_time_falls_back_to_its_time() {
+        let base = 9 * H;
+        let blocks = [block(Some(1), base, base + 30 * MIN, 1800, false)];
+        let note = Note {
+            at: at(base + 5 * MIN),
+            seq: 0,
+            text: "PR 42".to_owned(),
+            hint: Some(7),
+        };
+        let r = day_report(
+            Day(date(1970, 1, 1)),
+            &blocks,
+            &[],
+            &[topic(1, "a")],
+            &[note],
+            &[],
+            &[],
+        );
+        assert_eq!(r.topics[0].description, "PR 42");
     }
 
     #[test]
