@@ -65,7 +65,7 @@ Make daily time tracking cost almost nothing, and still end each week with accur
 | D6 | ~~`lazytrack watch` writes SQLite directly.~~ **Superseded (0.3.0):** every long-running sensor, `lazytrack watch` included, writes its own append-only JSONL log under `sensors/<sensor>/` (contract v1, D27); lazytrack ingests it. The spool stays for short-lived writers (Claude hook). | Superseded | A sensor that never opens the DB cannot be blocked by a locked DB or a failed migration, and works standalone. |
 | D7 | ~~`lazytrack watch` drains the spool every minute.~~ **Superseded (0.3.0):** `lazytrack watch` never opens the DB; every `lazytrack` run, and the open TUI every minute, ingests sensor logs and drains the spool (`compose::ingest_all` in [`src/compose.rs`](src/compose.rs)). | Superseded | No separate timer unit. |
 | D8 | Layers: events → allocations/blocks → entries | Proposed | |
-| D9 | **Private rules run inside the sensor, before write.** A new private rule also scrubs matching past events | Proposed | Scrubbing is the one allowed mutation of events. Built in 09: the Claude hook drops a private session's `cwd` and never reads its transcript; the spool drain redacts again (by `cwd`, `git_remote` or title) before the row is written, see `compose::drain_scrub` in [`src/compose.rs`](src/compose.rs). `secure_delete` (see `finish` in [`src/core/db.rs`](src/core/db.rs)) and a WAL checkpoint after a scrub keep old text out of the file. A drained spool file is rotated at once and deleted after a short grace, see `ROTATE_BYTES` in [`src/features/spool/service.rs`](src/features/spool/service.rs). The watcher redacts with `sensors/redact.toml`, exported from the DB's window redact rules (`compose::export_redact`), and fails closed when it cannot use that file; ingest redacts again (`compose::sensor_redact`). |
+| D9 | **Private rules run inside the sensor, before write.** A new private rule also scrubs matching past events | Proposed | Scrubbing is the first allowed mutation of events; raw-text expiry of a locked day is the second (D20, §5.5), see "Retention" in [docs/privacy.md](docs/privacy.md). Built in 09: the Claude hook drops a private session's `cwd` and never reads its transcript; the spool drain redacts again (by `cwd`, `git_remote` or title) before the row is written, see `compose::drain_scrub` in [`src/compose.rs`](src/compose.rs). `secure_delete` (see `finish` in [`src/core/db.rs`](src/core/db.rs)) and a WAL checkpoint after a scrub keep old text out of the file. A drained spool file is rotated at once and deleted after a short grace, see `ROTATE_BYTES` in [`src/features/spool/service.rs`](src/features/spool/service.rs). The watcher redacts with `sensors/redact.toml`, exported from the DB's window redact rules (`compose::export_redact`), and fails closed when it cannot use that file; ingest redacts again (`compose::sensor_redact`). |
 | D10 | Two separate flags: `redact` (drop text) and `non_work` (do not export) | Proposed, from review | A client portal can be billable and redacted. |
 | D11 | Matching = rules engine + label-to-rule suggestions, no LLM | User | |
 | D12 | Target tracker: Toggl first, behind a `Tracker` trait | User | |
@@ -76,7 +76,7 @@ Make daily time tracking cost almost nothing, and still end each week with accur
 | D17 | No automatic export | User | |
 | D18 | **No LLM, no git, no Waybar in V1** | User | V1 descriptions are the user's notes, editable at the weekly confirm. |
 | D19 | Rules live in the DB; `lazytrack rules edit` round-trips them as TOML in `$EDITOR` | Proposed | One-key rules from the TUI must persist without rewriting a hand-edited file. A topic name the DB does not know is created on apply and listed as `+ topic <name>` in the confirm diff, so a typo is visible before Enter (amended in 0.3.0, issue #7). Leaving the editor unchanged after an error round discards the edit with a non-zero exit and keeps the text in a draft file. |
-| D20 | Approved days are frozen against rule changes | Proposed, from review | |
+| D20 | Approved days are frozen against rule changes | Proposed, from review | A day is approved by locking it (planned key `L`, separate from tidying with `T`; both land with the tidy plan, 0.3.0). A lock is a row in `days` ([`migrations/004_days.sql`](migrations/004_days.sql)): the tidied day, kept forever, and the start of the raw-text retention clock. Days are never locked automatically. Known limitation: frozen means attribution rebuilds only; a topic merge or rename after the lock still changes what `report` shows for that day, and expiry strips raw text the frozen copy never needed. |
 | D21 | One repo, one crate, feature-based modules; name and binary `lazytrack`, optional `lt` alias (ticket 22) | Proposed | Not multi-repo: one binary, one release, one version. See `docs/dev/architecture.md`. |
 | D22 | **Manual tracking comes first:** start/switch/stop a topic and start/stop a break from the TUI with one key | User | The tool is usable before any sensor exists. |
 | D23 | **Agent work while the user is away is tracked** and shown next to breaks | User | Marked `agent_only` so it can be reviewed and excluded. |
@@ -205,6 +205,7 @@ Window titles and Claude session titles are good matching input (`title_regex` a
 | A future LLM feature | Its payload type has no title field; adding one is a code change, not a config slip. V1 has no LLM call at all. |
 | The hook leaking into Claude's context | `lazytrack event claude` writes to the spool and prints nothing (§5.2). |
 | A coding agent reading the database | Same-user file permissions cannot stop this. `lazytrack setup` offers to add a deny rule for `~/.local/share/lazytrack/**` to Claude Code's settings. |
+| Raw text kept forever | A locked day's titles, branches, cwd and git remotes expire after `raw_retention_days` ([`src/core/config.rs`](src/core/config.rs)); only app class, topics, times and notes stay. See [docs/privacy.md](docs/privacy.md) "Retention". |
 | Tests and bug reports | Fixtures are synthetic. `lazytrack doctor` output contains counts, never titles. |
 
 ---
@@ -312,6 +313,7 @@ trait Tracker {
 | `d` | delete an interval / drop an agent-only block |
 | `n` | note |
 | `A` | approve day / week |
+| `T` / `L` | planned (tidy plan): tidy a day (preview only) / lock it, which approves it and starts the retention clock |
 | `x` | export |
 
 **CLI:** `lazytrack`, `lazytrack start [TOPIC]`, `lazytrack stop`, `lazytrack break`, `lazytrack setup`, `lazytrack doctor`, `lazytrack watch`, `lazytrack event <source>`, `lazytrack note`, `lazytrack status`, `lazytrack report [DAY|WEEK]`, `lazytrack reprocess`, `lazytrack rules edit`, `lazytrack topic rename OLD NEW`, `lazytrack topics sync`, `lazytrack export`.

@@ -27,8 +27,9 @@ src/
     review/          # inbox, overrides, approve
     report/          # day/week totals, Markdown/CSV
     export/          # Tracker trait, project sync, aggregation, outbox; trackers/toggl.rs
-    setup/           # lazytrack setup
-    health/          # lazytrack doctor: checks (counts and states only)
+    setup/           # lazytrack setup watcher|claude: systemd unit, Claude plugin and settings.json deny rule
+    retention/       # day locks (`days` table) and raw-text expiry of sensor rows; other features expire their own
+    health/          # lazytrack doctor and status --line: checks (counts and states only)
     update/          # update check, notice, lazytrack update (via curl and install.sh)
   tui/               # app shell, layout, key routing, theme
 migrations/          # NNN_name.sql
