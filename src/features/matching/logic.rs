@@ -380,7 +380,14 @@ pub fn parse_rules(
                 seen.insert((kind, d.pattern.clone()), n);
             }
         }
-        if let Some(name) = &d.topic {
+        if let Some(name) = &d.topic
+            && name.trim().is_empty()
+        {
+            errors.push(err(
+                n,
+                "topic is empty; remove the line for no topic".to_owned(),
+            ));
+        } else if let Some(name) = &d.topic {
             let lower = crate::core::fold_name(name.trim());
             d.topic = Some(
                 topics
@@ -707,6 +714,10 @@ mod tests {
         };
         assert!(one("[[rule]]\nkind = \"title_regex\"\npattern = \"(\"").contains("regex"));
         assert!(one("[[rule]]\nkind = \"window\"\npattern = \"x\"").contains("kind"));
+        assert!(
+            one("[[rule]]\nkind = \"cwd\"\npattern = \"/x\"\ntopic = \"  \"")
+                .contains("topic is empty")
+        );
         assert!(one("[[rule]]\nkind = \"cwd\"\npattern = \"/x\"\n[[rule]]\nkind = \"cwd\"\npattern = \"/x\"").contains("rule 2: same kind"));
         assert!(one("[[rule]]\nid = 8\nkind = \"cwd\"\npattern = \"/x\"").contains("unknown id 8"));
         assert!(
