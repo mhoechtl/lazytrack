@@ -2609,7 +2609,7 @@ mod tests {
     /// The exact day boundary of [`meeting_across_dst_splits_by_day`]: the cutoff
     /// 04:00 CET is 03:00Z, so Oct 24 gets 2.5 h and Oct 25 0.5 h.
     #[test]
-    #[ignore = "pre-existing: attribution::cutoffs_inside uses start offset at DST (see report)"]
+    #[ignore = "pre-existing: attribution::cutoffs_inside uses start offset at DST (ROADMAP 0.4.0 known issues)"]
     fn meeting_across_dst_splits_at_local_cutoff() {
         let ctx = meeting_ctx();
         let ms = |s: &str| s.parse::<jiff::Timestamp>().unwrap().as_millisecond();
