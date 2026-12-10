@@ -30,6 +30,8 @@ pub struct State {
     pub selected: usize,
     /// Inline pattern edit of the selected entry.
     pub edit: Option<(i64, TextInput)>,
+    /// `x` asked to unblock this rule; `y` confirms, any other key cancels.
+    pub confirm: Option<i64>,
     pub message: Option<String>,
     /// Local offset for the created dates.
     pub offset: jiff::tz::Offset,
@@ -43,6 +45,7 @@ impl Default for State {
             open: false,
             selected: 0,
             edit: None,
+            confirm: None,
             message: None,
             offset: jiff::tz::Offset::UTC,
         }
@@ -80,10 +83,11 @@ enum Row<'a> {
 }
 
 impl State {
-    /// True while the pattern edit has focus, so global letter keys must not fire.
+    /// True while the pattern edit has focus or the unblock question waits, so global
+    /// letter keys must not fire.
     #[must_use]
     pub fn is_typing(&self) -> bool {
-        self.edit.is_some()
+        self.edit.is_some() || self.confirm.is_some()
     }
 
     fn rows(&self) -> Vec<Row<'_>> {
@@ -145,6 +149,13 @@ fn on_key(state: &mut State, key: KeyEvent) -> Effect {
         return Effect::None;
     }
     state.message = None;
+    if let Some(id) = state.confirm.take() {
+        return if key.code == KeyCode::Char('y') {
+            Effect::Unblock(id)
+        } else {
+            Effect::None
+        };
+    }
     let rows = state.rows();
     let row = rows.get(state.selected).copied();
     match key.code {
@@ -169,10 +180,20 @@ fn on_key(state: &mut State, key: KeyEvent) -> Effect {
             }
             Effect::None
         }
-        KeyCode::Char('x') => match row {
-            Some(Row::Entry(e) | Row::Hidden(e)) => Effect::Unblock(e.rule_id),
-            _ => Effect::None,
-        },
+        KeyCode::Char('x') => {
+            if let Some(Row::Entry(e) | Row::Hidden(e)) = row {
+                let (id, msg) = (
+                    e.rule_id,
+                    format!(
+                        "unblock {}? titles are logged again. y to confirm",
+                        e.pattern
+                    ),
+                );
+                state.confirm = Some(id);
+                state.message = Some(msg);
+            }
+            Effect::None
+        }
         KeyCode::Char('H') => match row {
             Some(Row::Entry(e)) => Effect::Hide(e.rule_id),
             Some(Row::Hidden(e)) => Effect::Unhide(e.rule_id),
@@ -338,5 +359,16 @@ mod tests {
             },
         );
         assert_eq!(labels(&s), ["a", "b"]);
+    }
+
+    #[test]
+    fn x_unblocks_only_after_y() {
+        let mut s = loaded(vec![entry(1, "a")], vec![]);
+        assert_eq!(update(&mut s, key(KeyCode::Char('x'))), Effect::None);
+        assert!(s.is_typing(), "the question takes the next key");
+        assert_eq!(update(&mut s, key(KeyCode::Char('j'))), Effect::None);
+        assert!(!s.is_typing(), "any other key cancels");
+        update(&mut s, key(KeyCode::Char('x')));
+        assert_eq!(update(&mut s, key(KeyCode::Char('y'))), Effect::Unblock(1));
     }
 }
