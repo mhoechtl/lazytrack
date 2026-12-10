@@ -227,6 +227,14 @@ pub fn ingest_all(ctx: &mut Ctx, dirs: &Dirs) -> Report {
             return report;
         }
     };
+    if m.skipped_redact() > 0 {
+        // Fail closed like the sensor: a broken redact rule could have hidden this text.
+        report.problems.push(format!(
+            "{} redact rules do not compile, nothing ingested; fix them with lazytrack rules edit",
+            m.skipped_redact()
+        ));
+        return report;
+    }
     if skipped > 0 {
         report
             .problems
@@ -1755,6 +1763,36 @@ mod tests {
     use crate::core::db::open_in_memory;
     use crate::core::time::FixedClock;
     use crate::features::tracking;
+
+    #[test]
+    fn broken_redact_rule_stops_ingest() {
+        let mut ctx = Ctx {
+            db: open_in_memory().unwrap(),
+            clock: Box::new(FixedClock(at(0))),
+            config: Config::default(),
+        };
+        ctx.db
+            .conn()
+            .execute(
+                "INSERT INTO rules(kind, pattern, redact, created_at_ts, confirmed_at_ts)
+                 VALUES ('title_regex', '(', 1, 0, 0)",
+                [],
+            )
+            .unwrap();
+        let dirs = Dirs {
+            spool: None,
+            sensors: None,
+        };
+        let report = ingest_all(&mut ctx, &dirs);
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|p| p.contains("nothing ingested")),
+            "{:?}",
+            report.problems
+        );
+    }
 
     #[test]
     fn hook_redact_fails_closed_on_a_refused_db() {

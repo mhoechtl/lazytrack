@@ -137,6 +137,8 @@ pub struct Matcher {
     /// Compiled `note_regex` of the rules that have a valid one.
     pub(super) notes: Vec<(i64, Regex)>,
     pub(super) default_note: Option<Regex>,
+    /// Redact rules that did not compile.
+    pub(super) skipped_redact: usize,
 }
 
 /// A rule as written in the `lazytrack rules edit` file. `topic` is a topic name.
