@@ -444,6 +444,135 @@ pub fn blocks(allocs: &[Allocation]) -> Vec<Block> {
     out
 }
 
+/// Longest block (seconds) the overview absorbs into the surrounding same-topic row
+/// (spec S4). The one absorb threshold: tidy (plan 06) imports it instead of a setting.
+/// Below [`SANDWICH_MAX_S`]: attribution fills gaps up to two minutes, but the overview
+/// only hides what is clearly a glance (ticket 14's 40 s Slack check), so a full minute
+/// of real work never disappears from the list.
+pub const ABSORB_MAX_S: i64 = 60;
+
+/// Blocks shorter than this (seconds) that nothing absorbed fold into a per-topic
+/// "+N short" row. Half of [`ABSORB_MAX_S`]: a visit worth half a minute is noise on
+/// its own, but one the overview can still show beside its neighbours.
+pub const MIN_BLOCK_S: i64 = 30;
+
+/// One overview row (spec S4). Display only: stored blocks and totals are untouched.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DisplayBlock {
+    /// The row itself. When rows merged, `start..end` spans them and `share_seconds` is
+    /// the surrounding topic's own seconds, so `share_seconds + absorbed_s` is the row's
+    /// whole share.
+    pub block: Block,
+    /// Seconds of other topics absorbed into this row ("Noise"). They still count to
+    /// their own topic in every total; only this row hides them.
+    pub absorbed_s: i64,
+    /// Blocks absorbed into this row, or folded into this "+N short" remainder row.
+    pub short_count: u32,
+}
+
+impl DisplayBlock {
+    fn plain(block: Block) -> Self {
+        Self {
+            block,
+            absorbed_s: 0,
+            short_count: 0,
+        }
+    }
+}
+
+/// Fold overview noise into display rows (spec S4). Timer (non-agent-only) blocks only;
+/// agent-only blocks pass through untouched. A run of blocks shorter than
+/// `absorb_max_s` that sits between two blocks of one other topic (each gap and the
+/// run's whole span at most `absorb_max_s`) is absorbed: the two neighbours become one
+/// row with the run in `absorbed_s`. Remaining blocks shorter than `min_block_s` fold
+/// into one remainder row per topic and day. The sum of `share_seconds + absorbed_s`
+/// over all rows equals the sum over `blocks`; per-topic totals are always read from the
+/// raw blocks, never from these rows. Rows come out in start order.
+#[must_use]
+pub fn display_blocks(blocks: &[Block], absorb_max_s: i64, min_block_s: i64) -> Vec<DisplayBlock> {
+    let mut sorted: Vec<&Block> = blocks.iter().collect();
+    sorted.sort_by_key(|b| (b.start.utc, order_key(b.topic)));
+    let mut rows: Vec<DisplayBlock> = Vec::new();
+    let mut loose: Vec<Block> = Vec::new();
+    // Index into `rows` of the last absorbing-capable (long, timer) row.
+    let mut anchor: Option<usize> = None;
+    let mut run: Vec<&Block> = Vec::new();
+    for b in sorted {
+        if b.agent_only {
+            rows.push(DisplayBlock::plain(b.clone()));
+            continue;
+        }
+        if b.share_seconds < absorb_max_s {
+            if let Some(last) = run.last()
+                && sec(b.start) - sec(last.end) > absorb_max_s
+            {
+                loose.extend(run.drain(..).cloned());
+            }
+            if run.is_empty() && !anchor.is_some_and(|a| near(&rows[a].block, b, absorb_max_s)) {
+                loose.push(b.clone());
+                continue;
+            }
+            run.push(b);
+            continue;
+        }
+        let merged = anchor.filter(|&a| {
+            let l = &rows[a].block;
+            !run.is_empty()
+                && l.topic == b.topic
+                && l.day == b.day
+                && sec(b.start) - sec(l.end) <= absorb_max_s
+                && sec(b.start) - sec(l.end) >= 0
+                && run.iter().all(|r| r.topic != l.topic && r.day == l.day)
+        });
+        if let Some(a) = merged {
+            let row = &mut rows[a];
+            row.block.end = b.end;
+            row.block.share_seconds += b.share_seconds;
+            row.absorbed_s += run.iter().map(|r| r.share_seconds).sum::<i64>();
+            row.short_count += u32::try_from(run.len()).unwrap_or(u32::MAX);
+            run.clear();
+            continue;
+        }
+        loose.extend(run.drain(..).cloned());
+        rows.push(DisplayBlock::plain(b.clone()));
+        anchor = Some(rows.len() - 1);
+    }
+    loose.extend(run.drain(..).cloned());
+    // Fold what nothing absorbed: tiny blocks into one remainder per topic and day.
+    let mut remainders: Vec<DisplayBlock> = Vec::new();
+    for b in loose {
+        if b.share_seconds >= min_block_s {
+            rows.push(DisplayBlock::plain(b));
+        } else if let Some(r) = remainders
+            .iter_mut()
+            .find(|r| r.block.topic == b.topic && r.block.day == b.day)
+        {
+            if b.start.utc < r.block.start.utc {
+                r.block.start = b.start;
+            }
+            if b.end.utc > r.block.end.utc {
+                r.block.end = b.end;
+            }
+            r.block.share_seconds += b.share_seconds;
+            r.short_count += 1;
+        } else {
+            remainders.push(DisplayBlock {
+                block: b,
+                absorbed_s: 0,
+                short_count: 1,
+            });
+        }
+    }
+    rows.extend(remainders);
+    rows.sort_by_key(|r| (r.block.start.utc, order_key(r.block.topic)));
+    rows
+}
+
+/// `b` starts within `max_s` after `left` ends, on the same day.
+fn near(left: &Block, b: &Block, max_s: i64) -> bool {
+    left.day == b.day && (0..=max_s).contains(&(sec(b.start) - sec(left.end)))
+}
+
 /// Index of the block that owns a note at `at`: the densest block covering it
 /// (`share_seconds` per wall-clock second), so the timer's block wins over a shared
 /// agent block. Ties go to the earliest index. `None` when no block covers `at`.
@@ -1168,5 +1297,130 @@ mod tests {
         assert_eq!(note_owner(&tie, i(T).utc), Some(0));
         // End is exclusive; outside every block is None.
         assert_eq!(note_owner(&b, i(T + H).utc), None);
+    }
+    fn tb(topic: i64, s: i64, e: i64, agent_only: bool) -> Block {
+        Block {
+            topic: Some(topic),
+            ..blk(s, e, e - s, agent_only)
+        }
+    }
+
+    #[test]
+    fn absorb_short_interruption_into_surrounding_row() {
+        // 40 s Slack glance between two Acme blocks (ticket 14).
+        let b = [
+            tb(A, T, T + 10 * MIN, false),
+            tb(B, T + 10 * MIN + 5, T + 10 * MIN + 45, false),
+            tb(A, T + 10 * MIN + 50, T + 20 * MIN, false),
+        ];
+        let d = display_blocks(&b, ABSORB_MAX_S, MIN_BLOCK_S);
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].block.topic, Some(A));
+        assert_eq!((d[0].block.start, d[0].block.end), (b[0].start, b[2].end));
+        assert_eq!(d[0].absorbed_s, 40);
+        assert_eq!(d[0].short_count, 1);
+        // Own seconds stay A's; the whole row adds up to the raw sum.
+        assert_eq!(d[0].block.share_seconds, 10 * MIN + (10 * MIN - 50));
+        assert_eq!(
+            d[0].block.share_seconds + d[0].absorbed_s,
+            10 * MIN + (10 * MIN - 50) + 40
+        );
+    }
+
+    #[test]
+    fn long_or_unsurrounded_blocks_are_not_absorbed() {
+        let long = [
+            tb(A, T, T + 10 * MIN, false),
+            tb(B, T + 10 * MIN, T + 10 * MIN + ABSORB_MAX_S, false),
+            tb(A, T + 11 * MIN, T + 20 * MIN, false),
+        ];
+        assert_eq!(display_blocks(&long, ABSORB_MAX_S, MIN_BLOCK_S).len(), 3);
+        let edge = [
+            tb(A, T, T + 10 * MIN, false),
+            tb(B, T + 10 * MIN, T + 10 * MIN + 40, false),
+            tb(C, T + 10 * MIN + 40, T + 20 * MIN, false),
+        ];
+        let d = display_blocks(&edge, ABSORB_MAX_S, MIN_BLOCK_S);
+        assert_eq!(d.len(), 3);
+        assert!(d.iter().all(|r| r.absorbed_s == 0));
+    }
+
+    #[test]
+    fn tiny_blocks_fold_into_per_topic_remainder() {
+        let b = [
+            tb(A, T, T + 10 * MIN, false),
+            tb(B, T + 11 * MIN, T + 11 * MIN + 10, false),
+            tb(B, T + 13 * MIN, T + 13 * MIN + 5, false),
+            tb(C, T + 15 * MIN, T + 20 * MIN, false),
+        ];
+        let d = display_blocks(&b, ABSORB_MAX_S, MIN_BLOCK_S);
+        assert_eq!(d.len(), 3);
+        let r = d.iter().find(|r| r.block.topic == Some(B)).unwrap();
+        assert_eq!((r.block.share_seconds, r.short_count), (15, 2));
+    }
+
+    #[test]
+    fn agent_only_never_absorbed() {
+        let b = [
+            tb(A, T, T + 10 * MIN, false),
+            tb(B, T + 10 * MIN + 5, T + 10 * MIN + 25, true),
+            tb(A, T + 10 * MIN + 30, T + 20 * MIN, false),
+        ];
+        let d = display_blocks(&b, ABSORB_MAX_S, MIN_BLOCK_S);
+        assert_eq!(d.len(), 3);
+        assert!(d.iter().all(|r| r.absorbed_s == 0 && r.short_count == 0));
+        // An agent-only block is never a surrounding row either.
+        let c = [
+            tb(A, T, T + 20, true),
+            tb(B, T + 25, T + 45, false),
+            tb(A, T + 50, T + 70, true),
+        ];
+        assert_eq!(display_blocks(&c, 100, 0).len(), 3);
+    }
+
+    #[test]
+    fn totals_unchanged_by_display() {
+        // Deterministic pseudo-random blocks; total seconds and every row's accounting hold.
+        let mut x: u64 = 0x2545_F491_4F6C_DD1D;
+        let mut next = move |m: i64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            i64::try_from(x % u64::try_from(m).unwrap()).unwrap()
+        };
+        for _ in 0..200 {
+            let mut t = T;
+            let mut b = Vec::new();
+            for _ in 0..=next(12) {
+                t += next(90);
+                let len = next(200) + 1;
+                b.push(tb(next(3), t, t + len, next(6) == 0));
+                t += len;
+            }
+            let rows = display_blocks(&b, ABSORB_MAX_S, MIN_BLOCK_S);
+            let raw: i64 = b.iter().map(|x| x.share_seconds).sum();
+            let shown: i64 = rows
+                .iter()
+                .map(|r| r.block.share_seconds + r.absorbed_s)
+                .sum();
+            assert_eq!(raw, shown);
+            let agent = |v: i64, f: bool| {
+                v + rows
+                    .iter()
+                    .filter(|r| r.block.agent_only == f)
+                    .map(|r| r.block.share_seconds)
+                    .sum::<i64>()
+            };
+            let raw_agent: i64 = b
+                .iter()
+                .filter(|x| x.agent_only)
+                .map(|x| x.share_seconds)
+                .sum();
+            assert_eq!(agent(0, true), raw_agent);
+            // Without absorbing or folding, rows are the blocks.
+            let same = display_blocks(&b, 0, 0);
+            assert_eq!(same.len(), b.len());
+            assert!(same.iter().all(|r| r.absorbed_s == 0 && r.short_count == 0));
+        }
     }
 }
