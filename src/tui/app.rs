@@ -786,6 +786,8 @@ fn load_today(ctx: &Ctx) -> Result<service::Today, String> {
     let mut today = service::today(ctx).map_err(|e| e.to_string())?;
     today.status = review::service::status(ctx).map_err(|e| e.to_string())?;
     today.context_hint = compose::active_hint(ctx).map_err(|e| e.to_string())?;
+    let day = day_of(today.now, ctx.config.day_cutoff);
+    today.locked = tidy::service::is_locked(ctx, day).map_err(|e| e.to_string())?;
     let spans = review::service::rows(ctx).map_err(|e| e.to_string())?;
     let cutoff = ctx.config.day_cutoff;
     let day = day_of(today.now, cutoff);

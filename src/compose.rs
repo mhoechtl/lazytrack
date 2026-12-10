@@ -4243,6 +4243,17 @@ mod tidy_tests {
     }
 
     #[test]
+    fn lock_future_day_is_refused() {
+        let mut ctx = ctx_at(T);
+        let tomorrow = Day(day().0.tomorrow().unwrap());
+        assert!(matches!(
+            tidy::service::lock(&mut ctx, tomorrow, &gather),
+            Err(tidy::Error::Future)
+        ));
+        assert!(!tidy::service::is_locked(&ctx, tomorrow).unwrap());
+    }
+
+    #[test]
     fn lock_with_gap_leaves_it() {
         let mut ctx = ctx_at(T);
         timer(&mut ctx, "a", 0, 30, T);

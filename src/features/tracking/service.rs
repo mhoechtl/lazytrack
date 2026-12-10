@@ -616,6 +616,9 @@ pub struct Today {
     /// Topic of the active context hint (spec S5); filled by the TUI loader, which
     /// knows the away spans.
     pub context_hint: Option<Topic>,
+    /// Today is locked: attribution stops until it is unlocked. Filled by the TUI
+    /// loader, which knows the lock.
+    pub locked: bool,
 }
 
 /// Read model for the TUI Today view.
@@ -670,6 +673,7 @@ pub fn today(ctx: &Ctx) -> Result<Today, Error> {
         now,
         end_hint: overnight_hint(ctx)?,
         context_hint: None,
+        locked: false,
     })
 }
 

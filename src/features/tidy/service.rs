@@ -60,12 +60,17 @@ pub fn drop_gap_agent(ctx: &mut Ctx, row: &Row, gather: &Gather) -> Result<(), E
 /// Lock `day` (the user's `L` / `lazytrack lock`; the only caller of
 /// `retention::lock`): refresh and tidy what the data says now, then store it with a
 /// new undo batch in one transaction, so `u` unlocks until the raw text expires.
-/// Gaps stay as they are. Today locks too and says so with [`LockNote::Today`].
+/// Gaps stay as they are. Today locks too and says so with [`LockNote::Today`]; a
+/// day after today is refused, since a lock stops its attribution.
 pub fn lock(
     ctx: &mut Ctx,
     day: Day,
     gather: &Gather,
 ) -> Result<(TidyDay, Option<LockNote>), Error> {
+    let today = day_of(ctx.clock.now(), ctx.config.day_cutoff);
+    if day > today {
+        return Err(Error::Future);
+    }
     if retention::is_locked(ctx.db.conn(), day)? {
         return Err(Error::Locked);
     }
@@ -77,7 +82,7 @@ pub fn lock(
     let batch = review::new_batch_in(&tx, now.utc)?;
     retention::lock(&tx, day, &json, now.utc, batch)?;
     tx.commit().map_err(core)?;
-    let note = (day == day_of(now, ctx.config.day_cutoff)).then_some(LockNote::Today);
+    let note = (day == today).then_some(LockNote::Today);
     Ok((tidied, note))
 }
 

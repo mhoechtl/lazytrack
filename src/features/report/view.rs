@@ -13,8 +13,7 @@ use crate::core::time::Day;
 /// Keys this view handles, for the hint bar.
 pub const HINTS: &[(&str, &str)] = &[("h l", "day"), ("T", "tidy"), ("L", "lock"), ("u", "undo")];
 
-/// Marks a locked day in the header.
-pub const LOCK_MARK: &str = "\u{1f512}";
+use crate::features::tracking::view::LOCK_MARK;
 
 #[derive(Default)]
 pub struct State {
