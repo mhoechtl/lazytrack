@@ -24,9 +24,13 @@ CREATE TABLE calendar_events (
   end_ms         INTEGER NOT NULL,
   title          TEXT,
   tentative      INTEGER NOT NULL,
-  day            TEXT NOT NULL,
-  UNIQUE (source_id, uid, recurrence_ms)
+  day            TEXT NOT NULL
 ) STRICT;
+
+-- One occurrence per day: an edit moving it to another day never touches a locked
+-- day's row. A missing RECURRENCE-ID counts as one value (-1), not distinct NULLs.
+CREATE UNIQUE INDEX calendar_events_key
+  ON calendar_events(source_id, uid, COALESCE(recurrence_ms, -1), day);
 
 CREATE INDEX calendar_events_start ON calendar_events(start_ms);
 CREATE INDEX calendar_events_day ON calendar_events(source_id, day);

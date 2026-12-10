@@ -64,6 +64,8 @@ pub struct Source {
     pub last_attempt_ms: Option<i64>,
     pub last_ok_ms: Option<i64>,
     pub last_status: Option<String>,
+    /// Raw text: the address guessed as the feed owner's.
+    pub owner_email: Option<String>,
 }
 
 /// Fetch bookkeeping written after each sync attempt.
@@ -112,8 +114,6 @@ impl fmt::Debug for Meeting {
 /// Every failure the calendar feature can report. Variants carry ids, never text.
 pub enum Error {
     Core(crate::core::error::Error),
-    /// A stored row has a value this build does not know (source id).
-    BadRow(i64),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -122,7 +122,6 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Core(e) => e.fmt(f),
-            Self::BadRow(id) => write!(f, "calendar {id}: unreadable stored row"),
         }
     }
 }
@@ -138,7 +137,6 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Core(e) => Some(e),
-            Self::BadRow(_) => None,
         }
     }
 }

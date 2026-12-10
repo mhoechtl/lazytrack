@@ -1,8 +1,11 @@
 //! The only code touching `calendar_sources` and `calendar_events`.
 
+use std::collections::BTreeSet;
+
+use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ValueRef};
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::model::{Error, FetchState, Meeting, NewEvent, Result, SecretUrl, Source, SourceKind};
+use super::model::{FetchState, Meeting, NewEvent, Result, SecretUrl, Source, SourceKind};
 use crate::core::time::Day;
 
 fn day_text(d: Day) -> String {
@@ -10,28 +13,27 @@ fn day_text(d: Day) -> String {
 }
 
 const SOURCE_COLS: &str = "id, kind, url, etag, last_modified, last_attempt_ms, last_ok_ms, \
-                           last_status";
+                           last_status, owner_email";
 
-fn source_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(Source, bool)> {
-    let kind: String = r.get(1)?;
-    let parsed = SourceKind::parse(&kind);
-    Ok((
-        Source {
-            id: r.get(0)?,
-            kind: parsed.unwrap_or(SourceKind::File),
-            url: SecretUrl::new(r.get(2)?),
-            etag: r.get(3)?,
-            last_modified: r.get(4)?,
-            last_attempt_ms: r.get(5)?,
-            last_ok_ms: r.get(6)?,
-            last_status: r.get(7)?,
-        },
-        parsed.is_some(),
-    ))
+/// An unknown stored kind fails the read; the error names no value.
+impl FromSql for SourceKind {
+    fn column_result(v: ValueRef<'_>) -> FromSqlResult<Self> {
+        Self::parse(v.as_str()?).ok_or(FromSqlError::InvalidType)
+    }
 }
 
-fn checked((s, ok): (Source, bool)) -> Result<Source> {
-    if ok { Ok(s) } else { Err(Error::BadRow(s.id)) }
+fn source_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Source> {
+    Ok(Source {
+        id: r.get(0)?,
+        kind: r.get(1)?,
+        url: SecretUrl::new(r.get(2)?),
+        etag: r.get(3)?,
+        last_modified: r.get(4)?,
+        last_attempt_ms: r.get(5)?,
+        last_ok_ms: r.get(6)?,
+        last_status: r.get(7)?,
+        owner_email: r.get(8)?,
+    })
 }
 
 /// Store a new source and return its id.
@@ -53,27 +55,35 @@ pub fn sources(conn: &Connection) -> Result<Vec<Source>> {
     let mut st = conn.prepare(&format!(
         "SELECT {SOURCE_COLS} FROM calendar_sources ORDER BY id"
     ))?;
-    let rows = st
+    Ok(st
         .query_map([], source_row)?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    rows.into_iter().map(checked).collect()
+        .collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
 pub fn source(conn: &Connection, id: i64) -> Result<Option<Source>> {
-    conn.query_row(
-        &format!("SELECT {SOURCE_COLS} FROM calendar_sources WHERE id = ?1"),
-        [id],
-        source_row,
-    )
-    .optional()?
-    .map(checked)
-    .transpose()
+    Ok(conn
+        .query_row(
+            &format!("SELECT {SOURCE_COLS} FROM calendar_sources WHERE id = ?1"),
+            [id],
+            source_row,
+        )
+        .optional()?)
 }
 
 /// Delete the source; its events follow through `ON DELETE CASCADE`. False when absent.
-/// Events of locked days go too: the frozen tidied day in `days` keeps what was locked.
+/// Events of locked days go too, on purpose: a locked day is frozen in its allocations
+/// and `refresh` never rebuilds it, so the stored meetings are no longer read.
 pub fn delete_source(conn: &Connection, id: i64) -> Result<bool> {
     Ok(conn.execute("DELETE FROM calendar_sources WHERE id = ?1", [id])? > 0)
+}
+
+/// The address guessed as the feed owner's (raw text), or `None` when there is none.
+pub fn set_owner_email(conn: &Connection, id: i64, email: Option<&str>) -> Result<()> {
+    conn.execute(
+        "UPDATE calendar_sources SET owner_email = ?2 WHERE id = ?1",
+        params![id, email],
+    )?;
+    Ok(())
 }
 
 pub fn set_fetch_state(conn: &Connection, id: i64, st: &FetchState) -> Result<()> {
@@ -93,8 +103,9 @@ pub fn set_fetch_state(conn: &Connection, id: i64, st: &FetchState) -> Result<()
 }
 
 /// Replace the source's events of `days` with those of `events` that fall on them.
-/// Events on other days are ignored, and other days' rows are never touched. Run it
-/// inside the caller's transaction so a sync is all or nothing.
+/// Events on other days are ignored, and other days' rows are never touched: the key
+/// includes `day`, and the insert never replaces. Incoming duplicates of a key keep the
+/// first. Run it inside the caller's transaction so a sync is all or nothing.
 pub fn replace_events(
     conn: &Connection,
     source_id: i64,
@@ -106,11 +117,16 @@ pub fn replace_events(
         del.execute(params![source_id, day_text(*d)])?;
     }
     let mut ins = conn.prepare(
-        "INSERT OR REPLACE INTO calendar_events \
+        "INSERT INTO calendar_events \
          (source_id, uid, recurrence_ms, start_ms, end_ms, title, tentative, day) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
     )?;
-    for e in events.iter().filter(|e| days.contains(&e.day)) {
+    let mut seen = BTreeSet::new();
+    for e in events
+        .iter()
+        .filter(|e| days.contains(&e.day))
+        .filter(|e| seen.insert((e.uid.as_str(), e.recurrence_ms, e.day)))
+    {
         ins.execute(params![
             source_id,
             e.uid,
@@ -214,6 +230,65 @@ mod tests {
         replace_events(c, id, &[day(a)], &evs).unwrap();
         replace_events(c, id, &[day(a)], &evs).unwrap();
         assert_eq!(events_between(c, 0, 100).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn same_key_on_another_day_survives() {
+        let db = open_in_memory().unwrap();
+        let c = db.conn();
+        let id = insert_source(c, SourceKind::File, &url(), 1).unwrap();
+        let (a, b) = ("2026-12-01", "2026-12-02");
+        let mut on_a = ev("u", a, 10);
+        on_a.recurrence_ms = Some(7);
+        replace_events(c, id, &[day(a)], &[on_a]).unwrap();
+        let mut on_b = ev("u", b, 20);
+        on_b.recurrence_ms = Some(7);
+        replace_events(c, id, &[day(b)], &[on_b.clone(), on_b]).unwrap();
+        let starts: Vec<i64> = events_between(c, 0, 100)
+            .unwrap()
+            .iter()
+            .map(|m| m.start.as_millisecond())
+            .collect();
+        assert_eq!(starts, vec![10, 20]);
+    }
+
+    #[test]
+    fn null_recurrence_is_one_key() {
+        let db = open_in_memory().unwrap();
+        let c = db.conn();
+        let id = insert_source(c, SourceKind::File, &url(), 1).unwrap();
+        let a = "2026-12-01";
+        replace_events(c, id, &[day(a)], &[ev("x", a, 10), ev("x", a, 30)]).unwrap();
+        assert_eq!(events_between(c, 0, 100).unwrap().len(), 1);
+        let dup = c.execute(
+            "INSERT INTO calendar_events(source_id, uid, start_ms, end_ms, tentative, day) \
+             VALUES (?1, 'x', 50, 60, 0, ?2)",
+            params![id, a],
+        );
+        assert!(dup.is_err());
+    }
+
+    #[test]
+    fn unknown_kind_is_an_error() {
+        let db = open_in_memory().unwrap();
+        let c = db.conn();
+        let id = insert_source(c, SourceKind::File, &url(), 1).unwrap();
+        c.execute("PRAGMA ignore_check_constraints = ON", [])
+            .unwrap();
+        c.execute("UPDATE calendar_sources SET kind = 'x' WHERE id = ?1", [id])
+            .unwrap();
+        assert!(source(c, id).is_err());
+        assert!(sources(c).is_err());
+    }
+
+    #[test]
+    fn owner_email_round_trips() {
+        let db = open_in_memory().unwrap();
+        let c = db.conn();
+        let id = insert_source(c, SourceKind::Url, &url(), 1).unwrap();
+        set_owner_email(c, id, Some("me@example.com")).unwrap();
+        let s = source(c, id).unwrap().unwrap();
+        assert_eq!(s.owner_email.as_deref(), Some("me@example.com"));
     }
 
     #[test]
