@@ -284,6 +284,31 @@ pub fn with_errors(text: &str, errors: &[RuleError]) -> String {
     out
 }
 
+/// What `rules edit` does with the text the editor left behind.
+#[derive(Debug, PartialEq, Eq)]
+pub enum EditOutcome {
+    /// Same as the stored rules: nothing to do.
+    Unchanged,
+    /// Left unchanged after an error round: the user gave up.
+    Discarded,
+    /// Changed: validate it.
+    Check,
+}
+
+/// `shown` is what lazytrack wrote to the file this round; `errored` is whether
+/// `shown` carries error notes from a failed round. Reverting to the stored rules
+/// after an error round is `Unchanged`, not `Discarded`.
+#[must_use]
+pub fn edit_outcome(edited: &str, shown: &str, original: &str, errored: bool) -> EditOutcome {
+    if strip_errors(edited) == strip_errors(original) {
+        EditOutcome::Unchanged
+    } else if errored && edited == shown {
+        EditOutcome::Discarded
+    } else {
+        EditOutcome::Check
+    }
+}
+
 fn err(rule: usize, message: String) -> RuleError {
     RuleError {
         rule: Some(rule),
@@ -293,7 +318,8 @@ fn err(rule: usize, message: String) -> RuleError {
 
 /// Parse and validate an edited rules file. `topics` are `(id, name)` of every topic;
 /// `known_ids` are ids of stored rules. Topic names are matched case-insensitively and
-/// returned in their stored spelling; an unknown name is an error, never a new topic.
+/// returned in their stored spelling; an unknown name is kept trimmed in the user's
+/// spelling and created on apply (see [`new_topics`]).
 pub fn parse_rules(
     text: &str,
     topics: &[(i64, String)],
@@ -354,18 +380,21 @@ pub fn parse_rules(
                 seen.insert((kind, d.pattern.clone()), n);
             }
         }
-        if let Some(name) = &d.topic {
+        if let Some(name) = &d.topic
+            && name.trim().is_empty()
+        {
+            errors.push(err(
+                n,
+                "topic is empty; remove the line for no topic".to_owned(),
+            ));
+        } else if let Some(name) = &d.topic {
             let lower = crate::core::fold_name(name.trim());
-            match topics
-                .iter()
-                .find(|(_, t)| crate::core::fold_name(t) == lower)
-            {
-                Some((_, t)) => d.topic = Some(t.clone()),
-                None => errors.push(err(
-                    n,
-                    format!("unknown topic \"{name}\"; start it once with `lazytrack start` first"),
-                )),
-            }
+            d.topic = Some(
+                topics
+                    .iter()
+                    .find(|(_, t)| crate::core::fold_name(t) == lower)
+                    .map_or_else(|| name.trim().to_owned(), |(_, t)| t.clone()),
+            );
         }
         out.push(d);
     }
@@ -374,6 +403,24 @@ pub fn parse_rules(
     } else {
         Err(errors)
     }
+}
+
+/// Topic names in `docs` that no topic in `topics` has (compared with
+/// [`fold_name`](crate::core::fold_name)), once each in file order, first spelling wins.
+#[must_use]
+pub fn new_topics(docs: &[RuleDoc], topics: &[(i64, String)]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for name in docs.iter().filter_map(|d| d.topic.as_deref()) {
+        let lower = crate::core::fold_name(name);
+        let known = topics
+            .iter()
+            .any(|(_, t)| crate::core::fold_name(t) == lower)
+            || out.iter().any(|t| crate::core::fold_name(t) == lower);
+        if !known {
+            out.push(name.to_owned());
+        }
+    }
+    out
 }
 
 /// Added (no id), changed (id with other fields) and removed (id gone) rules.
@@ -444,6 +491,26 @@ mod tests {
 
     fn hit(m: &Matcher, s: &Subject<'_>) -> Option<i64> {
         m.resolve(s).map(|h| h.rule_id)
+    }
+
+    #[test]
+    fn edit_outcome_cases() {
+        let orig = "a\n";
+        let bad = with_errors("b\n", &[err(1, "x".to_owned())]);
+        assert_eq!(
+            edit_outcome(orig, orig, orig, false),
+            EditOutcome::Unchanged
+        );
+        assert_eq!(edit_outcome("b\n", orig, orig, false), EditOutcome::Check);
+        // issue #7: reopened with errors, quit without changes
+        assert_eq!(edit_outcome(&bad, &bad, orig, true), EditOutcome::Discarded);
+        // edited after the error round
+        assert_eq!(edit_outcome("c\n", &bad, orig, true), EditOutcome::Check);
+        // reverted to stored rules after the error round
+        assert_eq!(
+            edit_outcome(&with_errors(orig, &[]), &bad, orig, true),
+            EditOutcome::Unchanged
+        );
     }
 
     #[test]
@@ -625,6 +692,17 @@ mod tests {
     }
 
     #[test]
+    fn unknown_topic_is_kept_and_listed() {
+        let text = "[[rule]]\nkind = \"cwd\"\npattern = \"/x\"\ntopic = \" Foo \"\n\
+                    [[rule]]\nkind = \"cwd\"\npattern = \"/y\"\ntopic = \"foo\"\n\
+                    [[rule]]\nkind = \"cwd\"\npattern = \"/z\"\ntopic = \"ACME\"";
+        let docs = parse_rules(text, &topics(), &[7]).unwrap();
+        assert_eq!(docs[0].topic.as_deref(), Some("Foo"));
+        assert_eq!(docs[2].topic.as_deref(), Some("Acme"));
+        assert_eq!(new_topics(&docs, &topics()), vec!["Foo".to_owned()]);
+    }
+
+    #[test]
     fn validation_errors() {
         let bad = |text: &str| parse_rules(text, &topics(), &[7]).unwrap_err();
         let one = |text: &str| {
@@ -637,8 +715,8 @@ mod tests {
         assert!(one("[[rule]]\nkind = \"title_regex\"\npattern = \"(\"").contains("regex"));
         assert!(one("[[rule]]\nkind = \"window\"\npattern = \"x\"").contains("kind"));
         assert!(
-            one("[[rule]]\nkind = \"cwd\"\npattern = \"/x\"\ntopic = \"nope\"")
-                .contains("unknown topic")
+            one("[[rule]]\nkind = \"cwd\"\npattern = \"/x\"\ntopic = \"  \"")
+                .contains("topic is empty")
         );
         assert!(one("[[rule]]\nkind = \"cwd\"\npattern = \"/x\"\n[[rule]]\nkind = \"cwd\"\npattern = \"/x\"").contains("rule 2: same kind"));
         assert!(one("[[rule]]\nid = 8\nkind = \"cwd\"\npattern = \"/x\"").contains("unknown id 8"));

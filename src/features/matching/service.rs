@@ -66,6 +66,8 @@ pub struct Plan {
     pub diff: Diff,
     /// Whether past sessions must be scrubbed.
     pub scrub: bool,
+    /// Topic names no topic has yet; `apply` creates them.
+    pub new_topics: Vec<String>,
 }
 
 /// Parse and validate an edited file against the stored rules.
@@ -79,16 +81,18 @@ pub fn plan(conn: &Connection, text: &str) -> Result<std::result::Result<Plan, V
     Ok(logic::parse_rules(text, &names, &ids).map(|new| {
         let diff = logic::diff(&old, &new);
         let scrub = logic::needs_scrub(&old, &diff);
+        let new_topics = logic::new_topics(&new, &names);
         Plan {
             old,
             new,
             diff,
             scrub,
+            new_topics,
         }
     }))
 }
 
-/// Write a plan's changes, then run `after` (scrub and re-assign sessions) in the same
+/// Create the plan's new topics, write its rule changes, then run `after` (scrub and re-assign sessions) in the same
 /// transaction. With `commit = false` everything is rolled back: a dry run that
 /// returns what `after` reports. A scrub is followed by a WAL checkpoint so the old
 /// text leaves the `-wal` file too.
@@ -99,7 +103,12 @@ pub fn apply(
     commit: bool,
     after: impl FnOnce(&Connection, bool) -> Result<usize>,
 ) -> Result<usize> {
-    let topics = topics(conn)?;
+    let tx = conn.transaction()?;
+    let now = jiff::Timestamp::from_millisecond(now_ms)?;
+    for name in &plan.new_topics {
+        tracking::service::named(&tx, name, now)?;
+    }
+    let topics = topics(&tx)?;
     let topic_id = |d: &RuleDoc| {
         d.topic.as_ref().and_then(|n| {
             topics
@@ -108,7 +117,6 @@ pub fn apply(
                 .map(|(id, _, _)| *id)
         })
     };
-    let tx = conn.transaction()?;
     for id in &plan.diff.removed {
         store::delete(&tx, *id)?;
     }
@@ -177,6 +185,30 @@ pub fn record_hits(conn: &Connection, ids: &[i64], now_ms: i64) -> Result<()> {
 mod tests {
     use super::*;
     use crate::core::db;
+
+    #[test]
+    fn apply_creates_unknown_topic_only_on_commit() {
+        let mut handle = db::open_in_memory().unwrap();
+        let c = handle.conn_mut();
+        let text = "[[rule]]\nkind = \"cwd\"\npattern = \"/w/foo\"\ntopic = \"foo\"\n\
+                    [[rule]]\nkind = \"cwd\"\npattern = \"/w/bar\"\ntopic = \"Foo\"\n";
+        let pl = plan(c, text).unwrap().unwrap();
+        assert_eq!(pl.new_topics, vec!["foo".to_owned()]);
+        let count = |c: &Connection| -> i64 {
+            c.query_row("SELECT count(*) FROM topics", [], |r| r.get(0))
+                .unwrap()
+        };
+        apply(c, &pl, 9, false, |_, _| Ok(0)).unwrap();
+        assert_eq!(count(c), 0, "dry run creates nothing");
+        apply(c, &pl, 9, true, |_, _| Ok(0)).unwrap();
+        assert_eq!(count(c), 1);
+        let id: i64 = c
+            .query_row("SELECT id FROM topics WHERE name = 'foo'", [], |r| r.get(0))
+            .unwrap();
+        let rules = store::all(c).unwrap();
+        assert_eq!(rules.len(), 2);
+        assert!(rules.iter().all(|r| r.topic_id == Some(id)));
+    }
 
     #[test]
     fn apply_keeps_stats_of_unchanged_and_swaps_patterns() {

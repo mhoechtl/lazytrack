@@ -331,7 +331,7 @@ pub fn attach_topic_notes(
 
 /// Put each note on exactly one Today row. The owner is the report's rule
 /// ([`attribution::logic::note_owner`]) over `day`'s blocks: an agent-only owner sends the
-/// note to its agent row; anything else goes to the non-agent row covering the note
+/// note to the agent row built from it (one of a session row's `parts`); anything else goes to the non-agent row covering the note
 /// (blocks merge same-topic neighbours, so a block can span several rows). A row covers
 /// `[start, end)`, an open row up to `now`. Notes of other days or covered by no row are
 /// not shown.
@@ -356,9 +356,12 @@ pub fn attach_notes(
             .filter(|b| b.agent_only);
         let row = rows.iter_mut().find(|r| match owner {
             Some(b) => {
+                let same = |s: Instant, e: Option<Instant>| {
+                    s.utc == b.start.utc && e.map(|e| e.utc) == Some(b.end.utc)
+                };
                 r.agent
-                    && r.start.utc == b.start.utc
-                    && r.end.map(|e| e.utc) == Some(b.end.utc)
+                    && (r.parts.iter().any(|&(s, e)| same(s, Some(e)))
+                        || (r.parts.is_empty() && same(r.start, r.end)))
                     && r.what.as_ref().map(|t| t.id.0) == b.topic
             }
             None => !r.agent && r.start.utc <= at && at < r.end.unwrap_or(now).utc,
@@ -448,6 +451,58 @@ mod tests {
         assert_eq!(n, 2);
     }
 
+    /// #6: a timer on topic b while a session on topic a pauses between two turns. Only
+    /// the turn time claims a background share; the pause claims nothing.
+    #[test]
+    fn timer_on_other_topic_takes_session_pause() {
+        let mut ctx = Ctx {
+            db: open_in_memory().unwrap(),
+            clock: Box::new(FixedClock(at(T))),
+            config: Config::default(),
+        };
+        tracking::service::start(&mut ctx, Some("b")).unwrap();
+        ctx.clock = Box::new(FixedClock(at(T + 120 * MIN)));
+        tracking::service::stop(&mut ctx).unwrap();
+        let c = ctx.db.conn();
+        c.execute(
+            "INSERT INTO topics(name, created_at_ts) VALUES ('a', 0)",
+            [],
+        )
+        .unwrap();
+        let a = c.last_insert_rowid();
+        c.execute(
+            "INSERT INTO agent_sessions(agent, session_id, started_at_ts, ended_at_ts, \
+               active_ms, topic_id) VALUES ('claude', 's', ?1, ?2, 0, ?3)",
+            rusqlite::params![T, T + 110 * MIN, a],
+        )
+        .unwrap();
+        for (s, e) in [(0, 10), (100, 110)] {
+            c.execute(
+                "INSERT INTO agent_turns(agent, session_id, start_ts, end_ts, utc_offset, source) \
+                 VALUES ('claude', 's', ?1, ?2, 0, 'hook')",
+                (T + s * MIN, T + e * MIN),
+            )
+            .unwrap();
+        }
+        let days = open_days(&ctx);
+        refresh(&mut ctx, &days).unwrap();
+        let day = day_of(at(T), ctx.config.day_cutoff);
+        let blocks = attribution::service::blocks(ctx.db.conn(), day, day).unwrap();
+        let sum = |t: i64| -> i64 {
+            blocks
+                .iter()
+                .filter(|b| b.topic == Some(t))
+                .map(|b| b.share_seconds)
+                .sum()
+        };
+        let (fg, bg) = (
+            i64::from(ctx.config.foreground_weight),
+            i64::from(ctx.config.background_weight),
+        );
+        assert_eq!(sum(a), 2 * 10 * 60 * bg / (fg + bg));
+        assert_eq!(sum(a) + sum(1), 7200);
+    }
+
     /// Turns on `feat/ABC-1-x`, `main` and (rule 1's override) `issue-42`, all on topic
     /// 1: the report and the Today row list each note once; trunks give none.
     #[test]
@@ -495,6 +550,9 @@ mod tests {
             start: at(T),
             end: Some(at(T + 70 * MIN)),
             notes: vec!["ABC-1".to_owned()],
+            seconds: None,
+            active_seconds: None,
+            parts: Vec::new(),
         }];
         attach_topic_notes(&mut rows, &notes, day, at(T + 120 * MIN));
         assert_eq!(rows[0].notes, ["ABC-1", "42"]);
@@ -651,6 +709,9 @@ mod tests {
             start: at(s),
             end: e.map(at),
             notes: vec![],
+            seconds: None,
+            active_seconds: None,
+            parts: Vec::new(),
         }
     }
 
@@ -696,6 +757,31 @@ mod tests {
         let notes = [note(2, T + 90 * MIN, "b"), note(1, T + 30 * MIN, "a")];
         attach(&mut rows, &blocks, &notes, T + 200 * MIN);
         assert_eq!(got(&rows), vec![vec!["a"], vec!["b"]]);
+    }
+
+    /// #6: a session row covers several agent-only blocks; a note in any of them lands on
+    /// that row.
+    #[test]
+    fn note_in_any_part_lands_on_the_session_row() {
+        let parts = vec![
+            (at(T), at(T + 10 * MIN)),
+            (at(T + 90 * MIN), at(T + 100 * MIN)),
+        ];
+        let mut rows = [TodayRow {
+            what: Some(tracking::Topic {
+                id: tracking::TopicId(1),
+                name: String::new(),
+            }),
+            parts,
+            ..row(T, Some(T + 100 * MIN), true)
+        }];
+        let blocks = [
+            blk(T, T + 10 * MIN, 10, true),
+            blk(T + 90 * MIN, T + 100 * MIN, 10, true),
+        ];
+        let notes = [note(1, T + 5 * MIN, "a"), note(2, T + 95 * MIN, "b")];
+        attach(&mut rows, &blocks, &notes, T + 200 * MIN);
+        assert_eq!(got(&rows), vec![vec!["a", "b"]]);
     }
 
     /// Overlap: an agent-only block during a break owns the note; with a timer present the

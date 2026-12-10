@@ -79,7 +79,7 @@ fn cache_dir() -> Result<PathBuf> {
 }
 
 fn state_dir() -> Result<PathBuf> {
-    xdg("XDG_STATE_HOME", ".local/state")
+    crate::core::state_dir().map_err(|_| Error::NoHome)
 }
 
 fn home() -> Option<PathBuf> {

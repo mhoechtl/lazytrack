@@ -195,6 +195,108 @@ fn rules_edit_with_closed_stdin_applies_nothing() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// `rules edit` with `$EDITOR` set to `editor_script` (a `sh` script that gets the file
+/// as `$1`), the temp file kept inside `dir`, and `stdin` piped in.
+fn rules_edit(dir: &std::path::Path, editor_script: &str, stdin: &str) -> Output {
+    use std::io::Write;
+    let script = dir.join("editor.sh");
+    std::fs::write(&script, editor_script).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lazytrack"))
+        .args(["--db", dir.join("t.db").to_str().unwrap(), "rules", "edit"])
+        .env("HOME", dir)
+        .env("XDG_DATA_HOME", dir.join("data"))
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("XDG_STATE_HOME", dir.join("state"))
+        .env_remove("XDG_RUNTIME_DIR")
+        .env_remove("VISUAL")
+        .env("EDITOR", format!("sh {}", script.display()))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+/// Issue #7: reopened with an error, the user quits without fixing it. The text is
+/// kept in the fixed draft file and the command fails instead of saying "no changes".
+#[test]
+fn rules_edit_quit_after_error_keeps_text_and_fails() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = fresh_dir("rules-discard");
+    let out = rules_edit(
+        &dir,
+        r#"[ -e "$HOME/once" ] || { touch "$HOME/once"; printf '[[rule]]\nkind = "path"\npattern = "/x"\nredact = true\n' >> "$1"; }"#,
+        "",
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stdout}{stderr}");
+    assert!(!stdout.contains("no changes"), "{stdout}");
+    assert!(
+        stderr.contains("edit discarded: 1 errors not fixed"),
+        "{stderr}"
+    );
+    let draft = dir.join("state").join("lazytrack").join("rules-draft.toml");
+    assert!(stderr.contains(draft.to_str().unwrap()), "{stderr}");
+    let meta = std::fs::metadata(&draft).unwrap();
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    assert!(
+        std::fs::read_to_string(&draft)
+            .unwrap()
+            .contains(r#"kind = "path""#)
+    );
+    let left: Vec<_> = std::fs::read_dir(dir.join("data").join("lazytrack"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with("rules-"))
+        .collect();
+    assert!(left.is_empty(), "temp file left behind");
+    let c = rusqlite::Connection::open(dir.join("t.db")).unwrap();
+    let n: i64 = c
+        .query_row("SELECT count(*) FROM rules", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 0);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Issue #7 repro: a rule naming a topic the DB does not know creates it on apply and
+/// lists it in the confirm diff.
+#[test]
+fn rules_edit_creates_topic() {
+    let dir = fresh_dir("rules-topic");
+    let out = rules_edit(
+        &dir,
+        r#"[ -e "$HOME/once" ] || { touch "$HOME/once"; printf '[[rule]]\nkind = "cwd"\npattern = "~/work/foo"\ntopic = "foo"\n' >> "$1"; }"#,
+        "\n",
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(stdout.contains("  + topic foo"), "{stdout}");
+    assert!(stdout.contains("rules saved"), "{stdout}");
+    let c = rusqlite::Connection::open(dir.join("t.db")).unwrap();
+    let n: i64 = c
+        .query_row(
+            "SELECT count(*) FROM rules JOIN topics ON topics.id = rules.topic_id \
+             WHERE topics.name = 'foo'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(n, 1);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A DB from a dev build before v0.2.0.
 fn prerelease_db(path: &std::path::Path) {
     let c = rusqlite::Connection::open(path).unwrap();
