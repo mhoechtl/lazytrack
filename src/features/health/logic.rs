@@ -6,7 +6,7 @@ use jiff::civil::{Date, Weekday};
 use serde_json::Value;
 
 use super::model::{Check, Level};
-use crate::core::time::Day;
+use crate::core::time::{Day, HOUR_MS};
 
 const MINUTE_MS: i64 = 60_000;
 /// A sensor heartbeat older than this warns.
@@ -183,11 +183,12 @@ pub fn retention_check(waiting: usize) -> Check {
     )
 }
 
-/// Age in ms after which a calendar source counts as stale.
-const CALENDAR_STALE_MS: i64 = 24 * 3_600_000;
+/// Hours after which a calendar source counts as stale.
+const CALENDAR_STALE_HOURS: i64 = 24;
 
-/// `calendar`: per source id, the age in ms of its last successful sync (`None`: never).
-/// Warns when one is older than a day; skips without sources. Ids and ages only.
+/// `calendar`: per source id, the age in ms of its last successful sync or, for a file
+/// source, read (`None`: never). Warns when one is older than `CALENDAR_STALE_HOURS`;
+/// skips without sources. Ids and ages only, never an address.
 #[must_use]
 pub fn calendar_check(ages: &[(String, Option<i64>)]) -> Check {
     if ages.is_empty() {
@@ -195,21 +196,31 @@ pub fn calendar_check(ages: &[(String, Option<i64>)]) -> Check {
     }
     let stale: Vec<String> = ages
         .iter()
-        .filter(|(_, a)| a.is_none_or(|a| a > CALENDAR_STALE_MS))
+        .filter(|(_, a)| a.is_none_or(|a| a > CALENDAR_STALE_HOURS * HOUR_MS))
         .map(|(id, a)| match a {
-            Some(a) => format!("source {id} synced {} h ago", a / 3_600_000),
+            Some(a) => format!("source {id} synced {} ago", hours(a / HOUR_MS)),
             None => format!("source {id} never synced"),
         })
         .collect();
     if stale.is_empty() {
         let n = ages.len();
+        let noun = if n == 1 { "source" } else { "sources" };
         return check(
             "calendar",
             Level::Ok,
-            format!("{n} sources synced within 24 h"),
+            format!("{n} {noun} synced within {}", hours(CALENDAR_STALE_HOURS)),
         );
     }
     check("calendar", Level::Warn, stale.join(", "))
+}
+
+/// `n` hours as words, singular for one.
+fn hours(n: i64) -> String {
+    if n == 1 {
+        "1 hour".to_owned()
+    } else {
+        format!("{n} hours")
+    }
 }
 
 /// `unlocked`: oldest unlocked work day with tracked time, and how many there are.
@@ -457,7 +468,12 @@ mod tests {
         let stale = [("1".to_owned(), Some(h)), ("2".to_owned(), Some(25 * h))];
         let c = calendar_check(&stale);
         assert_eq!(c.level, Level::Warn);
-        assert!(c.state.contains('2'));
+        assert!(c.state.contains("source 2 synced 25 hours ago"));
+        let one = [("1".to_owned(), Some(h))];
+        assert_eq!(
+            calendar_check(&one).state,
+            "1 source synced within 24 hours"
+        );
         assert_eq!(calendar_check(&[("3".to_owned(), None)]).level, Level::Warn);
     }
 

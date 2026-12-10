@@ -20,7 +20,7 @@ use super::model::{
 };
 use super::store;
 use crate::core::ctx::Ctx;
-use crate::core::time::{Cutoff, Day, Instant, day_of, day_span_any_offset};
+use crate::core::time::{Cutoff, DAY_MS, Day, Instant, day_of, day_span_any_offset};
 
 /// How long after the last attempt a background sync is due.
 pub const SYNC_EVERY: jiff::SignedDuration = jiff::SignedDuration::from_mins(30);
@@ -132,38 +132,44 @@ pub fn remove(ctx: &Ctx, id: i64) -> Result<bool> {
     Ok(found)
 }
 
-const DAY_MS: i64 = 86_400_000;
-
 /// Deletes the cache of every source whose last successful sync is more than
 /// `raw_retention_days` before `now_ms` (or that never synced), and clears its
 /// validators so the next fetch asks for the whole feed. Returns how many caches went.
 /// An in-memory database has no cache dir: nothing to do.
-pub fn drop_stale_caches(conn: &Connection, raw_retention_days: u32, now_ms: i64) -> Result<usize> {
+pub fn drop_stale_caches(
+    conn: &Connection,
+    raw_retention_days: u32,
+    now_ms: i64,
+) -> crate::core::error::Result<usize> {
     let Ok(dir) = data_dir(conn) else {
         return Ok(0);
     };
     let keep_ms = i64::from(raw_retention_days) * DAY_MS;
     let mut n = 0;
-    for s in store::sources(conn)? {
-        if s.last_ok_ms.is_some_and(|ok| now_ms - ok <= keep_ms) {
+    for (id, last_ok) in store::last_ok_times(conn)? {
+        if last_ok.is_some_and(|ok| now_ms - ok <= keep_ms) {
             continue;
         }
-        match std::fs::remove_file(fetch::cache_path(&dir.join("calendar"), s.id)) {
+        match std::fs::remove_file(fetch::cache_path(&dir.join("calendar"), id)) {
             Ok(()) => n += 1,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
-        store::clear_validators(conn, s.id)?;
+        store::clear_validators(conn, id)?;
     }
     Ok(n)
 }
 
 /// Each source's id and the age of its last successful sync in ms (`None`: never),
-/// for the doctor check. The cache is written by that sync, so this is its age too.
-pub fn cache_ages(conn: &Connection, now_ms: i64) -> Result<Vec<(String, Option<i64>)>> {
-    Ok(store::sources(conn)?
+/// for the doctor check. The cache is written by that sync, so this is its age too;
+/// for a file source it is the age of the last successful read.
+pub fn cache_ages(
+    conn: &Connection,
+    now_ms: i64,
+) -> crate::core::error::Result<Vec<(String, Option<i64>)>> {
+    Ok(store::last_ok_times(conn)?
         .into_iter()
-        .map(|s| (s.id.to_string(), s.last_ok_ms.map(|ok| now_ms - ok)))
+        .map(|(id, ok)| (id.to_string(), ok.map(|ok| now_ms - ok)))
         .collect())
 }
 
@@ -499,7 +505,7 @@ mod tests {
         let db = crate::core::db::open(&dir.join("lazytrack.db")).unwrap();
         let c = db.conn();
         let url = SecretUrl::new("https://example.invalid/x".into());
-        let day_ms = 86_400_000;
+        let day_ms = DAY_MS;
         let now = 100 * day_ms;
         let mut ids = Vec::new();
         for last_ok in [now - 31 * day_ms, now - 29 * day_ms] {

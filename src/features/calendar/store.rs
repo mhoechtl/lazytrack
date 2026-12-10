@@ -192,21 +192,25 @@ pub fn scrub_titles(
 }
 
 /// Sets to NULL the stored titles of `day`, for raw retention. Membership is the row's
-/// own `day` (its tracking day, fixed at sync), so `_cutoff` is unused: it keeps the
-/// signature of the other features' expiry steps. Start, end and topic stay.
-pub fn expire_titles(
-    conn: &Connection,
-    day: Day,
-    _cutoff: crate::core::time::Cutoff,
-) -> crate::core::error::Result<usize> {
+/// own `day` (its tracking day, fixed at sync), never a window in the current offset.
+/// Start, end, `uid` (the sync key) and topic stay.
+pub fn expire_titles(conn: &Connection, day: Day) -> crate::core::error::Result<usize> {
     Ok(conn.execute(
         "UPDATE calendar_events SET title = NULL WHERE day = ?1 AND title IS NOT NULL",
         [day_text(day)],
     )?)
 }
 
+/// Every source's id and last successful sync (ms), by id.
+pub fn last_ok_times(conn: &Connection) -> crate::core::error::Result<Vec<(i64, Option<i64>)>> {
+    let mut st = conn.prepare("SELECT id, last_ok_ms FROM calendar_sources ORDER BY id")?;
+    Ok(st
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
 /// Forgets the validators of a source, so its next fetch is a full GET.
-pub fn clear_validators(conn: &Connection, id: i64) -> Result<()> {
+pub fn clear_validators(conn: &Connection, id: i64) -> crate::core::error::Result<()> {
     conn.execute(
         "UPDATE calendar_sources SET etag = NULL, last_modified = NULL WHERE id = ?1",
         [id],

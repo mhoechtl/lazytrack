@@ -32,8 +32,14 @@ pub fn day_of(ts: Instant, cutoff: Cutoff) -> Day {
     }
 }
 
+/// One hour in ms.
+pub const HOUR_MS: i64 = 3_600_000;
+
+/// One day of 24 hours in ms.
+pub const DAY_MS: i64 = 24 * HOUR_MS;
+
 /// Largest distance of any UTC offset from UTC (+14:00), in ms.
-const MAX_OFFSET_MS: i64 = 14 * 3_600_000;
+const MAX_OFFSET_MS: i64 = 14 * HOUR_MS;
 
 /// UTC ms range `[from, to)` holding every instant that belongs to `day` under any
 /// UTC offset. Callers select rows in it and keep those [`row_day`] puts in `day`, so a

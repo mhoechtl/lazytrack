@@ -776,7 +776,7 @@ fn expire_day(
     let events = claude::expire_events(conn, day, cutoff)?;
     let expired = |d: Day| Ok(d == day || retention::is_expired(conn, d)?);
     let (sessions, turns) = agent::expire_text(conn, day, cutoff, &expired)?;
-    calendar::expire_titles(conn, day, cutoff)?;
+    calendar::expire_titles(conn, day)?;
     retention::mark_expired(conn, day, now)?;
     Ok((sensors, events, sessions, turns))
 }
@@ -848,14 +848,11 @@ fn prune_sensors(ctx: &Ctx, root: &Path) -> retention::Result<usize> {
 /// `raw_retention_days`; see [`calendar::drop_stale_caches`].
 fn drop_calendar_caches(ctx: &Ctx) -> retention::Result<usize> {
     let now_ms = ctx.clock.now().utc.as_millisecond();
-    calendar::drop_stale_caches(ctx.db.conn(), ctx.config.raw_retention_days, now_ms).map_err(|e| {
-        match e {
-            calendar::Error::Core(c) => retention::Error::Core(c),
-            other => retention::Error::Core(crate::core::error::Error::Io(std::io::Error::other(
-                other.to_string(),
-            ))),
-        }
-    })
+    Ok(calendar::drop_stale_caches(
+        ctx.db.conn(),
+        ctx.config.raw_retention_days,
+        now_ms,
+    )?)
 }
 
 /// [`expire_locked`], the stale calendar cache drop, then, when `sensors` (the sensors
@@ -3846,6 +3843,17 @@ mod tests {
             1
         );
         assert_eq!(n_rows(c, "SELECT count(*) FROM calendar_events"), 2);
+        let kept: Vec<(i64, i64)> = calendar::events_between(c, 0, T)
+            .unwrap()
+            .iter()
+            .map(|m| (m.start.as_millisecond(), m.end.as_millisecond()))
+            .collect();
+        let (s_a, s_b) = (T - 45 * DAY, T - 40 * DAY);
+        assert_eq!(
+            kept,
+            vec![(s_a, s_a + 1000), (s_b, s_b + 1000)],
+            "start and end stay"
+        );
     }
 
     #[test]

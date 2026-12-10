@@ -1,5 +1,6 @@
 -- ICS calendar feeds and their stored occurrences. `url` is secret (feeds carry a
--- token in the path); `title` and `uid` are raw text and expire like other raw text.
+-- token in the path). `title` is raw text and expires like other raw text; `uid` is
+-- kept because it is the sync key. `owner_email` lives as long as its source.
 CREATE TABLE calendar_sources (
   id               INTEGER PRIMARY KEY,
   kind             TEXT NOT NULL CHECK (kind IN ('url', 'file')),
