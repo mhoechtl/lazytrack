@@ -1,34 +1,87 @@
-//! Week tab: read-only grid of topic totals, Monday to Sunday.
+//! Week tab: grid of topic totals, Monday to Sunday. A day is selected to tidy or lock.
 
+use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Rect};
 use ratatui::style::{Modifier, Style};
-use ratatui::widgets::{Paragraph, Row, Table};
+use ratatui::widgets::{Cell, Paragraph, Row, Table};
 
 use super::logic::hm;
 use super::model::DayReport;
+use crate::core::time::Day;
 
 /// Keys this view handles, for the hint bar.
-pub const HINTS: &[(&str, &str)] = &[];
+pub const HINTS: &[(&str, &str)] = &[("h l", "day"), ("T", "tidy"), ("L", "lock"), ("u", "undo")];
+
+use crate::features::tracking::view::LOCK_MARK;
 
 #[derive(Default)]
 pub struct State {
     pub reports: Option<Vec<DayReport>>,
     pub message: Option<String>,
+    /// Selected day column; the app starts it on today.
+    pub selected: Option<usize>,
+    /// Locked flag per report day, set by the app.
+    pub locked: Vec<bool>,
 }
 
 pub enum Msg {
+    Key(KeyEvent),
     Loaded(Vec<DayReport>),
     Failed(String),
+    Done(String),
 }
 
-pub fn update(state: &mut State, msg: Msg) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Effect {
+    None,
+    Tidy(Day),
+    Lock(Day),
+    /// `u` on a locked day: unlock that day alone.
+    Unlock(Day),
+    Undo,
+}
+
+impl State {
+    fn selected_day(&self) -> Option<Day> {
+        Some(self.reports.as_ref()?.get(self.selected?)?.day)
+    }
+}
+
+pub fn update(state: &mut State, msg: Msg) -> Effect {
     match msg {
         Msg::Loaded(r) => {
+            let last = r.len().saturating_sub(1);
+            state.selected = state.selected.map(|i| i.min(last));
             state.reports = Some(r);
             state.message = None;
+            Effect::None
         }
-        Msg::Failed(m) => state.message = Some(m),
+        Msg::Failed(m) | Msg::Done(m) => {
+            state.message = Some(m);
+            Effect::None
+        }
+        Msg::Key(key) => {
+            let len = state.reports.as_ref().map_or(0, Vec::len);
+            let i = state.selected.unwrap_or(0);
+            match key.code {
+                KeyCode::Char('h') | KeyCode::Left => {
+                    state.selected = Some(i.saturating_sub(1));
+                    Effect::None
+                }
+                KeyCode::Char('l') | KeyCode::Right => {
+                    state.selected = Some((i + 1).min(len.saturating_sub(1)));
+                    Effect::None
+                }
+                KeyCode::Char('T') => state.selected_day().map_or(Effect::None, Effect::Tidy),
+                KeyCode::Char('L') => state.selected_day().map_or(Effect::None, Effect::Lock),
+                KeyCode::Char('u') => match state.selected_day() {
+                    Some(d) if state.locked.get(i).copied().unwrap_or(false) => Effect::Unlock(d),
+                    _ => Effect::Undo,
+                },
+                _ => Effect::None,
+            }
+        }
     }
 }
 
@@ -67,13 +120,20 @@ pub fn draw(state: &State, frame: &mut Frame, area: Rect) {
         return;
     };
     let bold = Style::default().add_modifier(Modifier::BOLD);
-    let mut header = vec!["Topic".to_owned()];
-    header.extend(
-        reports
-            .iter()
-            .map(|r| r.day.0.strftime("%a %d").to_string()),
-    );
-    header.push("Total".to_owned());
+    let mut header = vec![Cell::from("Topic")];
+    header.extend(reports.iter().enumerate().map(|(i, r)| {
+        let mut text = r.day.0.strftime("%a %d").to_string();
+        if state.locked.get(i).copied().unwrap_or(false) {
+            text.push_str(LOCK_MARK);
+        }
+        let cell = Cell::from(text);
+        if state.selected == Some(i) {
+            cell.style(Style::default().add_modifier(Modifier::REVERSED))
+        } else {
+            cell
+        }
+    }));
+    header.push(Cell::from("Total"));
     let mut rows: Vec<Row> = grid(reports)
         .into_iter()
         .map(|(name, days, total)| {
@@ -92,21 +152,27 @@ pub fn draw(state: &State, frame: &mut Frame, area: Rect) {
     }
     let mut widths = vec![Constraint::Min(12)];
     widths.extend(std::iter::repeat_n(
-        Constraint::Length(7),
+        // "Thu 10" plus the two-column lock mark.
+        Constraint::Length(8),
         reports.len() + 1,
     ));
+    let [table, foot] =
+        ratatui::layout::Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
     frame.render_widget(
         Table::new(rows, widths).header(Row::new(header).style(bold)),
-        area,
+        table,
     );
+    if let Some(m) = &state.message {
+        frame.render_widget(Paragraph::new(m.clone()), foot);
+    }
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use crate::core::time::Day;
     use crate::features::report::TopicTotal;
+    use crossterm::event::KeyModifiers;
 
     fn day(i: i8, topics: &[(&str, i64)]) -> DayReport {
         DayReport {
@@ -133,5 +199,36 @@ mod tests {
         assert_eq!(g[0].1[1], 120);
         assert_eq!(g[0].2, 180);
         assert_eq!(g[1].2, 30);
+    }
+
+    fn key(c: char) -> Msg {
+        Msg::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))
+    }
+
+    #[test]
+    fn week_keys_act_on_the_selected_day() {
+        let mut s = State::default();
+        update(
+            &mut s,
+            Msg::Loaded(vec![day(0, &[]), day(1, &[]), day(2, &[])]),
+        );
+        s.selected = Some(2);
+        assert_eq!(update(&mut s, key('h')), Effect::None);
+        assert_eq!(update(&mut s, key('L')), Effect::Lock(day(1, &[]).day));
+        assert_eq!(update(&mut s, key('T')), Effect::Tidy(day(1, &[]).day));
+        update(&mut s, key('l'));
+        update(&mut s, key('l'));
+        assert_eq!(s.selected, Some(2), "stops at the last day");
+    }
+
+    #[test]
+    fn u_on_a_locked_day_unlocks_only_it() {
+        let mut s = State::default();
+        update(&mut s, Msg::Loaded(vec![day(0, &[]), day(1, &[])]));
+        s.locked = vec![false, true];
+        s.selected = Some(0);
+        assert_eq!(update(&mut s, key('u')), Effect::Undo);
+        s.selected = Some(1);
+        assert_eq!(update(&mut s, key('u')), Effect::Unlock(day(1, &[]).day));
     }
 }

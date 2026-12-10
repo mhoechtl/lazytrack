@@ -18,7 +18,7 @@ Design: [lazy-track-design.md](lazy-track-design.md)
 
 ## Status
 
-Early development, version 0.x. The manual timer, breaks, notes, reports, the TUI and the Claude Code hook work. Directory rules for Claude sessions work. The window watcher and Toggl sync are not built yet.
+Early development, version 0.x. The manual timer, breaks, notes, reports, the TUI and the Claude Code hook work. Directory rules for Claude sessions work. The window watcher records focus, idle and suspend (`lazytrack setup watcher` on Hyprland); window rules, swipe sorting and hints sort that time into topics, and meetings from an ICS calendar fill time away from the keyboard. `tidy` previews a clean day and `lock` approves it, which starts the clock for deleting its raw text. Toggl sync is not built yet (0.4.0).
 
 What is planned next, and how to suggest something: [ROADMAP.md](ROADMAP.md). Bugs and ideas go to [GitHub issues](https://github.com/mhoechtl/lazytrack/issues/new/choose), questions to [Discussions](https://github.com/mhoechtl/lazytrack/discussions).
 
@@ -32,7 +32,7 @@ Upgrading from a build named `lt` in `~/.cargo/bin`: that old file keeps running
 curl -fsSL https://github.com/mhoechtl/lazytrack/releases/latest/download/install.sh | sh
 ```
 
-This installs `~/.local/bin/lazytrack` for the Linux targets built in [`release.yml`](.github/workflows/release.yml) after an integrity check against the release's `SHA256SUMS`. It needs no `sudo`. On a first install it offers the short command `lt` (Enter for yes); an existing `lt` is never touched. Upgrade with `lazytrack update` (or run the same line again); your database and config stay as they are. If another copy of `lazytrack` (an old `cargo install`, a package) would run instead, the installer names it and how to remove it, and `lazytrack status` shows which binary is running.
+This installs `~/.local/bin/lazytrack` for the Linux targets built in [`release.yml`](.github/workflows/release.yml) after an integrity check against the release's `SHA256SUMS`. It needs no `sudo`. On a first install it offers the short command `lt` (Enter for yes); an existing `lt` is never touched. It then asks one yes/no question (Enter for yes; see [`install.sh`](install.sh)) about automatic tracking: that runs `lazytrack setup watcher` and `lazytrack setup claude`, each skipping itself when Hyprland or `claude` is absent. `setup claude` installs the plugin and adds a `permissions.deny` rule for lazytrack's data dir to `~/.claude/settings.json` (backup written first); undo with `--remove`. Without a terminal, pass the answers as flags: `curl ... | sh -s -- --watcher --claude-hook` (or `--no-watcher --no-claude-hook`); with neither, nothing is set up and the installer says so. Every install or upgrade restarts a running watcher so it runs the new binary. Upgrade with `lazytrack update` (or run the same line again); your database and config stay as they are. If another copy of `lazytrack` (an old `cargo install`, a package) would run instead, the installer names it and how to remove it, and `lazytrack status` shows which binary is running.
 
 lazytrack tells you in one line when a new version is out, at most once a day. It asks GitHub for the latest version number once a day in the background, sending nothing but its version; set `LAZYTRACK_NO_UPDATE_CHECK=1` to turn that off ([docs/privacy.md](docs/privacy.md#update-check)). For a `cargo install` or package copy, `lazytrack update` prints the command to upgrade it instead of replacing it.
 
@@ -75,6 +75,11 @@ lazytrack stop
 lazytrack status
 lazytrack report week     # totals per day; --help for formats and ranges
 lazytrack topic rename "acme corp" Acme   # rename everywhere; a taken name offers a merge
+lazytrack hint acme       # name what you are doing for time no rule matches
+lazytrack sort            # answer cards for unsorted apps: Work, Hobby or Blocked
+lazytrack tidy            # preview today as clean rows; lazytrack lock approves it
+lazytrack calendar add <path|url>   # once: meetings from an ICS feed
+lazytrack doctor          # check sensors, hook and retention
 ```
 
 `--db PATH` uses another database file.
@@ -85,6 +90,8 @@ Everything stays on your machine. Default locations follow the XDG base director
 
 - Database: `$XDG_DATA_HOME/lazytrack/lazytrack.db`, usually `~/.local/share/lazytrack/lazytrack.db`.
 - Spool for hook events: `$XDG_DATA_HOME/lazytrack/spool/`.
+- Sensor logs from the window watcher: `$XDG_DATA_HOME/lazytrack/sensors/`.
+- Calendar feed cache: `$XDG_DATA_HOME/lazytrack/calendar/`.
 - Config (optional): `$XDG_CONFIG_HOME/lazytrack/config.toml`, usually `~/.config/lazytrack/config.toml`.
 
 See `default_path` in [`src/core/db.rs`](src/core/db.rs) and [`src/core/config.rs`](src/core/config.rs).

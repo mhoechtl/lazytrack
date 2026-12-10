@@ -15,6 +15,7 @@ use serde_json::Value;
 use super::logic;
 use super::model::{HookEvent, HookKind, TranscriptTail};
 use crate::core::error::Result;
+use crate::core::time::{Cutoff, Day, day_span_any_offset, row_day};
 use crate::features::agent::store::{self, EventRow};
 use crate::features::agent::{Agent, Rules, SessionFacts};
 
@@ -267,6 +268,27 @@ fn reassign_with(
     Ok(stats)
 }
 
+/// A turn of an expired day never gets a branch back from a later day's events: a turn
+/// with an expired event in its span keeps none.
+fn drop_expired_branches(
+    parsed: &[(&EventRow, HookEvent)],
+    turns: &[crate::features::agent::Turn],
+    branches: &mut [Option<String>],
+) {
+    let expired_at: Vec<i64> = parsed
+        .iter()
+        .filter(|(r, _)| r.expired)
+        .map(|(r, _)| r.ts_ms)
+        .collect();
+    for (b, t) in branches.iter_mut().zip(turns) {
+        let start = t.start.utc.as_millisecond();
+        let end = t.end.utc.as_millisecond() + logic::MATCH_SLACK_MS;
+        if expired_at.iter().any(|&ts| ts >= start && ts <= end) {
+            *b = None;
+        }
+    }
+}
+
 /// The session's branch is the newest one its events recorded (read by the hook at
 /// event time). Events from older builds carry none; then `fresh` (the session has new
 /// events) reads it from git again, otherwise the stored branch wins (the repo may have
@@ -288,6 +310,9 @@ fn rebuild(
         .collect();
     let events: Vec<HookEvent> = parsed.iter().map(|(_, e)| e.clone()).collect();
     let turns = logic::derive_turns(&events, now);
+    // Every event expired: no text facts are left, so rules cannot re-run; the topic
+    // and rule of the last rebuild stay.
+    let all_expired = !parsed.is_empty() && parsed.iter().all(|(r, _)| r.expired);
     let cwd = events
         .iter()
         .rev()
@@ -306,7 +331,7 @@ fn rebuild(
     let redact = events
         .iter()
         .find_map(|e| e.redact_rule)
-        .or_else(|| (rules.redact)(&facts));
+        .or_else(|| (!all_expired).then(|| (rules.redact)(&facts)).flatten());
     let event_branch = events.iter().rev().find_map(|e| e.branch.clone());
     let branch = match redact {
         Some(_) => None,
@@ -321,10 +346,11 @@ fn rebuild(
         },
     };
     let assign = (rules.assign)(&facts);
-    let turn_branches = match redact {
+    let mut turn_branches = match redact {
         Some(_) => vec![None; turns.len()],
         None => logic::turn_branches(&events, &turns, branch.as_deref()),
     };
+    drop_expired_branches(&parsed, &turns, &mut turn_branches);
     let Some(mut s) = logic::summarize_session(id, &events, &turns, branch) else {
         return Ok(());
     };
@@ -333,6 +359,7 @@ fn rebuild(
         // Events stored before the session became private lose their text too.
         for (row, e) in &parsed {
             if e.redact_rule.is_none()
+                && !row.expired
                 && let Ok(Value::Object(m)) = serde_json::from_str::<Value>(&row.data_json)
             {
                 store::rewrite_redacted(conn, row.id, &logic::redact_data(&m), rule)?;
@@ -349,6 +376,12 @@ fn rebuild(
             s.topic_id = Some(t);
             s.rule_id = Some(rule);
         }
+    } else if all_expired {
+        let (topic, rule) = store::stored_topic(conn, AGENT, id)?.unwrap_or((None, None));
+        s.git_remote = remote;
+        s.redact_rule_id = None;
+        s.topic_id = manual.or(topic);
+        s.rule_id = if manual.is_some() { None } else { rule };
     } else {
         s.git_remote = remote;
         s.redact_rule_id = None;
@@ -369,8 +402,28 @@ fn rebuild(
     Ok(())
 }
 
+/// Expire the raw text of every claude event of `day` (by its own offset): `data_json`
+/// keeps only the redaction whitelist, the same keys ingest and [`reassign_all`] read, so
+/// a rebuild yields identical turns. Returns how many rows changed; a second run, 0.
+pub fn expire_events(conn: &Connection, day: Day, cutoff: Cutoff) -> Result<usize> {
+    let (from, to) = day_span_any_offset(day, cutoff)?;
+    let mut n = 0;
+    for row in store::unexpired_events_between(conn, AGENT, from, to)? {
+        if row_day(row.ts_ms, row.utc_offset, cutoff) != Some(day) {
+            continue;
+        }
+        let data = match serde_json::from_str::<Value>(&row.data_json) {
+            Ok(Value::Object(m)) => logic::redact_data(&m),
+            _ => "{}".to_owned(),
+        };
+        store::rewrite_expired(conn, row.id, &data)?;
+        n += 1;
+    }
+    Ok(n)
+}
+
 /// Redact every stored claude event a rule now makes private (the one permitted
-/// mutation of `events`). Runs in the caller's transaction; follow it with
+/// mutation of `events` besides expiry). Runs in the caller's transaction; follow it with
 /// [`reassign_all`] so sessions drop their text too. Returns how many sessions were
 /// touched.
 pub fn scrub(conn: &Connection, rules: &Rules<'_>) -> Result<usize> {
@@ -389,12 +442,7 @@ pub fn scrub(conn: &Connection, rules: &Rules<'_>) -> Result<usize> {
 
 /// Where the plugin's hook wrapper leaves its markers (`claude-plugin/bin/lazytrack-hook`).
 pub fn hook_state_dir() -> Result<std::path::PathBuf> {
-    let base = crate::core::xdg_dir(
-        std::env::var_os("XDG_STATE_HOME"),
-        std::env::var_os("HOME"),
-        ".local/state",
-    )?;
-    Ok(base.join("lazytrack"))
+    crate::core::state_dir()
 }
 
 /// Marker names written by the hook wrapper.
@@ -846,5 +894,116 @@ mod tests {
         assert_eq!(branch.as_deref(), Some("main"), "kept when git fails");
         assert_eq!(title.as_deref(), Some("t"));
         assert_eq!(active, 30_000);
+    }
+
+    fn t0_day() -> Day {
+        crate::core::time::day_of(
+            store::row_instant(&EventRow {
+                id: 0,
+                ts_ms: T0,
+                utc_offset: 0,
+                data_json: String::new(),
+                redact_rule_id: None,
+                expired: false,
+            })
+            .unwrap(),
+            crate::core::time::DEFAULT_DAY_CUTOFF,
+        )
+    }
+
+    #[test]
+    fn claude_expire_uses_redacted_keep() {
+        let c = db();
+        put(
+            &c,
+            T0,
+            r#"{"session_id":"s","kind":"Stop","turn_ts":1,"turn_ms":2,"hook_version":1,"cwd":"/secret","prompt":"secret","transcript_path":"/secret.jsonl","title":"secret"}"#,
+        );
+        let cutoff = crate::core::time::DEFAULT_DAY_CUTOFF;
+        assert_eq!(expire_events(&c, t0_day(), cutoff).unwrap(), 1);
+        let (data, state): (String, i64) = c
+            .query_row("SELECT data_json, text_state FROM events", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        let Value::Object(m) = serde_json::from_str::<Value>(&data).unwrap() else {
+            panic!("object");
+        };
+        let mut keys: Vec<&str> = m.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        let mut want = logic::REDACTED_KEEP.to_vec();
+        want.sort_unstable();
+        assert_eq!(keys, want);
+        assert_eq!(state, 2);
+        assert_eq!(
+            expire_events(&c, t0_day(), cutoff).unwrap(),
+            0,
+            "second run"
+        );
+    }
+
+    type TurnSnap = Vec<(i64, i64, String, Option<String>)>;
+    type SessionSnap = (Option<i64>, Option<i64>, i64, i64, i64);
+
+    fn snapshot(c: &Connection) -> (TurnSnap, SessionSnap) {
+        let turns = c
+            .prepare("SELECT start_ts, end_ts, source, branch FROM agent_turns ORDER BY start_ts")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let s = c
+            .query_row(
+                "SELECT topic_id, rule_id, started_at_ts, ended_at_ts, active_ms FROM agent_sessions",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        (turns, s)
+    }
+
+    /// Review blocker 4: a rebuild after expiry brings back no text and the same turns.
+    #[test]
+    fn rebuild_after_expiry_yields_identical_turns() {
+        let mut c = db();
+        topics(&c);
+        put(
+            &c,
+            T0,
+            r#"{"session_id":"s","cwd":"/home/u/code/acme-x","kind":"UserPromptSubmit","branch":"feat/secret"}"#,
+        );
+        put(
+            &c,
+            T0 + MIN,
+            r#"{"session_id":"s","cwd":"/home/u/code/acme-x","kind":"Stop","turn_ms":30000,"turn_ts":1800000059000,"title":"secret","branch":"feat/secret"}"#,
+        );
+        ingest_with(&mut c, now(), &rules(), &git(Some("main"))).unwrap();
+        assert_eq!(session(&c).3, Some(1), "rule assigned the topic");
+        let cutoff = crate::core::time::DEFAULT_DAY_CUTOFF;
+        let day = t0_day();
+        assert_eq!(expire_events(&c, day, cutoff).unwrap(), 2);
+        let (sessions, turns) =
+            crate::features::agent::service::expire_text(&c, day, cutoff, &|_| Ok(true)).unwrap();
+        assert_eq!((sessions, turns), (1, 1));
+        let before = snapshot(&c);
+        assert_eq!(before.0[0].3, None, "turn branch expired");
+        store::set_watermark(&c, AGENT, 0).unwrap();
+        ingest_with(&mut c, now(), &rules(), &git(Some("main"))).unwrap();
+        reassign_with(&c, now(), &rules(), &git(Some("main"))).unwrap();
+        assert_eq!(snapshot(&c), before);
+        let (cwd, title, branch, _, _, redact) = session(&c);
+        assert_eq!(
+            (cwd.as_str(), title, branch, redact),
+            ("", None, None, None)
+        );
+        let leaks: i64 = c
+            .query_row(
+                "SELECT count(*) FROM events WHERE data_json LIKE '%secret%' OR text_state <> 2",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(leaks, 0);
     }
 }

@@ -6,7 +6,12 @@ use super::logic;
 use super::model::{Block, Inputs, Weights};
 use super::store;
 use crate::core::error::Result;
-use crate::core::time::{Cutoff, Day};
+use crate::core::time::{Cutoff, Day, Instant};
+
+/// Days that have allocations (tracked time), oldest first.
+pub fn allocation_days(conn: &Connection) -> Result<Vec<Day>> {
+    store::allocation_days(conn)
+}
 
 /// Recompute `days` from `input` and replace their rows in one transaction.
 /// Days for which `is_approved` is true are left untouched.
@@ -35,15 +40,29 @@ pub fn rebuild(
     Ok(())
 }
 
-/// Drop every cached allocation and block, e.g. after a topic merge. Cheaper and
-/// safer than patching: every reader rebuilds the days it shows first.
-pub fn clear(conn: &Connection) -> Result<()> {
-    store::clear(conn)
+/// Topic merge: rewrite the topic of cached rows instead of dropping them, so frozen
+/// (locked) days, which are never rebuilt, keep their time on the surviving topic.
+pub fn move_topic(conn: &Connection, from: i64, to: i64) -> Result<()> {
+    store::move_topic(conn, from, to)
 }
 
 /// Stored blocks of days `from..=to`, ordered by start.
 pub fn blocks(conn: &Connection, from: Day, to: Day) -> Result<Vec<Block>> {
     store::blocks(conn, from, to)
+}
+
+/// `(hint id, start, end)` of day `day`'s allocations a hint claimed (evidence
+/// token `hint:<id>`), ordered by start.
+pub fn hinted(conn: &Connection, day: Day) -> Result<Vec<(i64, Instant, Instant)>> {
+    Ok(store::allocations_with(conn, day, "hint:")?
+        .into_iter()
+        .flat_map(|(s, e, ev)| {
+            ev.split(',')
+                .filter_map(|t| t.strip_prefix("hint:")?.parse().ok())
+                .map(|id| (id, s, e))
+                .collect::<Vec<_>>()
+        })
+        .collect())
 }
 
 #[cfg(test)]

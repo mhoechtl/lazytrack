@@ -9,23 +9,32 @@ src/
   lib.rs             # module tree; main.rs and tests/ use it as `lazytrack::`
   main.rs            # parse CLI, dispatch to a feature
   cli.rs             # clap definitions only
+  compose.rs         # glue between features that must not import each other: ingest, gather for attribution and tidy, daily retention run
   core/              # shared kernel, no feature knowledge
     db.rs            # connection, migrations runner, transactions
     time.rs          # Instant/Day types, day boundary, UTC offset
     config.rs
+    ctx.rs           # Ctx, passed to every service
+    hash.rs          # stable dedup keys
     error.rs
+  sensorlog/         # sensor log contract v1 (line, writer, reader, redact.toml); imports no crate code
+  watch/             # `lazytrack watch`: Hyprland socket2, idle, suspend; uses only sensorlog, never the DB
   features/
     tracking/        # manual timer, breaks, notes
     agent/           # agent sessions and turns, topic picks, Today lane (generic)
     claude/          # Claude Code adapter: hook input, transcript tail, ingest
     spool/           # JSONL append + offset-tracked reader
-    watch/           # Hyprland socket2, idle, lock, sleep, heartbeat
-    matching/        # rules, priority, privacy flags
+    sensors/         # sensor log consumer: incremental ingest, coverage, focus/away intervals
+    matching/        # rules (window kinds, fallback), priority, privacy flags, rules edit
     attribution/     # timeline slices, weighted split, allocations
-    review/          # inbox, overrides, approve
+    tidy/            # tidy a day (pure rows, gap fill) and lock it; overlay and CLI
+    review/          # overrides, undo, context hints, Sort tab (swipe cards) and Blocked list
+    calendar/        # ICS sources: fetch (curl, conditional GET, private cache), parse (ics.rs only), meetings
     report/          # day/week totals, Markdown/CSV
-    export/          # Tracker trait, project sync, aggregation, outbox; trackers/toggl.rs
-    setup/           # lazytrack setup, lazytrack doctor
+    export/          # planned (0.4.0): Tracker trait, project sync, aggregation, outbox; trackers/toggl.rs
+    setup/           # lazytrack setup watcher|claude: systemd unit, Claude plugin and settings.json deny rule
+    retention/       # day locks (`days` table), raw-text expiry of sensor rows and sensor day files; other features expire their own
+    health/          # lazytrack doctor and status --line: checks (counts and states only)
     update/          # update check, notice, lazytrack update (via curl and install.sh)
   tui/               # app shell, layout, key routing, theme
 migrations/          # NNN_name.sql
@@ -79,7 +88,7 @@ Built once in `main.rs`, passed by reference to services. No DI framework, no gl
 
 Introduce a trait only at a real boundary, meaning one of:
 
-1. a second implementation exists or is planned (`Tracker`: Toggl now, others later; `WindowSource`: Hyprland now, other compositors later);
+1. a second implementation exists or is planned (`Tracker`: Toggl now, others later);
 2. the real thing cannot run in a test (`Clock`, network).
 
 Stores are **not** traits. Test them against an in-memory SQLite database; a mock repository proves nothing.
@@ -94,10 +103,9 @@ features/export/            # tracker-agnostic: aggregation, outbox, weekly conf
   trackers/
     mod.rs                  # fn build(config) -> Box<dyn Tracker>
     toggl.rs                # the only file that knows Toggl's API
-features/watch/
-  source.rs                 # trait WindowSource
-  sources/hyprland.rs
 ```
+
+Window sensors are not adapters behind a trait: each is its own writer of the sensor log contract (`src/sensorlog/`), so a second compositor is a second sensor dir and one entry in `compose::SENSORS`, not a trait. `src/watch/` is the Hyprland one; add a trait there only when a second compositor shares its loop.
 
 Adding another tracker is one new file in `trackers/` plus one match arm in `build`. No code outside `trackers/<name>.rs` may mention that tool's name, URLs or field names.
 
@@ -106,7 +114,10 @@ Adding another tracker is one new file in `trackers/` plus one match arm in `bui
 - `core` depends on nothing in `features` or `tui`.
 - A feature may use `core` and another feature's `mod.rs` API. It never imports another feature's `store`, `logic` or `model` internals and never queries another feature's tables.
 - `tui` composes features' `view` widgets and routes keys. It holds no business logic and no SQL.
-- Dependencies point one way: `tracking`, `claude`, `watch` produce data → `matching` → `attribution` → `review`, `report` → `export`. No cycles.
+- Dependencies point one way: `tracking`, `claude`, `sensors` produce data → `matching` → `attribution` → `review`, `report` → `export`. No cycles.
+- `sensorlog` imports nothing from the crate; `watch` imports only `sensorlog`; nothing but `main.rs` names `watch`; no feature uses `sensorlog::Writer`. [`tests/boundaries.rs`](../../tests/boundaries.rs) enforces all four.
+- Only `features/calendar/ics.rs` names the ICS crate, so swapping or vendoring it touches one file. Only `features/tidy/model.rs` builds a `UserText`, the type that marks text allowed to leave the day. Both are enforced in the same test file.
+- `compose.rs` is the one place that wires features which must not import each other (for example `matching` rules into `claude` and `sensors`, or `calendar` meetings into attribution). Put such glue there, not in a feature.
 - Put the decision in `logic.rs` as a pure function that takes data and the current time as arguments. `store.rs`, `service.rs` and `view.rs` stay thin. This is what makes the complex parts testable and the simple parts not worth testing.
 - No async runtime. Concurrency is `std::thread` plus `std::sync::mpsc`.
 

@@ -4,10 +4,10 @@ use jiff::SignedDuration;
 use rusqlite::Connection;
 
 use super::logic::{self, Resolve};
-use super::model::{Error, Note, Slot, TimerInterval, TimerKind, Topic, TopicId};
+use super::model::{Error, HintSpan, Note, Slot, TimerInterval, TimerKind, Topic, TopicId};
 use super::store;
 use crate::core::ctx::Ctx;
-use crate::core::time::{Instant, day_of};
+use crate::core::time::{Cutoff, Instant, day_of};
 
 pub enum Started {
     New(Topic),
@@ -120,22 +120,7 @@ pub fn start_in(
             load(tx, logic::last_topic(&events).ok_or(Error::NoLastTopic)?)?,
             Named::Existing,
         ),
-        Some(t) => {
-            let topics = store::topics(tx)?;
-            // An exact archived or merged-away name wins over a prefix of an active one.
-            let archived = store::find_topic(tx, t)?.filter(|f| !topics.contains(f));
-            match logic::resolve(t, &topics) {
-                _ if archived.is_some() => named(tx, t, now.utc)?,
-                Resolve::Found(found) => (found.clone(), Named::Existing),
-                Resolve::Ambiguous(hits) => {
-                    return Err(Error::Ambiguous {
-                        typed: t.to_owned(),
-                        names: hits.into_iter().map(|h| h.name.clone()).collect(),
-                    });
-                }
-                Resolve::New => named(tx, t, now.utc)?,
-            }
-        }
+        Some(t) => typed_topic(tx, t, now.utc)?,
     };
     let result = match current {
         Some((t, since)) if t == target.id && !on_break => {
@@ -163,6 +148,106 @@ pub fn start_in(
     };
     store::insert_event(tx, now, TimerKind::Start(target.id), now.utc, batch)?;
     Ok(result)
+}
+
+/// The topic for typed text: exact or unique prefix of an active topic, else an
+/// archived or merged-away name, else a new topic.
+fn typed_topic(tx: &Connection, t: &str, now: jiff::Timestamp) -> Result<(Topic, Named), Error> {
+    let topics = store::topics(tx)?;
+    // An exact archived or merged-away name wins over a prefix of an active one.
+    let archived = store::find_topic(tx, t)?.filter(|f| !topics.contains(f));
+    Ok(match logic::resolve(t, &topics) {
+        _ if archived.is_some() => named(tx, t, now)?,
+        Resolve::Found(found) => (found.clone(), Named::Existing),
+        Resolve::Ambiguous(hits) => {
+            return Err(Error::Ambiguous {
+                typed: t.to_owned(),
+                names: hits.into_iter().map(|h| h.name.clone()).collect(),
+            });
+        }
+        Resolve::New => named(tx, t, now)?,
+    })
+}
+
+/// Set a context hint on `typed` at `now` inside `tx`, part of undo `batch`. A
+/// non-blank `note` becomes a `notes` row the hint carries. Returns the topic.
+pub fn hint_in(
+    tx: &Connection,
+    typed: &str,
+    note: Option<&str>,
+    now: Instant,
+    batch: i64,
+) -> Result<Topic, Error> {
+    let typed = typed.trim();
+    if typed.is_empty() {
+        return Err(Error::NoHintTopic);
+    }
+    let (topic, _) = typed_topic(tx, typed, now.utc)?;
+    let note_id = match note.map(str::trim).filter(|n| !n.is_empty()) {
+        Some(text) => Some(store::insert_note(tx, now, text, now.utc)?),
+        None => None,
+    };
+    let kind = TimerKind::Hint {
+        topic: topic.id,
+        note_id,
+    };
+    store::insert_event(tx, now, kind, now.utc, Some(batch))?;
+    Ok(topic)
+}
+
+/// End the open hint at `now` inside `tx`, part of undo `batch`. Returns its topic.
+pub fn end_hint_in(
+    tx: &Connection,
+    away: &[(Instant, Instant)],
+    now: Instant,
+    cutoff: Cutoff,
+    batch: i64,
+) -> Result<Topic, Error> {
+    let Some(h) = open_hint(&store::events(tx)?, away, cutoff, now) else {
+        return Err(Error::NoHint);
+    };
+    store::insert_event(tx, now, TimerKind::HintEnd, now.utc, Some(batch))?;
+    load(tx, h.topic)
+}
+
+/// The hint still running at `now`, if any (`away`: see [`logic::hint_spans`]).
+#[must_use]
+pub fn open_hint(
+    events: &[super::model::TimerEvent],
+    away: &[(Instant, Instant)],
+    cutoff: Cutoff,
+    now: Instant,
+) -> Option<HintSpan> {
+    logic::hint_spans(events, away, cutoff, now)
+        .into_iter()
+        .last()
+        .filter(|h| h.end.utc == now.utc)
+}
+
+/// Every hint span up to `now`, sorted by start.
+pub fn hints(
+    conn: &Connection,
+    away: &[(Instant, Instant)],
+    cutoff: Cutoff,
+    now: Instant,
+) -> crate::core::error::Result<Vec<HintSpan>> {
+    Ok(logic::hint_spans(&store::events(conn)?, away, cutoff, now))
+}
+
+/// The active hint's topic, for the Today header and the `h` modal.
+pub fn active_hint(
+    conn: &Connection,
+    away: &[(Instant, Instant)],
+    cutoff: Cutoff,
+    now: Instant,
+) -> crate::core::error::Result<Option<Topic>> {
+    match open_hint(&store::events(conn)?, away, cutoff, now) {
+        Some(h) => Ok(Some(store::topic(conn, h.topic)?.unwrap_or(Topic {
+            id: h.topic,
+            name: format!("#{}", h.topic.0),
+        }))),
+        None => Ok(None),
+    }
 }
 
 /// Stop the running timer, if any.
@@ -503,6 +588,17 @@ pub struct TodayRow {
     pub end: Option<Instant>,
     /// Texts of the notes this row owns, oldest first (see `compose::attach_notes`).
     pub notes: Vec<String>,
+    /// Displayed duration when it is not `end - start`: a session row shows the summed
+    /// share of its parts, so the rows still add up to the day total. `None` otherwise.
+    pub seconds: Option<i64>,
+    /// Turn time of a session row, shown as detail. `None` for timer and break rows.
+    pub active_seconds: Option<i64>,
+    /// Agent-only blocks a session row covers; `d` drops these. Empty otherwise.
+    pub parts: Vec<(Instant, Instant)>,
+    /// Foreground time attributed from window rules or a hint, outside every timer span
+    /// (display rows, not editable spans). `Some(n)`: `n` folded "+N short"
+    /// blocks when this is a remainder row, else `Some(0)`. `None` for span and agent rows.
+    pub auto: Option<u32>,
 }
 
 /// Everything the Today view shows, read in one go.
@@ -517,6 +613,12 @@ pub struct Today {
     pub now: Instant,
     /// Suggested end for a running timer (see [`overnight_hint`]).
     pub end_hint: Option<Instant>,
+    /// Topic of the active context hint; filled by the TUI loader, which
+    /// knows the away spans.
+    pub context_hint: Option<Topic>,
+    /// Today is locked: attribution stops until it is unlocked. Filled by the TUI
+    /// loader, which knows the lock.
+    pub locked: bool,
 }
 
 /// Read model for the TUI Today view.
@@ -557,6 +659,10 @@ pub fn today(ctx: &Ctx) -> Result<Today, Error> {
             start: i.start,
             end: i.end,
             notes: Vec::new(),
+            seconds: None,
+            active_seconds: None,
+            parts: Vec::new(),
+            auto: None,
         })
         .collect();
     Ok(Today {
@@ -566,6 +672,8 @@ pub fn today(ctx: &Ctx) -> Result<Today, Error> {
         recent,
         now,
         end_hint: overnight_hint(ctx)?,
+        context_hint: None,
+        locked: false,
     })
 }
 

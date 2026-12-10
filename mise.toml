@@ -6,6 +6,8 @@ rust = { version = "1.100.1", components = "clippy,rustfmt" }
 uv = "0.13.9"
 actionlint = "1.7.12"
 shellcheck = "0.11.0"
+"aqua:EmbarkStudios/cargo-deny" = "0.22.3"
+"aqua:rustsec/rustsec/cargo-audit" = "0.23.0"
 "pipx:graphifyy" = { version = "0.9.56", uvx = true }
 
 [tasks.fmt]
@@ -43,6 +45,14 @@ run = "shellcheck -s sh -x -S warning install.sh claude-plugin/bin/*"
 [tasks.lint-workflows]
 description = "Check GitHub workflow files with actionlint"
 run = "actionlint"
+
+[tasks.deny]
+description = "Check advisories, licenses, bans and sources with cargo-deny (policy in deny.toml)"
+run = "cargo deny check"
+
+[tasks.audit]
+description = "Check Cargo.lock against the RustSec advisory database"
+run = "cargo audit"
 
 [tasks.check]
 description = "Run fmt, lints, tests and the version sync checks; fails if any fails"

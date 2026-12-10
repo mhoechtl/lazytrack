@@ -32,6 +32,14 @@ impl Env {
         let env = Self { root };
         env.release(version);
         env.uname("x86_64");
+        // The real systemctl is on /usr/bin: shadow it, or an install would restart the
+        // developer's own watcher.
+        for tool in ["systemctl", "claude"] {
+            executable(
+                &env.root.join("fakebin").join(tool),
+                &format!("#!/bin/sh\necho \"{tool} $*\" >> \"$FAKE_LOG\"\n"),
+            );
+        }
         env
     }
 
@@ -56,7 +64,10 @@ impl Env {
             std::fs::create_dir_all(&stage).unwrap();
             executable(
                 &stage.join("lazytrack"),
-                &format!("#!/bin/sh\necho \"lazytrack {version}-{arch}\"\n"),
+                &format!(
+                    "#!/bin/sh\n[ -z \"${{FAKE_LOG:-}}\" ] || echo \"lazytrack $*\" >> \"$FAKE_LOG\"\n\
+                     echo \"lazytrack {version}-{arch}\"\n"
+                ),
             );
             sh(&format!(
                 "tar -C '{}' -czf '{}/lazytrack-{target}.tar.gz' lazytrack",
@@ -80,6 +91,20 @@ impl Env {
     /// Runs the installer. `answer` is written to the file used as the tty; `None`
     /// means no tty at all.
     fn install(&self, answer: Option<&str>, extra_path: Option<&Path>) -> Output {
+        self.install_args(answer, extra_path, &[])
+    }
+
+    /// Everything the fakes (and the installed fake `lazytrack`) were called with.
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.root.join("calls.log")).unwrap_or_default()
+    }
+
+    fn install_args(
+        &self,
+        answer: Option<&str>,
+        extra_path: Option<&Path>,
+        args: &[&str],
+    ) -> Output {
         let mut dirs = vec![self.root.join("fakebin")];
         dirs.extend(extra_path.map(Path::to_path_buf));
         dirs.extend(["/usr/bin", "/bin"].map(PathBuf::from));
@@ -88,7 +113,9 @@ impl Env {
         c.arg("-w")
             .arg("/bin/sh")
             .arg(SCRIPT)
+            .args(args)
             .env_clear()
+            .env("FAKE_LOG", self.root.join("calls.log"))
             .env("HOME", self.home())
             .env("XDG_DATA_HOME", self.root.join("data"))
             .env("XDG_CONFIG_HOME", self.root.join("config"))
@@ -238,7 +265,7 @@ fn lt_alias_defaults_to_yes_respects_no_and_never_touches_a_foreign_lt() {
     executable(&other.join("lt"), "#!/bin/sh\necho foreign\n");
     let o = e.install(Some("y\n"), Some(&other));
     assert!(o.status.success(), "{}", stderr(&o));
-    assert!(!stderr(&o).contains("[Y/n]"));
+    assert!(!stderr(&o).contains("short command lt"));
     assert!(stdout(&o).contains(&format!("ln -s lazytrack {}", e.lt().display())));
     assert!(!e.lt().exists());
     assert_eq!(
@@ -333,5 +360,85 @@ fn other_copies_off_path_are_listed_and_one_copy_is_quiet() {
     assert!(
         !out.contains("runs first") && !out.contains("another copy"),
         "{out}"
+    );
+}
+
+const QUESTION: &str = "Set up automatic tracking";
+
+#[test]
+fn first_install_yes_runs_both_setups() {
+    let e = Env::new("setup-yes", "1.0.0");
+    let o = e.install(Some("\n"), None);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(stderr(&o).contains(QUESTION), "{}", stderr(&o));
+    let log = e.log();
+    assert!(log.contains("lazytrack setup watcher\n"), "{log}");
+    assert!(log.contains("lazytrack setup claude\n"), "{log}");
+}
+
+#[test]
+fn first_install_no_runs_none() {
+    let e = Env::new("setup-no", "1.0.0");
+    let o = e.install(Some("n\n"), None);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(!e.log().contains("setup"), "{}", e.log());
+}
+
+#[test]
+fn no_tty_no_flags_sets_up_nothing_and_names_flags() {
+    let e = Env::new("setup-notty", "1.0.0");
+    let o = e.install(None, None);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(!e.log().contains("setup"), "{}", e.log());
+    let out = stdout(&o);
+    let hint: Vec<_> = out.lines().filter(|l| l.contains("--watcher")).collect();
+    assert_eq!(hint.len(), 1, "{}", stdout(&o));
+    assert!(hint[0].contains("--claude-hook"));
+}
+
+#[test]
+fn flags_skip_question() {
+    let e = Env::new("setup-flags", "1.0.0");
+    let o = e.install_args(Some("y\n"), None, &["--watcher", "--no-claude-hook"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(!stderr(&o).contains(QUESTION), "{}", stderr(&o));
+    let log = e.log();
+    assert!(log.contains("lazytrack setup watcher\n"), "{log}");
+    assert!(!log.contains("setup claude"), "{log}");
+
+    let e = Env::new("setup-flags-no", "1.0.0");
+    let o = e.install_args(None, None, &["--no-watcher", "--no-claude-hook"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(!e.log().contains("setup"), "{}", e.log());
+    assert!(!stdout(&o).contains("--watcher"), "{}", stdout(&o));
+}
+
+#[test]
+fn unknown_flag_dies_before_installing() {
+    let e = Env::new("setup-badflag", "1.0.0");
+    let o = e.install_args(None, None, &["--bogus"]);
+    assert!(!o.status.success());
+    assert!(stderr(&o).contains("--bogus"), "{}", stderr(&o));
+    assert!(!e.bin().exists());
+}
+
+#[test]
+fn upgrade_asks_nothing_and_try_restarts() {
+    let e = Env::new("setup-upgrade", "1.0.0");
+    assert!(e.install(Some("n\n"), None).status.success());
+    assert!(
+        e.log()
+            .contains("systemctl --user try-restart lazytrack-watch.service")
+    );
+    std::fs::remove_file(e.root.join("calls.log")).unwrap();
+    e.release("2.0.0");
+    let o = e.install(Some("y\n"), None);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(!stderr(&o).contains(QUESTION), "{}", stderr(&o));
+    let log = e.log();
+    assert!(!log.contains("setup"), "{log}");
+    assert!(
+        log.contains("systemctl --user try-restart lazytrack-watch.service\n"),
+        "{log}"
     );
 }

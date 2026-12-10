@@ -10,7 +10,7 @@ pub struct Instant {
 }
 
 /// A tracking day (local date after applying the day cutoff).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Day(pub jiff::civil::Date);
 
 /// Local wall-clock time at which one tracking day ends and the next begins.
@@ -30,6 +30,38 @@ pub fn day_of(ts: Instant, cutoff: Cutoff) -> Day {
     } else {
         Day(local.date())
     }
+}
+
+/// One hour in ms.
+pub const HOUR_MS: i64 = 3_600_000;
+
+/// One day of 24 hours in ms.
+pub const DAY_MS: i64 = 24 * HOUR_MS;
+
+/// Largest distance of any UTC offset from UTC (+14:00), in ms.
+const MAX_OFFSET_MS: i64 = 14 * HOUR_MS;
+
+/// UTC ms range `[from, to)` holding every instant that belongs to `day` under any
+/// UTC offset. Callers select rows in it and keep those [`row_day`] puts in `day`, so a
+/// row's day follows its own offset, not the current one.
+pub fn day_span_any_offset(day: Day, cutoff: Cutoff) -> Result<(i64, i64), jiff::Error> {
+    let utc = jiff::tz::Offset::UTC;
+    let start = utc.to_timestamp(day.0.to_datetime(cutoff.0))?;
+    let end = utc.to_timestamp(day.0.tomorrow()?.to_datetime(cutoff.0))?;
+    Ok((
+        start.as_millisecond() - MAX_OFFSET_MS,
+        end.as_millisecond() + MAX_OFFSET_MS,
+    ))
+}
+
+/// Tracking day of a stored `(ts ms, utc_offset s)` row; `None` when out of range.
+#[must_use]
+pub fn row_day(ts: i64, offset: i32, cutoff: Cutoff) -> Option<Day> {
+    let i = Instant {
+        utc: jiff::Timestamp::from_millisecond(ts).ok()?,
+        offset: jiff::tz::Offset::from_seconds(offset).ok()?,
+    };
+    Some(day_of(i, cutoff))
 }
 
 /// Source of "now". Logic takes a `Clock` instead of reading the wall clock.

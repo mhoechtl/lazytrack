@@ -77,13 +77,19 @@ impl Env {
     }
 
     fn update_once(&self, bin: &Path) -> std::io::Result<Output> {
+        // install.sh try-restarts the watcher: shadow the real systemctl.
+        let fake = self.root.join("fakebin");
+        std::fs::create_dir_all(&fake).unwrap();
+        if !fake.join("systemctl").exists() {
+            executable(&fake.join("systemctl"), "#!/bin/sh\nexit 0\n");
+        }
         Command::new(bin)
             .arg("update")
             .env_clear()
             .env("HOME", self.home())
             .env("XDG_CACHE_HOME", self.root.join("cache"))
             .env("XDG_STATE_HOME", self.root.join("state"))
-            .env("PATH", "/usr/bin:/bin")
+            .env("PATH", format!("{}:/usr/bin:/bin", fake.display()))
             .env(
                 "LAZYTRACK_LATEST_URL",
                 format!("file://{}", self.root.join("latest.json").display()),

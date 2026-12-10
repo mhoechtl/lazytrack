@@ -1,0 +1,16 @@
+# Written by `lazytrack setup watcher`; `lazytrack setup watcher --remove` deletes it.
+[Unit]
+Description=lazytrack Hyprland sensor (window focus, idle, suspend)
+PartOf=graphical-session.target
+After=graphical-session.target
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=%h/.local/bin/lazytrack watch
+# Any exit restarts, 0 included: a second instance exits 0 while a manual one holds
+# the lock, and retries until it frees.
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=graphical-session.target

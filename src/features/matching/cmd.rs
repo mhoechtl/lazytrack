@@ -13,8 +13,8 @@ use super::logic;
 use super::model::RuleDoc;
 use super::service::{self, Plan};
 use crate::core::ctx::Ctx;
-use crate::core::error::Result;
-use crate::core::xdg_dir;
+use crate::core::error::{Error, Result};
+use crate::core::{state_dir, xdg_dir};
 
 /// Removes the temp file on every exit path.
 struct TempFile(PathBuf);
@@ -48,6 +48,21 @@ fn write_private(path: &Path, text: &str) -> Result<()> {
         .open(path)?;
     f.write_all(text.as_bytes())?;
     Ok(())
+}
+
+/// Keep `text` in the fixed draft file `rules-draft.toml` in the state dir (mode
+/// 0600, replaced atomically, overwritten by the next discard) and return its path.
+pub fn save_draft(text: &str) -> Result<PathBuf> {
+    let dir = state_dir()?;
+    DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+    let path = dir.join("rules-draft.toml");
+    let tmp = dir.join(format!("rules-draft.toml.{}", std::process::id()));
+    write_private(&tmp, text)?;
+    if let Err(e) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(path)
 }
 
 /// `$VISUAL`, else `$EDITOR`, else `vi`, run through `sh` so editor arguments work.
@@ -85,6 +100,9 @@ fn describe(d: &RuleDoc) -> String {
 }
 
 fn print_plan(p: &Plan, redacted: usize) {
+    for name in &p.new_topics {
+        println!("  + topic {name}");
+    }
     for d in &p.diff.added {
         println!("  + {}", describe(d));
     }
@@ -96,8 +114,12 @@ fn print_plan(p: &Plan, redacted: usize) {
             println!("  - {}", describe(d));
         }
     }
+    let topics = match p.new_topics.len() {
+        0 => String::new(),
+        n => format!("{n} topics added, "),
+    };
     println!(
-        "{} added, {} changed, {} removed",
+        "{topics}{} added, {} changed, {} removed",
         p.diff.added.len(),
         p.diff.changed.len(),
         p.diff.removed.len()
@@ -114,16 +136,34 @@ pub fn edit(ctx: &mut Ctx, after: &dyn Fn(&Connection, bool) -> Result<usize>) -
     let original = service::dump(ctx.db.conn())?;
     let file = TempFile(temp_path()?);
     let mut text = original.clone();
+    // Error count of the last failed round; `Some` while `text` carries its notes.
+    let mut errored: Option<usize> = None;
     loop {
         write_private(&file.0, &text)?;
         if !run_editor(&file.0)? {
-            println!("editor failed; nothing changed");
-            return Ok(());
+            if errored.is_none() {
+                println!("editor failed; nothing changed");
+                return Ok(());
+            }
+            // After an error round the text holds the user's edits: keep them.
+            let left = fs::read_to_string(&file.0).unwrap_or(text);
+            return Err(Error::RulesEditorFailed {
+                kept: save_draft(&left)?,
+            });
         }
         let edited = fs::read_to_string(&file.0)?;
-        if edited == text || logic::strip_errors(&edited) == logic::strip_errors(&original) {
-            println!("no changes");
-            return Ok(());
+        match logic::edit_outcome(&edited, &text, &original, errored.is_some()) {
+            logic::EditOutcome::Unchanged => {
+                println!("no changes");
+                return Ok(());
+            }
+            logic::EditOutcome::Discarded => {
+                return Err(Error::RulesDiscarded {
+                    errors: errored.unwrap_or(0),
+                    kept: save_draft(&edited)?,
+                });
+            }
+            logic::EditOutcome::Check => {}
         }
         let p = match service::plan(ctx.db.conn(), &edited)? {
             Ok(p) => p,
@@ -131,6 +171,7 @@ pub fn edit(ctx: &mut Ctx, after: &dyn Fn(&Connection, bool) -> Result<usize>) -
                 for e in &errors {
                     eprintln!("lazytrack: {e}");
                 }
+                errored = Some(errors.len());
                 text = logic::with_errors(&edited, &errors);
                 continue;
             }

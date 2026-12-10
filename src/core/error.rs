@@ -15,12 +15,26 @@ pub enum Error {
         name: String,
         source: rusqlite::Error,
     },
+    /// A file we edit in place is not what we expect. A fixed state message, never
+    /// the file's text.
+    Settings(&'static str),
     /// Neither the XDG variable nor `HOME` is set.
     NoHome,
     /// A database from a dev build before v0.2.0; never migrated, never touched.
     PreRelease(std::path::PathBuf),
     /// A database written by a newer lazytrack.
     NewerSchema(std::path::PathBuf),
+    /// `rules edit` left unchanged after an error round. `kept` is the draft file
+    /// holding the text; its contents are never printed.
+    RulesDiscarded {
+        errors: usize,
+        kept: std::path::PathBuf,
+    },
+    /// `rules edit`: the editor failed on a round that showed errors. `kept` is the
+    /// draft file holding the text; its contents are never printed.
+    RulesEditorFailed {
+        kept: std::path::PathBuf,
+    },
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -36,6 +50,7 @@ impl fmt::Display for Error {
             Self::Migration { name, source } => {
                 write!(f, "migration {name} failed: {source}")
             }
+            Self::Settings(m) => write!(f, "{m}"),
             Self::NoHome => write!(
                 f,
                 "cannot locate home: neither XDG variable nor HOME is set"
@@ -49,6 +64,16 @@ impl fmt::Display for Error {
                 f,
                 "{} was written by a newer lazytrack; upgrade lazytrack",
                 p.display()
+            ),
+            Self::RulesDiscarded { errors, kept } => write!(
+                f,
+                "edit discarded: {errors} errors not fixed; your text is in {}",
+                kept.display()
+            ),
+            Self::RulesEditorFailed { kept } => write!(
+                f,
+                "editor failed; nothing changed; your text is in {}",
+                kept.display()
             ),
         }
     }

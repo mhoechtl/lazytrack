@@ -3,10 +3,11 @@
 use rusqlite::Connection;
 
 use super::logic::{apply_overrides, closed, join_at};
-use super::model::{Action, Error, Span};
+use super::model::{Action, Error, Span, Undone};
 use super::store;
 use crate::core::ctx::Ctx;
-use crate::core::time::Instant;
+use crate::core::time::{Day, Instant};
+use crate::features::retention;
 use crate::features::tracking::{self, Slot, TopicId};
 
 /// Timer intervals up to now with every override applied, oldest first.
@@ -106,8 +107,19 @@ pub fn status(ctx: &Ctx) -> Result<Option<tracking::service::Status>, Error> {
     }))
 }
 
+/// A new, empty undo batch inside the caller's transaction (`tx` derefs to a
+/// `Connection`), for another feature's edit that one `u` must remove (a day lock).
+pub fn new_batch_in(tx: &Connection, now: jiff::Timestamp) -> crate::core::error::Result<i64> {
+    store::new_batch(tx, now)
+}
+
 /// Write `rows` as one batch in one transaction.
 fn write(ctx: &mut Ctx, rows: &[(Instant, Instant, Action)]) -> Result<(), Error> {
+    write_batch(ctx, rows).map(|_| ())
+}
+
+/// [`write`], returning the undo batch id.
+fn write_batch(ctx: &mut Ctx, rows: &[(Instant, Instant, Action)]) -> Result<i64, Error> {
     if rows.iter().any(|(s, e, _)| s.utc >= e.utc) {
         return Err(Error::Empty);
     }
@@ -118,7 +130,7 @@ fn write(ctx: &mut Ctx, rows: &[(Instant, Instant, Action)]) -> Result<(), Error
         store::insert(&tx, *s, *e, *a, batch)?;
     }
     tx.commit()?;
-    Ok(())
+    Ok(batch)
 }
 
 /// Put `what` over `[start, end]`. When `end` is now and a timer runs, the
@@ -168,6 +180,16 @@ pub fn delete(ctx: &mut Ctx, span: &Span) -> Result<(), Error> {
 /// Drop agent-only time in `[start, end]` (one undoable batch).
 pub fn drop_agent(ctx: &mut Ctx, start: Instant, end: Instant) -> Result<(), Error> {
     write(ctx, &[(start, end, Action::DropAgent)])
+}
+
+/// Drop the agent-only time of every part in one undo batch, so one `u` restores a
+/// whole session row. Returns the batch id.
+pub fn drop_agent_parts(ctx: &mut Ctx, parts: &[(Instant, Instant)]) -> Result<i64, Error> {
+    let rows: Vec<_> = parts
+        .iter()
+        .map(|&(s, e)| (s, e, Action::DropAgent))
+        .collect();
+    write_batch(ctx, &rows)
 }
 
 /// Every stored override, oldest batch first.
@@ -252,15 +274,152 @@ pub fn insert(ctx: &mut Ctx, start: Instant, end: Instant, name: &str) -> Result
     Ok(())
 }
 
-/// Remove the newest edit. `false` when there is nothing to undo.
-pub fn undo(ctx: &mut Ctx) -> Result<bool, Error> {
+/// Set a context hint (TUI `h`, `lazytrack hint`) as its own undo batch.
+pub fn hint(
+    ctx: &mut Ctx,
+    topic: &str,
+    note: Option<&str>,
+) -> Result<tracking::Topic, tracking::Error> {
+    let now = ctx.clock.now();
+    let tx = ctx.db.conn_mut().transaction()?;
+    let batch = store::new_batch(&tx, now.utc)?;
+    let t = tracking::service::hint_in(&tx, topic, note, now, batch)?;
+    tx.commit()?;
+    Ok(t)
+}
+
+/// End the active hint as its own undo batch. `away` (see
+/// `tracking::logic::hint_spans`) decides whether a hint is still active; an ended
+/// one gives [`tracking::Error::NoHint`] and writes nothing.
+pub fn end_hint(
+    ctx: &mut Ctx,
+    away: &[(Instant, Instant)],
+) -> Result<tracking::Topic, tracking::Error> {
+    let now = ctx.clock.now();
+    let cutoff = ctx.config.day_cutoff;
+    let tx = ctx.db.conn_mut().transaction()?;
+    let batch = store::new_batch(&tx, now.utc)?;
+    let t = tracking::service::end_hint_in(&tx, away, now, cutoff, batch)?;
+    tx.commit()?;
+    Ok(t)
+}
+
+/// Remove the newest edit and say what it was. `None` when there is nothing to undo.
+pub fn undo(ctx: &mut Ctx) -> Result<Option<Undone>, Error> {
     let tx = ctx.db.conn_mut().transaction()?;
     let Some(latest) = store::latest_batch(&tx)? else {
+        return Ok(None);
+    };
+    let undone = delete_in(&tx, latest)?;
+    tx.commit()?;
+    Ok(Some(undone))
+}
+
+/// Unlock `day` alone: delete only its lock batch, newer edits stay. `false` when the
+/// day is not locked; [`Error::UndoBlocked`] after its raw text expired.
+pub fn unlock(ctx: &mut Ctx, day: Day) -> Result<bool, Error> {
+    let tx = ctx.db.conn_mut().transaction()?;
+    let Some(batch) = retention::lock_batch(&tx, day).map_err(retention_err)? else {
         return Ok(false);
     };
-    store::delete_batch(&tx, latest)?;
+    delete_in(&tx, batch)?;
     tx.commit()?;
     Ok(true)
+}
+
+fn retention_err(e: retention::Error) -> Error {
+    match e {
+        retention::Error::Core(e) => Error::Core(e),
+        // Only `lock` returns `Locked`; reading never does.
+        retention::Error::Locked => Error::UndoBlocked,
+    }
+}
+
+/// Delete `batch` inside `tx` and say what it held.
+fn delete_in(tx: &Connection, batch: i64) -> Result<Undone, Error> {
+    let undone = if let Some(day) = retention::day_of_batch(tx, batch).map_err(retention_err)? {
+        Undone::Unlocked(day)
+    } else {
+        let kinds = store::batch_kinds(tx, batch)?;
+        if kinds.iter().any(|k| k == "hint") {
+            Undone::Hint
+        } else if kinds.iter().any(|k| k == "hint_end") {
+            Undone::HintEnd
+        } else {
+            Undone::Edit
+        }
+    };
+    match store::delete_batch(tx, batch) {
+        Ok(_) => {}
+        // The `days` trigger refuses to delete the batch of an expired lock; the
+        // dropped transaction rolls back everything `delete_batch` did before.
+        Err(crate::core::error::Error::Db(rusqlite::Error::SqliteFailure(e, Some(msg))))
+            if e.code == rusqlite::ErrorCode::ConstraintViolation
+                && msg.contains("locked day expired") =>
+        {
+            return Err(Error::UndoBlocked);
+        }
+        Err(e) => return Err(e.into()),
+    }
+    Ok(undone)
+}
+
+/// Record a sort answer (inside the caller's transaction). A rule answer passes its
+/// rule and, when it overwrote one, the prior `(topic_id, flags, confirmed_at)`;
+/// `Later` passes the card key, stored only as a hash with the snooze end.
+pub fn record_answer(
+    conn: &Connection,
+    answer: super::Answer,
+    rule_id: Option<i64>,
+    prior: Option<(Option<i64>, i64, i64)>,
+    key: &str,
+    now_ms: i64,
+) -> crate::core::error::Result<i64> {
+    const DAY_MS: i64 = 86_400_000;
+    let snooze = matches!(answer, super::Answer::Later).then(|| {
+        (
+            super::sort::key_hash(key),
+            now_ms + super::sort::SNOOZE_DAYS * DAY_MS,
+        )
+    });
+    let pending = matches!(answer, super::Answer::Blocked);
+    store::insert_answer(
+        conn,
+        answer.as_str(),
+        rule_id,
+        snooze,
+        prior,
+        pending,
+        now_ms,
+    )
+}
+
+/// Key hashes of live snoozes, as [`super::sort::rank`] takes them.
+pub fn snoozed(
+    conn: &Connection,
+    now_ms: i64,
+) -> crate::core::error::Result<std::collections::HashSet<u64>> {
+    Ok(super::sort::snooze_set(&store::snoozed(conn, now_ms)?))
+}
+
+/// The newest sort answer, if any.
+pub fn last_answer(
+    conn: &Connection,
+) -> crate::core::error::Result<Option<super::model::LastAnswer>> {
+    store::last_answer(conn)
+}
+
+pub fn delete_answer(conn: &Connection, id: i64) -> crate::core::error::Result<()> {
+    store::delete_answer(conn, id)
+}
+
+/// How many Blocked answers still wait for their DB scrub.
+pub fn pending_scrubs(conn: &Connection) -> crate::core::error::Result<usize> {
+    store::pending_scrubs(conn)
+}
+
+pub fn clear_pending_scrubs(conn: &Connection) -> crate::core::error::Result<()> {
+    store::clear_pending_scrubs(conn)
 }
 
 #[cfg(test)]
@@ -299,6 +458,49 @@ mod tests {
             .collect()
     }
 
+    fn count(ctx: &Ctx, sql: &str) -> i64 {
+        ctx.db.conn().query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn undo_deletes_the_hint_and_its_note() {
+        let mut ctx = ctx_at(12 * H);
+        hint(&mut ctx, "acme", Some("review")).unwrap();
+        assert_eq!(count(&ctx, "SELECT COUNT(*) FROM notes"), 1);
+        assert!(undo(&mut ctx).unwrap().is_some());
+        assert_eq!(count(&ctx, "SELECT COUNT(*) FROM notes"), 0);
+        assert_eq!(count(&ctx, "SELECT COUNT(*) FROM manual_events"), 0);
+    }
+
+    #[test]
+    fn end_hint_after_long_away_writes_nothing() {
+        let mut ctx = ctx_at(9 * H);
+        hint(&mut ctx, "acme", None).unwrap();
+        set_now(&mut ctx, 11 * H);
+        let away = [(at(9 * H + H / 4), at(10 * H + H / 4))];
+        assert!(matches!(
+            end_hint(&mut ctx, &away),
+            Err(tracking::Error::NoHint)
+        ));
+        assert_eq!(count(&ctx, "SELECT COUNT(*) FROM manual_events"), 1);
+        assert!(end_hint(&mut ctx, &[]).is_ok());
+    }
+
+    #[test]
+    fn drop_agent_parts_is_one_batch() {
+        let mut ctx = ctx_at(12 * H);
+        let parts = [(at(9 * H), at(10 * H)), (at(11 * H), at(12 * H))];
+        let batch = drop_agent_parts(&mut ctx, &parts).unwrap();
+        let all = overrides(&ctx).unwrap();
+        assert_eq!(all.len(), 2);
+        assert!(
+            all.iter()
+                .all(|o| o.batch == batch && o.action == Action::DropAgent)
+        );
+        assert!(undo(&mut ctx).unwrap().is_some());
+        assert_eq!(overrides(&ctx).unwrap().len(), 0);
+    }
+
     #[test]
     fn edit_shrink_then_undo_restores() {
         let mut ctx = ctx_at(9 * H);
@@ -308,7 +510,7 @@ mod tests {
         let before = spans(&ctx).unwrap();
         edit(&mut ctx, &before[0], at(9 * H + H / 2), at(10 * H)).unwrap();
         assert_eq!(ms(&spans(&ctx).unwrap()), vec![(9 * H + H / 2, 10 * H)]);
-        assert!(undo(&mut ctx).unwrap());
+        assert!(undo(&mut ctx).unwrap().is_some());
         assert_eq!(spans(&ctx).unwrap(), before);
     }
 
@@ -322,11 +524,11 @@ mod tests {
         edit(&mut ctx, &before[0], at(9 * H + H / 2), at(11 * H)).unwrap();
         let once = spans(&ctx).unwrap();
         edit(&mut ctx, &once[0], at(10 * H), at(11 * H)).unwrap();
-        assert!(undo(&mut ctx).unwrap());
+        assert!(undo(&mut ctx).unwrap().is_some());
         assert_eq!(spans(&ctx).unwrap(), once);
-        assert!(undo(&mut ctx).unwrap());
+        assert!(undo(&mut ctx).unwrap().is_some());
         assert_eq!(spans(&ctx).unwrap(), before);
-        assert!(!undo(&mut ctx).unwrap());
+        assert!(undo(&mut ctx).unwrap().is_none());
     }
 
     #[test]
@@ -454,7 +656,7 @@ mod tests {
         set_now(&mut ctx, 11 * H);
         stop_at(&mut ctx, at(9 * H + 30 * MIN)).unwrap();
         assert_eq!(rows(&ctx), vec![("a".into(), 9 * H, 9 * H + 30 * MIN)]);
-        assert!(undo(&mut ctx).unwrap());
+        assert!(undo(&mut ctx).unwrap().is_some());
         assert_eq!(running_name(&ctx).as_deref(), Some("a"));
     }
 
@@ -489,7 +691,7 @@ mod tests {
         start_at(&mut ctx, Some("a"), at(9 * H + 30 * MIN)).unwrap();
         set_now(&mut ctx, 12 * H + 30 * MIN);
         tracking::service::stop(&mut ctx).unwrap();
-        assert!(undo(&mut ctx).unwrap());
+        assert!(undo(&mut ctx).unwrap().is_some());
         assert_eq!(
             rows(&ctx),
             vec![("a".into(), 10 * H + 30 * MIN, 12 * H + 30 * MIN)]
@@ -516,10 +718,10 @@ mod tests {
                 ("beta".into(), 10 * H + 30 * MIN, 11 * H),
             ]
         );
-        assert!(undo(&mut ctx).unwrap());
+        assert!(undo(&mut ctx).unwrap().is_some());
         assert_eq!(running_name(&ctx).as_deref(), Some("acme"));
         assert_eq!(rows(&ctx), vec![("acme".into(), 10 * H, 11 * H)]);
-        assert!(!undo(&mut ctx).unwrap());
+        assert!(undo(&mut ctx).unwrap().is_none());
     }
 
     #[test]
@@ -564,7 +766,7 @@ mod tests {
         tracking::service::start(&mut ctx, Some("acme")).unwrap();
         set_now(&mut ctx, 10 * H);
         start_at(&mut ctx, Some("acme"), at(10 * H)).unwrap();
-        assert!(!undo(&mut ctx).unwrap());
+        assert!(undo(&mut ctx).unwrap().is_none());
     }
 
     fn ins(ctx: &mut Ctx, s: i64, e: i64, name: &str) {
@@ -578,7 +780,7 @@ mod tests {
         set_now(&mut ctx, 10 * H);
         ins(&mut ctx, 9 * H + 30 * MIN, 10 * H, "beta");
         assert_eq!(running_name(&ctx).as_deref(), Some("beta"));
-        assert!(undo(&mut ctx).unwrap());
+        assert!(undo(&mut ctx).unwrap().is_some());
         assert_eq!(running_name(&ctx).as_deref(), Some("acme"));
         assert_eq!(rows(&ctx), vec![("acme".into(), 9 * H, 10 * H)]);
     }
@@ -604,7 +806,7 @@ mod tests {
                 ("acme".into(), 11 * H, 12 * H),
             ]
         );
-        assert!(undo(&mut ctx).unwrap());
+        assert!(undo(&mut ctx).unwrap().is_some());
         assert_eq!(rows(&ctx), before);
     }
 
@@ -650,6 +852,6 @@ mod tests {
     #[test]
     fn undo_empty_is_none() {
         let mut ctx = ctx_at(0);
-        assert!(!undo(&mut ctx).unwrap());
+        assert!(undo(&mut ctx).unwrap().is_none());
     }
 }
