@@ -5,6 +5,7 @@ pub mod claude;
 pub mod matching;
 pub mod report;
 pub mod review;
+pub mod sensors;
 pub mod setup;
 pub mod spool;
 pub mod tracking;
