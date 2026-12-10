@@ -18,7 +18,7 @@ use crate::features::sensors::{self, WindowFacts};
 use crate::features::spool::{self, SpoolLine};
 use crate::features::tracking::service::TodayRow;
 use crate::features::tracking::{self, Note, Slot};
-use crate::features::{attribution, report, retention, review};
+use crate::features::{attribution, report, retention, review, tidy};
 use crate::sensorlog;
 
 /// `$HOME`, or empty (then `~` rules match nothing).
@@ -1339,6 +1339,60 @@ pub fn report(
     refresh(ctx, &days)?;
     let notes = branch_notes(ctx, &days)?;
     report::service::report(ctx, range, &notes)
+}
+
+/// Refresh `day`, then gather everything [`tidy::logic::tidy`] reads: blocks, breaks,
+/// away spans, one session row per Claude session, notes, branch notes (the derived
+/// text reports show, never a raw branch) and topic names. The [`tidy::service`]
+/// callback ([`tidy::service::Gather`]).
+pub fn tidy_input(ctx: &mut Ctx, day: Day) -> std::result::Result<tidy::TidyInput, tidy::Error> {
+    refresh(ctx, &[day])?;
+    // One day always has a window; the default (empty) never clips anything in.
+    let (from, to) = day_window(ctx, &[day])?.unwrap_or_default();
+    let conn = ctx.db.conn();
+    let cutoff = ctx.config.day_cutoff;
+    let blocks = attribution::service::blocks(conn, day, day)?;
+    let breaks: Vec<(Instant, Instant)> = review::service::spans(ctx)?
+        .iter()
+        .filter(|s| s.what == Slot::Break)
+        .filter_map(|s| clip(s.start, s.end, from, to))
+        .collect();
+    let away = sensors::away_intervals(conn, from.as_millisecond(), to.as_millisecond())?;
+    let agent_only: Vec<agent::logic::AgentOnly> = blocks
+        .iter()
+        .filter(|b| b.agent_only)
+        .map(|b| (b.start, b.end, b.topic, b.share_seconds))
+        .collect();
+    let lanes = agent::service::day(ctx, day, &|_| None)?;
+    let sessions = agent::session_rows(&lanes, &agent_only);
+    let notes: Vec<Note> = tracking::service::notes(conn)
+        .map_err(review::Error::from)?
+        .into_iter()
+        .filter(|n| day_of(n.at, cutoff) == day)
+        .collect();
+    let branch_notes = branch_notes(ctx, &[day])?
+        .into_iter()
+        .map(|n| (n.at, n.at, tidy::UserText::branch_note(&n.text)))
+        .collect();
+    let names = tracking::service::topics(conn)
+        .map_err(review::Error::from)?
+        .into_iter()
+        .map(|t| (t.id.0, tidy::UserText::topic(&t.name)))
+        .collect();
+    Ok(tidy::TidyInput {
+        day,
+        blocks,
+        breaks,
+        away,
+        sessions,
+        branch_notes,
+        notes,
+        names,
+        // Seam: plan 05 (calendar) fills tentative meetings here.
+        guesses: Vec::new(),
+        round_minutes: ctx.config.round_minutes,
+        min_minutes: ctx.config.min_minutes,
+    })
 }
 
 /// Put each branch note of `day` on one Today row of its topic: the row of that topic
@@ -3248,5 +3302,276 @@ mod tests {
         assert_eq!(by("claude deny"), Level::Warn);
         assert_eq!(by("unlocked"), Level::Ok);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+/// Plan 06 Task 4: tidy service through the real gather ([`tidy_input`]).
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tidy_tests {
+    use super::*;
+    use crate::core::config::Config;
+    use crate::core::db::open_in_memory;
+    use crate::core::time::FixedClock;
+    use crate::features::tidy::{self, LockNote, RowKind, TidyDay};
+
+    const T: i64 = 1_773_136_800_000;
+    const MIN: i64 = 60_000;
+    const DAY: i64 = 86_400_000;
+
+    fn at(ms: i64) -> Instant {
+        Instant {
+            utc: jiff::Timestamp::from_millisecond(ms).unwrap(),
+            offset: jiff::tz::Offset::UTC,
+        }
+    }
+
+    fn ctx_at(ms: i64) -> Ctx {
+        Ctx {
+            db: open_in_memory().unwrap(),
+            clock: Box::new(FixedClock(at(ms))),
+            config: Config::default(),
+        }
+    }
+
+    fn set_now(ctx: &mut Ctx, ms: i64) {
+        ctx.clock = Box::new(FixedClock(at(ms)));
+    }
+
+    fn day() -> Day {
+        day_of(at(T), Config::default().day_cutoff)
+    }
+
+    fn gather(ctx: &mut Ctx, d: Day) -> std::result::Result<tidy::TidyInput, tidy::Error> {
+        tidy_input(ctx, d)
+    }
+
+    /// Timer on `name` over `[s, e]` minutes after `T`; the clock ends at `now`.
+    fn timer(ctx: &mut Ctx, name: &str, s: i64, e: i64, now: i64) {
+        set_now(ctx, T + s * MIN);
+        tracking::service::start(ctx, Some(name)).unwrap();
+        set_now(ctx, T + e * MIN);
+        tracking::service::stop(ctx).unwrap();
+        set_now(ctx, now);
+    }
+
+    fn count(ctx: &Ctx, sql: &str) -> i64 {
+        ctx.db.conn().query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    fn block_view(ctx: &Ctx) -> Vec<(Option<i64>, bool, i64)> {
+        attribution::service::blocks(ctx.db.conn(), day(), day())
+            .unwrap()
+            .iter()
+            .map(|b| (b.topic, b.agent_only, b.share_seconds))
+            .collect()
+    }
+
+    fn gaps(t: &TidyDay) -> usize {
+        t.rows.iter().filter(|r| r.kind == RowKind::Gap).count()
+    }
+
+    fn session(ctx: &Ctx, sid: &str, topic: i64, turns: &[(i64, i64)], branch: &str) {
+        let c = ctx.db.conn();
+        c.execute(
+            "INSERT INTO agent_sessions(agent, session_id, started_at_ts, ended_at_ts, \
+               active_ms, topic_id) VALUES ('claude', ?1, ?2, ?2, 0, ?3)",
+            rusqlite::params![sid, T, topic],
+        )
+        .unwrap();
+        for &(s, e) in turns {
+            c.execute(
+                "INSERT INTO agent_turns(agent, session_id, start_ts, end_ts, utc_offset, \
+                   source, branch) VALUES ('claude', ?1, ?2, ?3, 0, 'hook', ?4)",
+                rusqlite::params![sid, T + s * MIN, T + e * MIN, branch],
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn lock_freezes_day() {
+        let mut ctx = ctx_at(T);
+        timer(&mut ctx, "a", 0, 60, T + 3 * DAY);
+        let (frozen, note) = tidy::service::lock(&mut ctx, day(), &gather).unwrap();
+        assert!(note.is_none());
+        let before = block_view(&ctx);
+        assert_eq!(before, vec![(Some(1), false, 3600)]);
+        let b = tracking::service::ensure_topic(&mut ctx, "b").unwrap();
+        review::service::set_slot(&mut ctx, at(T), at(T + 60 * MIN), Slot::Topic(b.id)).unwrap();
+        refresh(&mut ctx, &[day()]).unwrap();
+        assert_eq!(block_view(&ctx), before);
+        assert_eq!(
+            tidy::service::preview(&mut ctx, day(), &gather).unwrap(),
+            frozen
+        );
+    }
+
+    #[test]
+    fn tidy_stores_nothing() {
+        let mut ctx = ctx_at(T);
+        timer(&mut ctx, "a", 0, 30, T);
+        timer(&mut ctx, "a", 60, 90, T + 3 * DAY);
+        let batches = count(&ctx, "SELECT COUNT(*) FROM batches");
+        let t = tidy::service::preview(&mut ctx, day(), &gather).unwrap();
+        assert_eq!(gaps(&t), 1);
+        assert_eq!(count(&ctx, "SELECT COUNT(*) FROM days"), 0);
+        assert_eq!(count(&ctx, "SELECT COUNT(*) FROM batches"), batches);
+    }
+
+    #[test]
+    fn lock_today_warns_and_locks() {
+        let mut ctx = ctx_at(T);
+        timer(&mut ctx, "a", 0, 60, T + 120 * MIN);
+        let (_, note) = tidy::service::lock(&mut ctx, day(), &gather).unwrap();
+        assert_eq!(note, Some(LockNote::Today));
+        assert!(tidy::service::is_locked(&ctx, day()).unwrap());
+    }
+
+    #[test]
+    fn lock_with_gap_leaves_it() {
+        let mut ctx = ctx_at(T);
+        timer(&mut ctx, "a", 0, 30, T);
+        timer(&mut ctx, "a", 50, 80, T + 3 * DAY);
+        tidy::service::lock(&mut ctx, day(), &gather).unwrap();
+        let json = retention::locked(ctx.db.conn(), day()).unwrap().unwrap();
+        let stored: TidyDay = serde_json::from_str(&json).unwrap();
+        assert_eq!(gaps(&stored), 1);
+    }
+
+    #[test]
+    fn lock_twice_is_error() {
+        let mut ctx = ctx_at(T);
+        timer(&mut ctx, "a", 0, 60, T + 3 * DAY);
+        tidy::service::lock(&mut ctx, day(), &gather).unwrap();
+        assert!(matches!(
+            tidy::service::lock(&mut ctx, day(), &gather),
+            Err(tidy::Error::Locked)
+        ));
+    }
+
+    #[test]
+    fn undo_unlocks() {
+        let mut ctx = ctx_at(T);
+        timer(&mut ctx, "a", 0, 60, T + 3 * DAY);
+        tidy::service::lock(&mut ctx, day(), &gather).unwrap();
+        assert!(review::service::undo(&mut ctx).unwrap());
+        assert!(!tidy::service::is_locked(&ctx, day()).unwrap());
+        let b = tracking::service::ensure_topic(&mut ctx, "b").unwrap();
+        review::service::set_slot(&mut ctx, at(T), at(T + 60 * MIN), Slot::Topic(b.id)).unwrap();
+        refresh(&mut ctx, &[day()]).unwrap();
+        assert_eq!(block_view(&ctx), vec![(Some(b.id.0), false, 3600)]);
+    }
+
+    #[test]
+    fn undo_blocked_after_expiry() {
+        let mut ctx = ctx_at(T);
+        timer(&mut ctx, "a", 0, 60, T + 3 * DAY);
+        tidy::service::lock(&mut ctx, day(), &gather).unwrap();
+        retention::mark_expired(ctx.db.conn(), day(), at(T + 3 * DAY).utc).unwrap();
+        assert!(matches!(
+            review::service::undo(&mut ctx),
+            Err(review::Error::UndoBlocked)
+        ));
+        assert!(tidy::service::is_locked(&ctx, day()).unwrap());
+    }
+
+    #[test]
+    fn fill_gap_topic_is_one_batch() {
+        let mut ctx = ctx_at(T);
+        timer(&mut ctx, "a", 0, 30, T);
+        timer(&mut ctx, "a", 60, 90, T + 3 * DAY);
+        let t = tidy::service::preview(&mut ctx, day(), &gather).unwrap();
+        let gap = t.rows.iter().find(|r| r.kind == RowKind::Gap).unwrap();
+        let a = tracking::TopicId(1);
+        tidy::service::fill_gap(&mut ctx, gap, Slot::Topic(a)).unwrap();
+        let t = tidy::service::preview(&mut ctx, day(), &gather).unwrap();
+        assert_eq!(gaps(&t), 0);
+        assert_eq!(t.topics[0].exact_seconds, 90 * 60);
+        assert!(review::service::undo(&mut ctx).unwrap());
+        let t = tidy::service::preview(&mut ctx, day(), &gather).unwrap();
+        assert_eq!(gaps(&t), 1);
+    }
+
+    #[test]
+    fn lock_empty_day() {
+        let mut ctx = ctx_at(T + 3 * DAY);
+        let (t, _) = tidy::service::lock(&mut ctx, day(), &gather).unwrap();
+        assert_eq!(t.rows, Vec::new());
+        assert!(tidy::service::is_locked(&ctx, day()).unwrap());
+    }
+
+    #[test]
+    fn nothing_locks_itself() {
+        let dir = std::env::temp_dir().join(format!("lt-nolock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut ctx = ctx_at(T);
+        // Day 0: topic time. Day 1: only an unsorted agent turn. Day 2: nothing.
+        timer(&mut ctx, "a", 0, 60, T);
+        ctx.db
+            .conn()
+            .execute(
+                "INSERT INTO agent_turns(agent, session_id, start_ts, end_ts, utc_offset, source) \
+                 VALUES ('claude', 's', ?1, ?2, 0, 'hook')",
+                (T + DAY, T + DAY + 30 * MIN),
+            )
+            .unwrap();
+        set_now(&mut ctx, T + 40 * DAY);
+        let cut = ctx.config.day_cutoff;
+        let days: Vec<Day> = (0..3).map(|k| day_of(at(T + k * DAY), cut)).collect();
+        refresh(&mut ctx, &days).unwrap();
+        assert_eq!(run_daily(&mut ctx, None, &dir.join("marker")), None);
+        refresh(&mut ctx, &days).unwrap();
+        let today = day_of(ctx.clock.now(), cut);
+        let locked = retention::locked_days(ctx.db.conn(), days[0], today).unwrap();
+        assert_eq!(locked, Vec::<Day>::new(), "no day locks itself");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agent_in_idle_counts_to_session_row() {
+        let mut ctx = ctx_at(T);
+        timer(&mut ctx, "a", 0, 30, T + 3 * DAY);
+        // 40 minutes idle at 30..70; the session works at 40..50.
+        ctx.db
+            .conn()
+            .execute(
+                "INSERT INTO events(ts, utc_offset, source, kind, data_json, dedup, duration_ms) \
+                 VALUES (?1, 0, 'sensor:hyprland', 'afk', '{\"status\":\"afk\"}', 1, ?2)",
+                (T + 30 * MIN, 40 * MIN),
+            )
+            .unwrap();
+        session(&ctx, "s", 1, &[(40, 50)], "main");
+        let t = tidy::service::preview(&mut ctx, day(), &gather).unwrap();
+        let agent: Vec<_> = t
+            .rows
+            .iter()
+            .filter(|r| matches!(r.kind, RowKind::AgentOnly { .. }))
+            .collect();
+        assert_eq!(agent.len(), 1);
+        assert_eq!(agent[0].agent_in_gap_seconds, 600);
+        assert_eq!(t.topics[0].exact_seconds, 40 * 60);
+        let row = agent[0].clone();
+        tidy::service::drop_gap_agent(&mut ctx, &row, &gather).unwrap();
+        let t = tidy::service::preview(&mut ctx, day(), &gather).unwrap();
+        assert_eq!(t.topics[0].exact_seconds, 30 * 60);
+        assert_eq!(t.agent_only_seconds, 0);
+        assert!(review::service::undo(&mut ctx).unwrap());
+        let t = tidy::service::preview(&mut ctx, day(), &gather).unwrap();
+        assert_eq!(t.topics[0].exact_seconds, 40 * 60);
+    }
+
+    #[test]
+    fn branch_note_in_tidy_output() {
+        let mut ctx = ctx_at(T + 3 * DAY);
+        tracking::service::ensure_topic(&mut ctx, "acme").unwrap();
+        session(&ctx, "s", 1, &[(0, 10)], "feat/ABC-123-x");
+        let t = tidy::service::preview(&mut ctx, day(), &gather).unwrap();
+        let notes: Vec<&str> = t
+            .rows
+            .iter()
+            .filter_map(|r| r.note.as_ref().map(tidy::UserText::as_str))
+            .collect();
+        assert_eq!(notes, ["ABC-123"]);
     }
 }

@@ -106,6 +106,12 @@ pub fn status(ctx: &Ctx) -> Result<Option<tracking::service::Status>, Error> {
     }))
 }
 
+/// A new, empty undo batch inside the caller's transaction (`tx` derefs to a
+/// `Connection`), for another feature's edit that one `u` must remove (a day lock).
+pub fn new_batch_in(tx: &Connection, now: jiff::Timestamp) -> crate::core::error::Result<i64> {
+    store::new_batch(tx, now)
+}
+
 /// Write `rows` as one batch in one transaction.
 fn write(ctx: &mut Ctx, rows: &[(Instant, Instant, Action)]) -> Result<(), Error> {
     write_batch(ctx, rows).map(|_| ())

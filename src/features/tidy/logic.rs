@@ -254,6 +254,40 @@ fn agent_rows(input: &TidyInput, name: &dyn Fn(Option<i64>) -> UserText) -> Vec<
     rows
 }
 
+/// The parts of `parts` inside `away` or `breaks`: what `d` drops from a session row,
+/// exactly the time [`Row::agent_in_gap_seconds`] counts.
+#[must_use]
+pub fn in_gap_parts(
+    parts: &[(Instant, Instant)],
+    away: &[(Instant, Instant)],
+    breaks: &[(Instant, Instant)],
+) -> Vec<(Instant, Instant)> {
+    let mut spans: Vec<(Instant, Instant)> = away.iter().chain(breaks).copied().collect();
+    spans.sort_by_key(|s| s.0.utc);
+    let mut merged: Vec<(Instant, Instant)> = Vec::new();
+    for (s, e) in spans {
+        match merged.last_mut() {
+            Some(last) if s.utc <= last.1.utc => {
+                if e.utc > last.1.utc {
+                    last.1 = e;
+                }
+            }
+            _ => merged.push((s, e)),
+        }
+    }
+    let mut out = Vec::new();
+    for &(ps, pe) in parts {
+        for &(gs, ge) in &merged {
+            let s = if gs.utc > ps.utc { gs } else { ps };
+            let e = if ge.utc < pe.utc { ge } else { pe };
+            if s.utc < e.utc {
+                out.push((s, e));
+            }
+        }
+    }
+    out
+}
+
 /// Step 7: holes of at least [`GAP_MIN`] between the first and last row.
 fn gap_rows(rows: &[Row]) -> Vec<Row> {
     let mut spans: Vec<(Instant, Instant)> = Vec::new();

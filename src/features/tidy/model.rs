@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use crate::core::time::{Day, Instant};
 use crate::features::agent::SessionRow;
 use crate::features::attribution::Block;
-use crate::features::review;
 use crate::features::tracking::Note;
+use crate::features::{retention, review};
 
 /// Text a user typed: a topic name or a note. The field is private; the only
 /// constructors are [`UserText::topic`], [`UserText::note`] and
@@ -35,7 +35,6 @@ impl UserText {
 
     /// An already-derived branch note (D38, the text reports show), never a raw branch.
     #[must_use]
-    #[allow(dead_code)] // fed by the tidy service (plan 06 Task 4)
     pub(crate) fn branch_note(text: &str) -> Self {
         Self(text.to_owned())
     }
@@ -212,6 +211,15 @@ pub enum Error {
     Locked,
     /// The undo would unlock a day whose raw text already expired.
     UndoBlocked,
+    /// A locked day's stored copy cannot be read back.
+    Frozen,
+}
+
+/// Said once after a lock, never asked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LockNote {
+    /// The locked day is today: data may still arrive; `u` unlocks.
+    Today,
 }
 
 impl fmt::Display for Error {
@@ -221,6 +229,7 @@ impl fmt::Display for Error {
             Self::Review(e) => e.fmt(f),
             Self::Locked => write!(f, "day is already locked"),
             Self::UndoBlocked => write!(f, "cannot unlock: raw text already expired"),
+            Self::Frozen => write!(f, "locked day cannot be read"),
         }
     }
 }
@@ -237,6 +246,15 @@ impl std::error::Error for Error {}
 impl From<crate::core::error::Error> for Error {
     fn from(e: crate::core::error::Error) -> Self {
         Self::Core(e)
+    }
+}
+
+impl From<retention::Error> for Error {
+    fn from(e: retention::Error) -> Self {
+        match e {
+            retention::Error::Core(e) => Self::Core(e),
+            retention::Error::Locked => Self::Locked,
+        }
     }
 }
 

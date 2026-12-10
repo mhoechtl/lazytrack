@@ -1,7 +1,7 @@
-//! Tidy: a deterministic, tidied copy of one day (plan 06). Pure model and logic only;
-//! the service, CLI and preview come later.
+//! Tidy: a deterministic, tidied copy of one day (plan 06): preview, gap fill, lock.
 
 pub mod logic;
 pub mod model;
+pub mod service;
 
-pub use model::{Error, Row, RowKind, TidyDay, TidyInput, TopicShare, UserText};
+pub use model::{Error, LockNote, Row, RowKind, TidyDay, TidyInput, TopicShare, UserText};
