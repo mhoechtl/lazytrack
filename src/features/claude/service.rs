@@ -389,12 +389,7 @@ pub fn scrub(conn: &Connection, rules: &Rules<'_>) -> Result<usize> {
 
 /// Where the plugin's hook wrapper leaves its markers (`claude-plugin/bin/lazytrack-hook`).
 pub fn hook_state_dir() -> Result<std::path::PathBuf> {
-    let base = crate::core::xdg_dir(
-        std::env::var_os("XDG_STATE_HOME"),
-        std::env::var_os("HOME"),
-        ".local/state",
-    )?;
-    Ok(base.join("lazytrack"))
+    crate::core::state_dir()
 }
 
 /// Marker names written by the hook wrapper.

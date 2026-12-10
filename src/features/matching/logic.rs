@@ -284,6 +284,31 @@ pub fn with_errors(text: &str, errors: &[RuleError]) -> String {
     out
 }
 
+/// What `rules edit` does with the text the editor left behind.
+#[derive(Debug, PartialEq, Eq)]
+pub enum EditOutcome {
+    /// Same as the stored rules: nothing to do.
+    Unchanged,
+    /// Left unchanged after an error round: the user gave up.
+    Discarded,
+    /// Changed: validate it.
+    Check,
+}
+
+/// `shown` is what lazytrack wrote to the file this round; `errored` is whether
+/// `shown` carries error notes from a failed round. Reverting to the stored rules
+/// after an error round is `Unchanged`, not `Discarded`.
+#[must_use]
+pub fn edit_outcome(edited: &str, shown: &str, original: &str, errored: bool) -> EditOutcome {
+    if strip_errors(edited) == strip_errors(original) {
+        EditOutcome::Unchanged
+    } else if errored && edited == shown {
+        EditOutcome::Discarded
+    } else {
+        EditOutcome::Check
+    }
+}
+
 fn err(rule: usize, message: String) -> RuleError {
     RuleError {
         rule: Some(rule),
@@ -444,6 +469,26 @@ mod tests {
 
     fn hit(m: &Matcher, s: &Subject<'_>) -> Option<i64> {
         m.resolve(s).map(|h| h.rule_id)
+    }
+
+    #[test]
+    fn edit_outcome_cases() {
+        let orig = "a\n";
+        let bad = with_errors("b\n", &[err(1, "x".to_owned())]);
+        assert_eq!(
+            edit_outcome(orig, orig, orig, false),
+            EditOutcome::Unchanged
+        );
+        assert_eq!(edit_outcome("b\n", orig, orig, false), EditOutcome::Check);
+        // issue #7: reopened with errors, quit without changes
+        assert_eq!(edit_outcome(&bad, &bad, orig, true), EditOutcome::Discarded);
+        // edited after the error round
+        assert_eq!(edit_outcome("c\n", &bad, orig, true), EditOutcome::Check);
+        // reverted to stored rules after the error round
+        assert_eq!(
+            edit_outcome(&with_errors(orig, &[]), &bad, orig, true),
+            EditOutcome::Unchanged
+        );
     }
 
     #[test]

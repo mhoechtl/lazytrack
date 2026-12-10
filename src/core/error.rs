@@ -21,6 +21,12 @@ pub enum Error {
     PreRelease(std::path::PathBuf),
     /// A database written by a newer lazytrack.
     NewerSchema(std::path::PathBuf),
+    /// `rules edit` left unchanged after an error round. `kept` is the draft file
+    /// holding the text; its contents are never printed.
+    RulesDiscarded {
+        errors: usize,
+        kept: std::path::PathBuf,
+    },
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -49,6 +55,11 @@ impl fmt::Display for Error {
                 f,
                 "{} was written by a newer lazytrack; upgrade lazytrack",
                 p.display()
+            ),
+            Self::RulesDiscarded { errors, kept } => write!(
+                f,
+                "edit discarded: {errors} errors not fixed; your text is in {}",
+                kept.display()
             ),
         }
     }
