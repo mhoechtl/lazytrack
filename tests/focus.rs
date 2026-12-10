@@ -330,3 +330,18 @@ fn redacted_window_keeps_rule_fallback() {
             .all(|r| r.2 == Some(acme) && r.5 == format!("fallback:{id}"))
     );
 }
+
+/// A still-focused window whose end grows between rebuilds counts once.
+#[test]
+fn growing_window_counts_once() {
+    let mut c = ctx(NINE);
+    let acme = topic(&c, "acme");
+    rule(&c, "app", "code", Some(acme), false, false);
+    window(&c, NINE, NINE + 10 * MIN, "code");
+    refresh(&mut c, NINE + 10 * MIN);
+    c.db.conn()
+        .execute("UPDATE events SET duration_ms = ?1", [20 * MIN])
+        .unwrap();
+    refresh(&mut c, NINE + 20 * MIN);
+    assert_eq!(hits(&c, "code"), 1);
+}

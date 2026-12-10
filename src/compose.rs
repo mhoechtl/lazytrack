@@ -357,14 +357,17 @@ fn instance_key(f: &sensors::FocusInterval) -> Option<String> {
     })
 }
 
+/// `(rule id, start ms, end ms)` of one window a rule placed or masked.
+type WindowHit = (i64, i64, i64);
+
 /// Focus mapped through the rules.
 #[derive(Default)]
 struct Focus {
     candidates: Vec<Assembled>,
     /// Windows a Blocked or Hobby rule hits: masks, never candidates.
     non_work: Vec<(Instant, Instant)>,
-    /// `(rule id, interval end ms)` of every rule that placed or masked a window.
-    hits: Vec<(i64, i64)>,
+    /// `(rule id, start ms, end ms)` of every rule that placed or masked a window.
+    hits: Vec<WindowHit>,
 }
 
 /// Resolve each focus interval: non-work windows become mask spans, the rest a
@@ -386,14 +389,14 @@ fn focus(m: &Matcher, intervals: &[sensors::FocusInterval]) -> Focus {
             domain: f.domain.as_deref(),
             workspace: f.workspace.as_deref(),
         };
-        let end_ms = f.end.utc.as_millisecond();
+        let ms = (f.start.utc.as_millisecond(), f.end.utc.as_millisecond());
         let non_work = match f.redact_rule_id {
             Some(id) => m.is_non_work(id).then_some(id),
             None => m.non_work_window(&s),
         };
         if let Some(id) = non_work {
             out.non_work.push(span);
-            out.hits.push((id, end_ms));
+            out.hits.push((id, ms.0, ms.1));
             continue;
         }
         let redact_hit = f
@@ -419,7 +422,7 @@ fn focus(m: &Matcher, intervals: &[sensors::FocusInterval]) -> Focus {
         });
         let (source, topic) = hit.unwrap_or((FgSource::Unsorted, None));
         if let Some(id) = source.id() {
-            out.hits.push((id, end_ms));
+            out.hits.push((id, ms.0, ms.1));
         }
         out.candidates.push(Assembled {
             c: FgCandidate {
@@ -507,12 +510,12 @@ pub fn attribution_inputs(
     Ok(inputs_and_hits(ctx, from, to)?.0)
 }
 
-/// [`attribution_inputs`] plus `(rule id, interval end ms)` of window rule hits.
+/// [`attribution_inputs`] plus `(rule id, start ms, end ms)` of window rule hits.
 fn inputs_and_hits(
     ctx: &Ctx,
     from: jiff::Timestamp,
     to: jiff::Timestamp,
-) -> std::result::Result<(attribution::Inputs, Vec<(i64, i64)>), review::Error> {
+) -> std::result::Result<(attribution::Inputs, Vec<WindowHit>), review::Error> {
     let mut input = attribution::Inputs::default();
     let mut timer = Vec::new();
     for s in review::service::spans(ctx)? {

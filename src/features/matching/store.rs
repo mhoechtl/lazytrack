@@ -160,10 +160,10 @@ pub fn record_hits(conn: &Connection, ids: &[i64], now_ms: i64) -> Result<()> {
     Ok(())
 }
 
-/// Count window hits idempotently: per `(rule id, interval end ms)`, only ends after the
-/// rule's `last_hit_ts` count, and `last_hit_ts` moves to the latest end. Rebuilding
-/// the same focus data again adds nothing.
-pub fn record_window_hits(conn: &Connection, hits: &[(i64, i64)]) -> Result<()> {
+/// Count window hits idempotently: per `(rule id, start ms, end ms)`, only intervals
+/// starting at or after the rule's `last_hit_ts` count, and `last_hit_ts` moves to the
+/// latest end. Rebuilding the same focus data, or a still-growing window, adds nothing.
+pub fn record_window_hits(conn: &Connection, hits: &[(i64, i64, i64)]) -> Result<()> {
     let mut ids: Vec<i64> = hits.iter().map(|h| h.0).collect();
     ids.sort_unstable();
     ids.dedup();
@@ -174,17 +174,17 @@ pub fn record_window_hits(conn: &Connection, hits: &[(i64, i64)]) -> Result<()> 
             })
             .optional()?
             .flatten();
-        let fresh: Vec<i64> = hits
-            .iter()
-            .filter(|h| h.0 == id && last.is_none_or(|l| h.1 > l))
-            .map(|h| h.1)
-            .collect();
-        let Some(&max) = fresh.iter().max() else {
+        let of_rule = hits.iter().filter(|h| h.0 == id);
+        let Some(max) = of_rule.clone().map(|h| h.2).max() else {
             continue;
         };
+        let fresh = of_rule.filter(|h| last.is_none_or(|l| h.1 >= l)).count();
+        if last.is_some_and(|l| max <= l) {
+            continue;
+        }
         conn.execute(
             "UPDATE rules SET hits = hits + ?2, last_hit_ts = ?3 WHERE id = ?1",
-            params![id, i64::try_from(fresh.len()).unwrap_or(i64::MAX), max],
+            params![id, i64::try_from(fresh).unwrap_or(i64::MAX), max],
         )?;
     }
     Ok(())
