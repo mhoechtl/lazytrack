@@ -35,10 +35,10 @@ pub fn rebuild(
     Ok(())
 }
 
-/// Drop every cached allocation and block, e.g. after a topic merge. Cheaper and
-/// safer than patching: every reader rebuilds the days it shows first.
-pub fn clear(conn: &Connection) -> Result<()> {
-    store::clear(conn)
+/// Topic merge: rewrite the topic of cached rows instead of dropping them, so frozen
+/// (locked) days, which are never rebuilt, keep their time on the surviving topic.
+pub fn move_topic(conn: &Connection, from: i64, to: i64) -> Result<()> {
+    store::move_topic(conn, from, to)
 }
 
 /// Stored blocks of days `from..=to`, ordered by start.

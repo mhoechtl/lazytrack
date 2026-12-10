@@ -307,8 +307,9 @@ pub fn undo(ctx: &mut Ctx) -> Result<bool, Error> {
         Ok(_) => {}
         // The `days` trigger refuses to delete the batch of an expired lock; the
         // dropped transaction rolls back everything `delete_batch` did before.
-        Err(crate::core::error::Error::Db(rusqlite::Error::SqliteFailure(e, _)))
-            if e.code == rusqlite::ErrorCode::ConstraintViolation =>
+        Err(crate::core::error::Error::Db(rusqlite::Error::SqliteFailure(e, Some(msg))))
+            if e.code == rusqlite::ErrorCode::ConstraintViolation
+                && msg.contains("locked day expired") =>
         {
             return Err(Error::UndoBlocked);
         }

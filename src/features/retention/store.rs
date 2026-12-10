@@ -81,7 +81,7 @@ pub fn due_days(conn: &Connection, cutoff_ts: i64) -> Result<Vec<Day>> {
 /// Record that `day`'s raw text expired. From now on the lock cannot be undone.
 pub fn mark_expired(conn: &Connection, day: Day, now: jiff::Timestamp) -> Result<()> {
     conn.execute(
-        "UPDATE days SET expired_at_ts = ?2 WHERE day = ?1",
+        "UPDATE days SET expired_at_ts = ?2 WHERE day = ?1 AND expired_at_ts IS NULL",
         (day_text(day), now.as_millisecond()),
     )?;
     Ok(())
@@ -128,17 +128,12 @@ mod tests {
         assert_eq!(t, 10);
     }
 
-    #[test]
-    fn delete_batch_unlocks() {
-        let db = open_in_memory().unwrap();
-        let c = db.conn();
-        let b = batch(c);
-        lock(c, d("2026-01-01"), "{}", ts(10), b).unwrap();
-        assert!(is_locked(c, d("2026-01-01")).unwrap());
-        // What `review::store::delete_batch` ends with.
-        c.execute("DELETE FROM batches WHERE id = ?1", [b]).unwrap();
-        assert!(!is_locked(c, d("2026-01-01")).unwrap());
-        assert_eq!(locked(c, d("2026-01-01")).unwrap(), None);
+    fn ctx() -> crate::core::ctx::Ctx {
+        crate::core::ctx::Ctx {
+            db: open_in_memory().unwrap(),
+            clock: Box::new(Fixed),
+            config: Config::default(),
+        }
     }
 
     struct Fixed;
@@ -152,18 +147,56 @@ mod tests {
     }
 
     #[test]
-    fn undo_blocked_after_expiry() {
-        let mut ctx = crate::core::ctx::Ctx {
-            db: open_in_memory().unwrap(),
-            clock: Box::new(Fixed),
-            config: Config::default(),
-        };
+    fn delete_batch_unlocks() {
+        let mut ctx = ctx();
         let b = batch(ctx.db.conn());
         lock(ctx.db.conn(), d("2026-01-01"), "{}", ts(10), b).unwrap();
-        mark_expired(ctx.db.conn(), d("2026-01-01"), ts(50)).unwrap();
+        assert!(is_locked(ctx.db.conn(), d("2026-01-01")).unwrap());
+        assert!(review::service::undo(&mut ctx).unwrap());
+        let c = ctx.db.conn();
+        assert!(!is_locked(c, d("2026-01-01")).unwrap());
+        assert_eq!(locked(c, d("2026-01-01")).unwrap(), None);
+    }
+
+    #[test]
+    fn undo_blocked_after_expiry() {
+        let mut ctx = ctx();
+        let c = ctx.db.conn();
+        let b = batch(c);
+        lock(c, d("2026-01-01"), "{}", ts(10), b).unwrap();
+        c.execute(
+            "INSERT INTO overrides(start_ts, start_offset, end_ts, end_offset, action, batch_id) \
+             VALUES (0, 0, 1, 0, 'delete', ?1)",
+            [b],
+        )
+        .unwrap();
+        mark_expired(c, d("2026-01-01"), ts(50)).unwrap();
         let r = review::service::undo(&mut ctx);
         assert!(matches!(r, Err(review::Error::UndoBlocked)));
-        assert!(is_locked(ctx.db.conn(), d("2026-01-01")).unwrap());
+        let c = ctx.db.conn();
+        assert!(is_locked(c, d("2026-01-01")).unwrap());
+        let n: i64 = c
+            .query_row(
+                "SELECT count(*) FROM overrides WHERE batch_id = ?1",
+                [b],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1, "refused undo deletes nothing");
+    }
+
+    #[test]
+    fn mark_expired_keeps_the_first_timestamp() {
+        let db = open_in_memory().unwrap();
+        let c = db.conn();
+        let b = batch(c);
+        lock(c, d("2026-01-01"), "{}", ts(10), b).unwrap();
+        mark_expired(c, d("2026-01-01"), ts(50)).unwrap();
+        mark_expired(c, d("2026-01-01"), ts(60)).unwrap();
+        let t: i64 = c
+            .query_row("SELECT expired_at_ts FROM days", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(t, 50);
     }
 
     #[test]

@@ -54,10 +54,16 @@ pub fn replace_day(
     Ok(())
 }
 
-/// Drop the whole cache; readers rebuild the days they show before reading.
-pub fn clear(conn: &Connection) -> Result<()> {
-    conn.execute("DELETE FROM allocations", [])?;
-    conn.execute("DELETE FROM blocks", [])?;
+/// Point every cached allocation and block of topic `from` at `to`, keeping the rows.
+pub fn move_topic(conn: &Connection, from: i64, to: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE allocations SET topic_id = ?2 WHERE topic_id = ?1",
+        (from, to),
+    )?;
+    conn.execute(
+        "UPDATE blocks SET topic_id = ?2 WHERE topic_id = ?1",
+        (from, to),
+    )?;
     Ok(())
 }
 

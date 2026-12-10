@@ -281,7 +281,7 @@ pub fn ingest_all(ctx: &mut Ctx, dirs: &Dirs) -> Report {
 }
 
 /// Topic merge step for `tracking::service::rename`: move every reference of `from`
-/// held by other features to `into`, and drop the attribution cache (rebuilt on read).
+/// held by other features to `into`, and rewrite the attribution cache (open days rebuild on read, locked days keep it).
 pub fn merge_topic(
     conn: &Connection,
     from: crate::features::tracking::TopicId,
@@ -290,7 +290,7 @@ pub fn merge_topic(
     review::service::move_topic(conn, from, into)?;
     matching::service::move_topic(conn, from.0, into.0)?;
     agent::service::move_topic(conn, from.0, into.0)?;
-    attribution::service::clear(conn)?;
+    attribution::service::move_topic(conn, from.0, into.0)?;
     Ok(())
 }
 
@@ -1509,6 +1509,52 @@ mod tests {
     }
 
     /// Ticket 26: a merge moves every reference and the report sums both topics.
+    #[test]
+    fn merge_keeps_locked_day_allocations_on_the_into_topic() {
+        let mut ctx = Ctx {
+            db: open_in_memory().unwrap(),
+            clock: Box::new(FixedClock(at(T))),
+            config: Config::default(),
+        };
+        tracking::service::start(&mut ctx, Some("acme")).unwrap();
+        ctx.clock = Box::new(FixedClock(at(T + 30 * MIN)));
+        tracking::service::start(&mut ctx, Some("acme corp")).unwrap();
+        ctx.clock = Box::new(FixedClock(at(T + 60 * MIN)));
+        tracking::service::stop(&mut ctx).unwrap();
+        let old = tracking::service::find_topic(ctx.db.conn(), "acme corp")
+            .unwrap()
+            .id;
+        let keep = tracking::service::find_topic(ctx.db.conn(), "acme")
+            .unwrap()
+            .id;
+        let days = open_days(&ctx);
+        refresh(&mut ctx, &days).unwrap();
+        let day = day_of(at(T), ctx.config.day_cutoff);
+        let c = ctx.db.conn();
+        c.execute("INSERT INTO batches(created_at_ts) VALUES (1)", [])
+            .unwrap();
+        retention::lock(c, day, "{}", at(T).utc, c.last_insert_rowid()).unwrap();
+        let before = attribution::service::blocks(c, day, day).unwrap().len();
+        assert!(before > 0);
+
+        let r = tracking::service::rename(&mut ctx, old, "acme", Some(&merge_topic)).unwrap();
+        assert!(matches!(r, tracking::service::Renamed::Merged { .. }));
+        refresh(&mut ctx, &days).unwrap();
+
+        let c = ctx.db.conn();
+        let blocks = attribution::service::blocks(c, day, day).unwrap();
+        assert_eq!(blocks.len(), before, "locked day keeps its blocks");
+        assert!(blocks.iter().all(|b| b.topic != Some(old.0)));
+        let on_keep: i64 = c
+            .query_row(
+                "SELECT count(*) FROM allocations WHERE day = ?1 AND topic_id = ?2",
+                (day.0.to_string(), keep.0),
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(on_keep > 0);
+    }
+
     #[test]
     fn merge_into_existing_moves_every_reference_and_sums_report() {
         let mut ctx = Ctx {
