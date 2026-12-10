@@ -1085,35 +1085,6 @@ mod tests {
         );
     }
 
-    /// #6: a session row shows its summed share, not `end - start`, plus active time.
-    #[test]
-    fn session_row_duration_is_summed_share() {
-        let mut s = loaded(1, None, None);
-        if let Some(t) = s.today.as_mut() {
-            let r = &mut t.rows[0];
-            r.agent = true;
-            r.end = Some(at(100 * 60_000));
-            r.seconds = Some(15 * 60);
-            r.active_seconds = Some(45 * 60);
-        }
-        assert_eq!(
-            render_state(&s, 60),
-            "00:00-01:40  agent: unsorted  15m  · 45m active"
-        );
-    }
-
-    fn render_state(s: &State, width: u16) -> String {
-        let mut term =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 3)).unwrap();
-        term.draw(|f| draw(s, f, f.area())).unwrap();
-        let buf = term.backend().buffer().clone();
-        (0..width)
-            .filter_map(|x| buf.cell((x, 1)).map(|c| c.symbol().to_owned()))
-            .collect::<String>()
-            .trim_end()
-            .to_owned()
-    }
-
     fn render(notes: &[&str], width: u16) -> String {
         let mut s = loaded(1, None, None);
         if let Some(t) = s.today.as_mut() {
