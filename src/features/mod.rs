@@ -10,5 +10,6 @@ pub mod review;
 pub mod sensors;
 pub mod setup;
 pub mod spool;
+pub mod tidy;
 pub mod tracking;
 pub mod update;
