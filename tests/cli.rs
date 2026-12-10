@@ -815,3 +815,27 @@ fn lock_week_locks_days_with_gaps_as_leave() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// `lazytrack blocked` into a pipe (an agent's shell) prints ids and hit counts, never
+/// the patterns the user marked as most private.
+#[test]
+fn blocked_into_a_pipe_hides_patterns() {
+    let dir = fresh_dir("blocked-pipe");
+    let db = dir.join("t.db");
+    let db_arg = db.to_str().unwrap();
+    assert!(run(&dir, &["--db", db_arg, "status"]).status.success());
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute(
+            "INSERT INTO rules(kind, pattern, redact, non_work, created_at_ts, confirmed_at_ts)
+             VALUES ('domain', 'bank.example', 1, 1, 0, 0)",
+            [],
+        )
+        .unwrap();
+    let out = run(&dir, &["--db", db_arg, "blocked"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success());
+    assert!(!stdout.contains("bank"), "{stdout}");
+    assert!(stdout.contains("0 hits"), "{stdout}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

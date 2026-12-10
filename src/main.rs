@@ -241,9 +241,16 @@ fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
         Command::Hint { topic, note, end } => hint(&mut ctx, topic.as_deref(), &note, end)?,
         Command::Sort => lazytrack::tui::run_at(&mut ctx, lazytrack::tui::StartTab::Sort)?,
         Command::Blocked => {
-            // The user's own patterns; hidden entries never print.
+            // The user's own patterns, only to a terminal: into a pipe (an agent's
+            // shell) only ids and hit counts. Hidden entries never print.
+            use std::io::IsTerminal;
+            let show = std::io::stdout().is_terminal();
             for e in rules::blocked(&ctx)?.0 {
-                println!("{}\t{}\t{} hits", e.rule_id, e.pattern, e.hits);
+                if show {
+                    println!("{}\t{}\t{} hits", e.rule_id, e.pattern, e.hits);
+                } else {
+                    println!("{}\t{} hits", e.rule_id, e.hits);
+                }
             }
         }
         Command::Report { range, format } => report_cmd(&mut ctx, range.as_deref(), format)?,

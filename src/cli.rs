@@ -69,7 +69,8 @@ pub enum Command {
     },
     /// Sort unsorted app and site time one card at a time (opens the TUI on Sort).
     Sort,
-    /// List Blocked apps and sites: id, pattern, hits. Hidden ones are left out.
+    /// List Blocked apps and sites: id, pattern, hits (the pattern only on a terminal).
+    /// Hidden ones are left out.
     Blocked,
     /// Print topic totals per day: today (default), yesterday, week or YYYY-MM-DD.
     Report {
