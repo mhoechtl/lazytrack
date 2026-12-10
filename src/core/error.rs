@@ -30,6 +30,11 @@ pub enum Error {
         errors: usize,
         kept: std::path::PathBuf,
     },
+    /// `rules edit`: the editor failed on a round that showed errors. `kept` is the
+    /// draft file holding the text; its contents are never printed.
+    RulesEditorFailed {
+        kept: std::path::PathBuf,
+    },
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -63,6 +68,11 @@ impl fmt::Display for Error {
             Self::RulesDiscarded { errors, kept } => write!(
                 f,
                 "edit discarded: {errors} errors not fixed; your text is in {}",
+                kept.display()
+            ),
+            Self::RulesEditorFailed { kept } => write!(
+                f,
+                "editor failed; nothing changed; your text is in {}",
                 kept.display()
             ),
         }

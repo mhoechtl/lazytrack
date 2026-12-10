@@ -266,6 +266,32 @@ fn rules_edit_quit_after_error_keeps_text_and_fails() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// The editor fails on the round that shows an error: the text is still kept in the
+/// draft file and the command fails.
+#[test]
+fn rules_edit_editor_fails_after_error_keeps_text() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = fresh_dir("rules-editor-fails");
+    let out = rules_edit(
+        &dir,
+        r#"[ -e "$HOME/once" ] && exit 1; touch "$HOME/once"; printf '[[rule]]\nkind = "path"\npattern = "/x"\nredact = true\n' >> "$1""#,
+        "",
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stdout}{stderr}");
+    let draft = dir.join("state").join("lazytrack").join("rules-draft.toml");
+    assert!(stderr.contains(draft.to_str().unwrap()), "{stderr}");
+    let meta = std::fs::metadata(&draft).unwrap();
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    assert!(
+        std::fs::read_to_string(&draft)
+            .unwrap()
+            .contains(r#"kind = "path""#)
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Issue #7 repro: a rule naming a topic the DB does not know creates it on apply and
 /// lists it in the confirm diff.
 #[test]
