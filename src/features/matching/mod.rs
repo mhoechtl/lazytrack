@@ -9,6 +9,6 @@ mod store;
 
 pub use logic::{instance_key, normalize_remote};
 pub use model::{
-    BlockedEntry, Hit, InstanceKey, Matcher, Rule, RuleError, RuleKind, Subject, WindowHit,
-    WindowSubject,
+    BlockedEntry, Hit, InstanceKey, Matcher, PriorRule, Rule, RuleError, RuleKind, Subject,
+    WindowHit, WindowSubject,
 };

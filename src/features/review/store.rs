@@ -152,21 +152,26 @@ pub fn insert_answer(
     answer: &str,
     rule_id: Option<i64>,
     snooze: Option<(i64, i64)>,
+    prior: Option<(Option<i64>, i64, i64)>,
     scrub_pending: bool,
     now_ms: i64,
 ) -> Result<i64> {
     conn.execute(
         "INSERT INTO sort_answers(answer, rule_id, key_hash, snooze_until_ts, scrub_pending,
-                                  created_at_ts)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        (
+                                  created_at_ts, prior_topic_id, prior_flags,
+                                  prior_confirmed_at_ts)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        rusqlite::params![
             answer,
             rule_id,
             snooze.map(|s| s.0),
             snooze.map(|s| s.1),
             scrub_pending,
             now_ms,
-        ),
+            prior.and_then(|p| p.0),
+            prior.map(|p| p.1),
+            prior.map(|p| p.2),
+        ],
     )?;
     Ok(conn.last_insert_rowid())
 }
@@ -184,15 +189,20 @@ pub fn snoozed(conn: &Connection, now_ms: i64) -> Result<Vec<i64>> {
 pub fn last_answer(conn: &Connection) -> Result<Option<LastAnswer>> {
     Ok(conn
         .query_row(
-            "SELECT id, answer = 'blocked', rule_id, scrub_pending FROM sort_answers
-             ORDER BY id DESC LIMIT 1",
+            "SELECT id, answer = 'blocked', rule_id, scrub_pending, prior_topic_id, prior_flags,
+                    prior_confirmed_at_ts
+             FROM sort_answers ORDER BY id DESC LIMIT 1",
             [],
             |r| {
+                let flags: Option<i64> = r.get(5)?;
+                let confirmed: Option<i64> = r.get(6)?;
+                let topic: Option<i64> = r.get(4)?;
                 Ok(LastAnswer {
                     id: r.get(0)?,
                     blocked: r.get(1)?,
                     rule_id: r.get(2)?,
                     scrub_pending: r.get(3)?,
+                    prior: flags.zip(confirmed).map(|(f, c)| (topic, f, c)),
                 })
             },
         )

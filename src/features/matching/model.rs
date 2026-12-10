@@ -242,3 +242,33 @@ pub struct BlockedEntry {
     pub created_at: i64,
     pub hits: i64,
 }
+
+/// Topic, flags and confirmation time of a rule before a sort answer overwrote it.
+/// Ids and flags only, so it may be stored with the answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PriorRule {
+    pub topic_id: Option<i64>,
+    pub redact: bool,
+    pub non_work: bool,
+    pub fallback: bool,
+    pub confirmed_at: i64,
+}
+
+impl PriorRule {
+    /// Bits: 1 `redact`, 2 `non_work`, 4 `fallback`.
+    #[must_use]
+    pub fn flags(self) -> i64 {
+        i64::from(self.redact) | i64::from(self.non_work) << 1 | i64::from(self.fallback) << 2
+    }
+
+    #[must_use]
+    pub fn from_flags(topic_id: Option<i64>, flags: i64, confirmed_at: i64) -> Self {
+        Self {
+            topic_id,
+            redact: flags & 1 != 0,
+            non_work: flags & 2 != 0,
+            fallback: flags & 4 != 0,
+            confirmed_at,
+        }
+    }
+}

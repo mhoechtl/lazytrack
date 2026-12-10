@@ -554,7 +554,7 @@ fn inputs_and_hits(
     ctx: &Ctx,
     from: jiff::Timestamp,
     to: jiff::Timestamp,
-) -> std::result::Result<(attribution::Inputs, Vec<WindowHit>), review::Error> {
+) -> std::result::Result<(attribution::Inputs, Focus), review::Error> {
     let mut input = attribution::Inputs::default();
     let mut timer = Vec::new();
     for s in review::service::spans(ctx)? {
@@ -624,7 +624,7 @@ fn inputs_and_hits(
             order: (o.batch, o.id),
         });
     }
-    Ok((input, auto.hits))
+    Ok((input, auto))
 }
 
 /// Rebuild attribution for `days`. No day can be approved yet, so all are rebuilt.
@@ -635,7 +635,8 @@ pub fn refresh(ctx: &mut Ctx, days: &[Day]) -> std::result::Result<(), review::E
     let Some((from, to)) = day_window(ctx, days)? else {
         return Ok(());
     };
-    let (input, hits) = inputs_and_hits(ctx, from - OFFSET_SPREAD, to + OFFSET_SPREAD)?;
+    let (input, auto) = inputs_and_hits(ctx, from - OFFSET_SPREAD, to + OFFSET_SPREAD)?;
+    let hits = auto.hits;
     let w = attribution::Weights {
         foreground: ctx.config.foreground_weight,
         background: ctx.config.background_weight,
@@ -657,31 +658,51 @@ pub fn open_days(ctx: &Ctx) -> Vec<Day> {
     days
 }
 
-/// Sort cards (spec S6): window time on the open days that resolved to fallback,
-/// sandwich or unsorted (ranks 7-9), by instance key, live snoozes and ruled keys left
-/// out. Redacted windows have no key and never become cards; Claude sessions are not
-/// windows and have their own picks.
-pub fn sort_cards(ctx: &Ctx) -> Result<Vec<review::Card>> {
-    use attribution::FgSource;
+/// Sort cards (spec S6): window time on the open days whose final layered foreground
+/// is fallback, sandwich or unsorted (ranks 7-9; time under a timer, hint, meeting or
+/// mask does not count), by instance key, live snoozes and ruled keys left out.
+/// Redacted windows have no key and never become cards.
+pub fn sort_cards(ctx: &Ctx) -> std::result::Result<Vec<review::Card>, review::Error> {
+    use attribution::{FgEvidence, FgSource};
+    let low = |s: FgSource| {
+        matches!(
+            s,
+            FgSource::Fallback(_) | FgSource::Sandwich | FgSource::Unsorted
+        )
+    };
     let days = open_days(ctx);
     let Some((from, to)) = day_window(ctx, &days)? else {
         return Ok(Vec::new());
     };
     let cutoff = ctx.config.day_cutoff;
-    let items: Vec<(String, Day, i64)> = window_candidates(ctx, from, to)?
-        .into_iter()
-        .filter(|(c, _)| {
-            matches!(
-                c.source,
-                FgSource::Fallback(_) | FgSource::Sandwich | FgSource::Unsorted
-            )
-        })
-        .filter_map(|(c, key)| {
-            let day = day_of(c.start, cutoff);
-            let s = c.end.utc.as_second() - c.start.utc.as_second();
-            days.contains(&day).then_some((key?.as_str(), day, s))
-        })
+    let (input, auto) = inputs_and_hits(ctx, from, to)?;
+    let resolved: Vec<(Instant, Instant)> = input
+        .foreground
+        .iter()
+        .filter(|i| matches!(i.evidence, FgEvidence::Auto(s) if low(s)))
+        .map(|i| (i.start, i.end))
         .collect();
+    let mut items: Vec<(String, Day, i64)> = Vec::new();
+    // Windows never overlap each other, so a rank 7-9 slice inside a window is its own.
+    for a in auto
+        .candidates
+        .iter()
+        .filter(|a| a.window && low(a.c.source))
+    {
+        let Some(key) = &a.key else { continue };
+        let day = day_of(a.c.start, cutoff);
+        if !days.contains(&day) {
+            continue;
+        }
+        let s: i64 = resolved
+            .iter()
+            .filter_map(|&(s, e)| clip(s, e, a.c.start.utc, a.c.end.utc))
+            .map(|(s, e)| e.utc.as_second() - s.utc.as_second())
+            .sum();
+        if s > 0 {
+            items.push((key.as_str(), day, s));
+        }
+    }
     let conn = ctx.db.conn();
     let now_ms = ctx.clock.now().utc.as_millisecond();
     let snoozed = review::service::snoozed(conn, now_ms)?;
@@ -731,11 +752,17 @@ pub fn answer(
         review::Answer::Later => None,
     };
     let tx = ctx.db.conn_mut().transaction()?;
-    let rule_id = match rule {
-        Some(r) => Some(matching::service::add_sort_rule(&tx, &k, r, now_ms)?),
-        None => None,
+    let (rule_id, prior) = match rule {
+        Some(r) => {
+            let (id, prior) = matching::service::add_sort_rule(&tx, &k, r, now_ms)?;
+            (
+                Some(id),
+                prior.map(|p| (p.topic_id, p.flags(), p.confirmed_at)),
+            )
+        }
+        None => (None, None),
     };
-    review::service::record_answer(&tx, a, rule_id, &k.as_str(), now_ms)?;
+    review::service::record_answer(&tx, a, rule_id, prior, &k.as_str(), now_ms)?;
     tx.commit()?;
     after_sort_change(ctx, sensors)
 }
@@ -749,19 +776,33 @@ pub fn run_pending_scrubs(ctx: &mut Ctx) -> Result<usize> {
         return Ok(0);
     }
     let tx = ctx.db.conn_mut().transaction()?;
-    let (m, _) = matching::service::load(&tx, &home())?;
-    let n = sensors::scrub(&tx, &sensor_redact(&m))?;
-    review::service::clear_pending_scrubs(&tx)?;
+    let n = scrub_now(&tx)?;
     tx.commit()?;
-    ctx.db
-        .conn()
-        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+    checkpoint(ctx)?;
     Ok(n)
 }
 
-/// Undo the newest sort answer: delete its rule (or snooze), then export and rebuild.
-/// `None` when there is nothing to undo; [`review::UndoNote::ScrubKept`] when it was a
-/// Blocked answer whose scrub already ran. Separate from the batch undo of edits.
+/// Redact every stored window the current rules make private and clear all pending
+/// scrub flags, inside the caller's transaction. Returns rows redacted.
+fn scrub_now(tx: &Connection) -> Result<usize> {
+    let (m, _) = matching::service::load(tx, &home())?;
+    let n = sensors::scrub(tx, &sensor_redact(&m))?;
+    review::service::clear_pending_scrubs(tx)?;
+    Ok(n)
+}
+
+/// Move scrubbed text out of the `-wal` file too.
+fn checkpoint(ctx: &Ctx) -> Result<()> {
+    ctx.db
+        .conn()
+        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+    Ok(())
+}
+
+/// Undo the newest sort answer: delete the rule it created, or put back the rule it
+/// overwrote, or drop its snooze; then export and rebuild. `None` when there is
+/// nothing to undo; [`review::UndoNote::ScrubKept`] when it was a Blocked answer whose
+/// rule already scrubbed text. Separate from the batch undo of edits.
 pub fn undo_answer(
     ctx: &mut Ctx,
     sensors: Option<&Path>,
@@ -773,10 +814,13 @@ pub fn undo_answer(
     review::service::delete_answer(&tx, last.id)?;
     let mut note = review::UndoNote::Undone;
     if let Some(rule) = last.rule_id {
-        if last.blocked && !last.scrub_pending && sensors::redacted_by(&tx, rule)? {
+        if last.blocked && sensors::redacted_by(&tx, rule)? {
             note = review::UndoNote::ScrubKept;
         }
-        matching::service::delete_rule(&tx, rule)?;
+        let prior = last
+            .prior
+            .map(|(t, f, c)| matching::PriorRule::from_flags(t, f, c));
+        matching::service::undo_sort_rule(&tx, rule, prior.as_ref())?;
     }
     tx.commit()?;
     after_sort_change(ctx, sensors)?;
@@ -810,12 +854,9 @@ pub fn set_blocked_pattern(
     if let Err(e) = matching::service::set_pattern(&tx, rule_id, pattern, now_ms)? {
         return Ok(Err(e));
     }
-    let (m, _) = matching::service::load(&tx, &home())?;
-    sensors::scrub(&tx, &sensor_redact(&m))?;
+    scrub_now(&tx)?;
     tx.commit()?;
-    ctx.db
-        .conn()
-        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+    checkpoint(ctx)?;
     after_sort_change(ctx, sensors)?;
     Ok(Ok(()))
 }
@@ -1697,7 +1738,7 @@ mod tests {
     }
 
     #[test]
-    fn redacted_and_terminal_never_cards() {
+    fn redacted_window_is_never_a_card_terminal_is_an_app_card() {
         let ctx = sort_ctx(open_in_memory().unwrap(), T);
         let c = ctx.db.conn();
         put_window(c, T - 60 * MIN, T - 40 * MIN, "kitty", None);
@@ -1890,8 +1931,9 @@ mod tests {
         );
         assert!(keys(&ctx).is_empty(), "still masks");
         unhide_blocked(&mut ctx, Some(&dir), id).unwrap();
-        assert_eq!(blocked(&ctx).unwrap(), (blocked(&ctx).unwrap().0, 0));
-        assert_eq!(blocked(&ctx).unwrap().0.len(), 1);
+        let (list, hidden) = blocked(&ctx).unwrap();
+        assert_eq!((list.len(), hidden), (1, 0));
+        assert_eq!(list[0].rule_id, id);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2063,5 +2105,83 @@ mod tests {
         assert_eq!(texts_gone(ctx.db.conn()), 1);
         drop(ctx);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn rule_row(c: &Connection) -> (i64, Option<i64>, bool, bool, bool, i64) {
+        c.query_row(
+            "SELECT id, topic_id, fallback, non_work, redact, confirmed_at_ts FROM rules",
+            [],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn undo_restores_the_rule_an_answer_overwrote() {
+        let mut ctx = sort_ctx(open_in_memory().unwrap(), T);
+        let topic = acme(ctx.db.conn());
+        ctx.db
+            .conn()
+            .execute(
+                "INSERT INTO rules(kind, pattern, topic_id, fallback, created_at_ts, confirmed_at_ts)
+                 VALUES ('app', 'zzapp', ?1, 1, 5, 5)",
+                [topic.0],
+            )
+            .unwrap();
+        put_window(ctx.db.conn(), T - 60 * MIN, T - 30 * MIN, "zzapp", None);
+        assert_eq!(keys(&ctx), ["app:zzapp"], "fallback time is a card");
+        let before = rule_row(ctx.db.conn());
+        answer(&mut ctx, None, "app:zzapp", review::Answer::Hobby).unwrap();
+        assert!(rule_row(ctx.db.conn()).3, "now hobby");
+        undo_answer(&mut ctx, None).unwrap();
+        assert_eq!(rule_row(ctx.db.conn()), before, "original rule intact");
+        // Survives a restart: the prior state lives in the DB, not in memory.
+        answer(&mut ctx, None, "app:zzapp", review::Answer::Blocked).unwrap();
+        let c = ctx.db.conn();
+        assert_eq!(count(c, "SELECT count(*) FROM sort_answers"), 1);
+        undo_answer(&mut ctx, None).unwrap();
+        assert_eq!(rule_row(ctx.db.conn()), before);
+    }
+
+    #[test]
+    fn undo_after_pattern_edit_scrub_keeps_text_gone() {
+        let mut ctx = sort_ctx(open_in_memory().unwrap(), T);
+        put_window(ctx.db.conn(), T - 60 * MIN, T - 30 * MIN, "zzapp", None);
+        answer(&mut ctx, None, "app:zzapp", review::Answer::Blocked).unwrap();
+        let id = blocked(&ctx).unwrap().0[0].rule_id;
+        set_blocked_pattern(&mut ctx, None, id, "zz*")
+            .unwrap()
+            .unwrap();
+        assert_eq!(texts_gone(ctx.db.conn()), 1);
+        assert_eq!(
+            review::service::pending_scrubs(ctx.db.conn()).unwrap(),
+            0,
+            "inline scrub cleared the flag"
+        );
+        assert_eq!(
+            undo_answer(&mut ctx, None).unwrap(),
+            Some(review::UndoNote::ScrubKept)
+        );
+    }
+
+    #[test]
+    fn cards_count_only_time_resolved_to_rank_7_to_9() {
+        let mut ctx = sort_ctx(open_in_memory().unwrap(), T - 60 * MIN);
+        acme(ctx.db.conn());
+        put_window(ctx.db.conn(), T - 90 * MIN, T - 30 * MIN, "zzapp", None);
+        review::service::hint(&mut ctx, "acme", None).unwrap();
+        ctx.clock = Box::new(FixedClock(at(T)));
+        let cards = sort_cards(&ctx).unwrap();
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].seconds, 30 * 60, "hinted half does not count");
     }
 }

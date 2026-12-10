@@ -5,7 +5,9 @@ use std::collections::HashSet;
 use rusqlite::Connection;
 
 use super::logic;
-use super::model::{BlockedEntry, Diff, InstanceKey, Matcher, RuleDoc, RuleError, RuleKind};
+use super::model::{
+    BlockedEntry, Diff, InstanceKey, Matcher, PriorRule, RuleDoc, RuleError, RuleKind,
+};
 use super::store::{self, Fields};
 use crate::core::error::Result;
 use crate::features::tracking;
@@ -218,14 +220,16 @@ pub enum SortRule {
     Blocked,
 }
 
-/// Create (or overwrite) the rule a sort answer makes for `key`. Returns its id.
+/// Create (or overwrite) the rule a sort answer makes for `key`. Returns its id and,
+/// when it overwrote an existing rule, that rule's prior state for undo.
 pub fn add_sort_rule(
     conn: &Connection,
     key: &InstanceKey,
     rule: SortRule,
     now_ms: i64,
-) -> Result<i64> {
+) -> Result<(i64, Option<PriorRule>)> {
     let (kind, pattern) = key.rule();
+    let prior = store::prior(conn, kind, pattern)?;
     let (topic_id, redact, non_work, fallback) = match rule {
         SortRule::Work { topic, fallback } => (Some(topic), false, false, fallback),
         SortRule::Hobby => (None, false, true, false),
@@ -241,7 +245,15 @@ pub fn add_sort_rule(
         fallback,
         title_regex: None,
     };
-    store::upsert_sort_rule(conn, &f, now_ms)
+    Ok((store::upsert_sort_rule(conn, &f, now_ms)?, prior))
+}
+
+/// Undo a sort rule: put an overwritten rule back as it was, else delete it.
+pub fn undo_sort_rule(conn: &Connection, id: i64, prior: Option<&PriorRule>) -> Result<()> {
+    match prior {
+        Some(p) => store::restore(conn, id, p),
+        None => store::delete(conn, id),
+    }
 }
 
 /// Keys (`app:<x>`, `domain:<x>`) of every non-fallback app or domain rule without a
@@ -259,11 +271,6 @@ pub fn ruled_keys(conn: &Connection) -> Result<HashSet<String>> {
         .collect())
 }
 
-/// Delete one rule; a sort answer pointing at it goes with it.
-pub fn delete_rule(conn: &Connection, id: i64) -> Result<()> {
-    store::delete(conn, id)
-}
-
 /// Blocked rules shown in the Blocked list, oldest first; hidden ones left out.
 pub fn blocked(conn: &Connection) -> Result<Vec<BlockedEntry>> {
     store::blocked(conn, false)
@@ -275,7 +282,7 @@ pub fn hidden(conn: &Connection) -> Result<Vec<BlockedEntry>> {
 }
 
 pub fn hidden_count(conn: &Connection) -> Result<usize> {
-    Ok(hidden(conn)?.len())
+    store::hidden_count(conn)
 }
 
 /// Give a Blocked rule a new pattern, validated like `rules edit`. `Ok(Err(_))` names

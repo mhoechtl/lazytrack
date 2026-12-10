@@ -2,7 +2,7 @@
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
-use super::model::{BlockedEntry, Rule, RuleKind};
+use super::model::{BlockedEntry, PriorRule, Rule, RuleKind};
 use crate::core::error::Result;
 
 const COLS: &str = "id, kind, pattern, topic_id, redact, non_work, confirmed_at_ts, note_regex, \
@@ -167,11 +167,57 @@ pub fn upsert_sort_rule(conn: &Connection, f: &Fields<'_>, now_ms: i64) -> Resul
     )?)
 }
 
+/// Topic and flags of the `(kind, pattern)` rule without a title regex, if any.
+pub fn prior(conn: &Connection, kind: RuleKind, pattern: &str) -> Result<Option<PriorRule>> {
+    Ok(conn
+        .query_row(
+            "SELECT topic_id, redact, non_work, fallback, confirmed_at_ts FROM rules
+             WHERE kind = ?1 AND pattern = ?2 AND title_regex IS NULL",
+            params![kind.as_str(), pattern],
+            |r| {
+                Ok(PriorRule {
+                    topic_id: r.get(0)?,
+                    redact: r.get(1)?,
+                    non_work: r.get(2)?,
+                    fallback: r.get(3)?,
+                    confirmed_at: r.get(4)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+/// Put a rule's topic, flags and confirmation time back.
+pub fn restore(conn: &Connection, id: i64, p: &PriorRule) -> Result<()> {
+    conn.execute(
+        "UPDATE rules SET topic_id = ?2, redact = ?3, non_work = ?4, fallback = ?5,
+         confirmed_at_ts = ?6 WHERE id = ?1",
+        params![
+            id,
+            p.topic_id,
+            p.redact,
+            p.non_work,
+            p.fallback,
+            p.confirmed_at
+        ],
+    )?;
+    Ok(())
+}
+
 /// What makes a rule Blocked: redact and non-work on an app or domain, no topic.
 const BLOCKED: &str = "redact = 1 AND non_work = 1 AND topic_id IS NULL AND title_regex IS NULL \
                        AND kind IN ('app', 'domain')";
 
 /// Blocked rules with `hidden` as given, oldest first.
+pub fn hidden_count(conn: &Connection) -> Result<usize> {
+    let n: i64 = conn.query_row(
+        &format!("SELECT count(*) FROM rules WHERE {BLOCKED} AND hidden = 1"),
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(usize::try_from(n).unwrap_or(0))
+}
+
 pub fn blocked(conn: &Connection, hidden: bool) -> Result<Vec<BlockedEntry>> {
     let mut st = conn.prepare(&format!(
         "SELECT id, pattern, created_at_ts, hits FROM rules WHERE {BLOCKED} AND hidden = ?1

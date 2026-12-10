@@ -89,6 +89,8 @@ pub struct LastAnswer {
     pub blocked: bool,
     pub rule_id: Option<i64>,
     pub scrub_pending: bool,
+    /// `(topic_id, flags, confirmed_at)` of the rule the answer overwrote.
+    pub prior: Option<(Option<i64>, i64, i64)>,
 }
 
 /// Every failure the review feature can report.

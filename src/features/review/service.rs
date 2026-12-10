@@ -309,11 +309,13 @@ pub fn undo(ctx: &mut Ctx) -> Result<bool, Error> {
 }
 
 /// Record a sort answer (inside the caller's transaction). A rule answer passes its
-/// rule; `Later` passes the card key, stored only as a hash with the snooze end.
+/// rule and, when it overwrote one, the prior `(topic_id, flags, confirmed_at)`;
+/// `Later` passes the card key, stored only as a hash with the snooze end.
 pub fn record_answer(
     conn: &Connection,
     answer: super::Answer,
     rule_id: Option<i64>,
+    prior: Option<(Option<i64>, i64, i64)>,
     key: &str,
     now_ms: i64,
 ) -> crate::core::error::Result<i64> {
@@ -325,7 +327,15 @@ pub fn record_answer(
         )
     });
     let pending = matches!(answer, super::Answer::Blocked);
-    store::insert_answer(conn, answer.as_str(), rule_id, snooze, pending, now_ms)
+    store::insert_answer(
+        conn,
+        answer.as_str(),
+        rule_id,
+        snooze,
+        prior,
+        pending,
+        now_ms,
+    )
 }
 
 /// Key hashes of live snoozes, as [`super::sort::rank`] takes them.

@@ -56,6 +56,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "window_rules",
         sql: include_str!("../../migrations/003_window_rules.sql"),
     },
+    Migration {
+        version: 4,
+        name: "sort_prior_rule",
+        sql: include_str!("../../migrations/004_sort_prior_rule.sql"),
+    },
 ];
 
 /// Default database location under `XDG_DATA_HOME`, falling back to `$HOME/.local/share`.
@@ -364,7 +369,8 @@ mod tests {
             vec![
                 (1, "initial".to_owned()),
                 (2, "sensors".to_owned()),
-                (3, "window_rules".to_owned())
+                (3, "window_rules".to_owned()),
+                (4, "sort_prior_rule".to_owned())
             ]
         );
         for t in [
