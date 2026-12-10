@@ -8,7 +8,7 @@ use lazytrack::core::ctx::Ctx;
 use lazytrack::core::db;
 use lazytrack::core::time::{SystemClock, day_of};
 use lazytrack::features::{
-    claude, health, matching, report, review, setup, spool, tracking, update,
+    claude, health, matching, report, review, setup, spool, tidy, tracking, update,
 };
 
 fn main() -> std::process::ExitCode {
@@ -110,6 +110,22 @@ fn status(ctx: &Ctx, unknown_spool: usize) -> Result<(), Box<dyn std::error::Err
     Ok(())
 }
 
+fn hint(
+    ctx: &mut Ctx,
+    topic: Option<&str>,
+    note: &[String],
+    end: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if end {
+        tracking::cmd::hint(false, &rules::end_hint(ctx)?);
+    } else {
+        let note = note.join(" ");
+        let t = review::service::hint(ctx, topic.unwrap_or(""), Some(note.as_str()))?;
+        tracking::cmd::hint(true, &t);
+    }
+    Ok(())
+}
+
 /// `Ok(true)` when the command ran but asks for exit code 1 (`doctor` found a failure).
 fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
     // Hooks call this; it must not depend on config, and only reads the DB.
@@ -168,19 +184,7 @@ fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
         Command::Note { at, text } => {
             tracking::cmd::note(&mut ctx, at.as_deref(), &text.join(" "))?;
         }
-        Command::Hint { topic, note, end } => {
-            if end {
-                tracking::cmd::hint(false, &rules::end_hint(&mut ctx)?);
-            } else {
-                let note = note.join(" ");
-                let t = review::service::hint(
-                    &mut ctx,
-                    topic.as_deref().unwrap_or(""),
-                    Some(note.as_str()),
-                )?;
-                tracking::cmd::hint(true, &t);
-            }
-        }
+        Command::Hint { topic, note, end } => hint(&mut ctx, topic.as_deref(), &note, end)?,
         Command::Sort => lazytrack::tui::run_at(&mut ctx, lazytrack::tui::StartTab::Sort)?,
         Command::Blocked => {
             // The user's own patterns; hidden entries never print.
@@ -198,6 +202,10 @@ fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
                 Ok(rules::branch_notes(c, days)?)
             })?;
         }
+        Command::Tidy { range, json } => {
+            tidy::cmd::tidy(&mut ctx, range.as_deref(), json, &rules::tidy_input)?;
+        }
+        Command::Lock { range } => tidy::cmd::lock(&mut ctx, range.as_deref(), &rules::tidy_input)?,
         Command::Rules {
             command: RulesCommand::Edit,
         } => {

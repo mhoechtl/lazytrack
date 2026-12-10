@@ -152,10 +152,50 @@ fn sort(topics: &mut [TopicTotal]) {
     });
 }
 
-/// Drop topics under `min_minutes`, then round per day by largest remainder:
-/// the day total goes to the nearest unit and units go to topics by floor,
-/// then largest remainder. `round_minutes == 0` leaves times exact.
-/// `tracked_seconds` and breaks stay exact.
+/// Split `total_units` over `weights` in proportion by largest remainder (Hamilton):
+/// each gets the floor of its quota, leftover units go to the largest remainders,
+/// ties to the earliest index. The result sums to `total_units` whenever any weight is
+/// positive; negative weights count as zero; all zero weights get nothing.
+#[must_use]
+pub fn largest_remainder(weights: &[i64], total_units: i64) -> Vec<i64> {
+    let w: Vec<i128> = weights.iter().map(|&x| i128::from(x.max(0))).collect();
+    let sum: i128 = w.iter().sum();
+    let total = i128::from(total_units.max(0));
+    if sum == 0 {
+        return vec![0; weights.len()];
+    }
+    let mut units: Vec<i128> = w.iter().map(|x| x * total / sum).collect();
+    let short = usize::try_from(total - units.iter().sum::<i128>()).unwrap_or(0);
+    let mut order: Vec<usize> = (0..w.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(w[i] * total % sum));
+    for i in order.into_iter().take(short) {
+        units[i] += 1;
+    }
+    units
+        .into_iter()
+        .map(|u| i64::try_from(u).unwrap_or(i64::MAX))
+        .collect()
+}
+
+/// Round seconds to `unit` per day: the day total goes to the nearest unit; each
+/// entry gets `seconds / unit` floored, and the leftover units go one each to the
+/// largest `seconds % unit`, ties to the earliest index. Result in units; `unit > 0`.
+#[must_use]
+pub fn round_units(seconds: &[i64], unit: i64) -> Vec<i64> {
+    let total: i64 = seconds.iter().sum();
+    let target = (total + unit / 2) / unit;
+    let mut units: Vec<i64> = seconds.iter().map(|s| s / unit).collect();
+    let short = usize::try_from(target - units.iter().sum::<i64>()).unwrap_or(0);
+    let mut order: Vec<usize> = (0..seconds.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(seconds[i] % unit));
+    for i in order.into_iter().take(short) {
+        units[i] += 1;
+    }
+    units
+}
+
+/// Drop topics under `min_minutes`, then round per day with [`round_units`].
+/// `round_minutes == 0` leaves times exact. `tracked_seconds` and breaks stay exact.
 #[must_use]
 pub fn round(report: &DayReport, round_minutes: u32, min_minutes: u32) -> DayReport {
     let min = i64::from(min_minutes) * 60;
@@ -167,15 +207,8 @@ pub fn round(report: &DayReport, round_minutes: u32, min_minutes: u32) -> DayRep
         .collect();
     let unit = i64::from(round_minutes) * 60;
     if unit > 0 {
-        let total: i64 = topics.iter().map(|t| t.seconds).sum();
-        let target = (total + unit / 2) / unit;
-        let mut units: Vec<i64> = topics.iter().map(|t| t.seconds / unit).collect();
-        let short = usize::try_from(target - units.iter().sum::<i64>()).unwrap_or(0);
-        let mut order: Vec<usize> = (0..topics.len()).collect();
-        order.sort_by_key(|&i| std::cmp::Reverse(topics[i].seconds % unit));
-        for i in order.into_iter().take(short) {
-            units[i] += 1;
-        }
+        let seconds: Vec<i64> = topics.iter().map(|t| t.seconds).collect();
+        let units = round_units(&seconds, unit);
         for (t, u) in topics.iter_mut().zip(units) {
             t.seconds = u * unit;
         }
@@ -494,6 +527,18 @@ mod tests {
             assert!(diff.abs() <= 15 * 60 / 2, "{mins:?}: {diff}");
             assert_eq!(rounded % (15 * 60), 0);
         }
+    }
+
+    /// Pins the per-unit rule: floors of `seconds / unit`, leftovers by `seconds % unit`.
+    #[test]
+    fn rounding_split_pinned() {
+        let r = round(&total(&[("a", 1), ("b", 1), ("c", 6)]), 5, 0);
+        let got: Vec<(&str, i64)> = r
+            .topics
+            .iter()
+            .map(|t| (t.topic.as_str(), t.seconds))
+            .collect();
+        assert_eq!(got, [("a", 300), ("c", 300), ("b", 0)]);
     }
 
     #[test]

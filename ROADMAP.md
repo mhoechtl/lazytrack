@@ -29,6 +29,7 @@ Your day fills itself in from the windows you use, without starting a timer.
 - **Sort by swipe.** Unmatched apps and web apps come up as cards: one key says Work, Hobby or Blocked, and the answer becomes a rule. Blocked is redacted at once; nothing opens the sorter by itself, and Today shows a one-line banner when cards wait.
 - **Context hint.** `lazytrack hint <topic>` (or `h`) names what you are doing for time no rule matches. It ends on its own and never beats a rule or the timer.
 - **Inbox.** Whatever lazytrack could not sort is one list, biggest first, cleared with one key per item. Each answer can become a rule, so the list shrinks day by day. Skipped days resolve to the best guess instead of piling up.
+- **Tidy and lock.** `T` previews a day as a few clean rows with the small interruptions folded in; gaps fill with one key each, or stay as they are. `L` locks the day, which approves it and starts the clock for deleting its raw window titles. Nothing locks a day by itself, and an unlock undoes it until that raw text is gone.
 
 Done when a day with no manual input is mostly sorted and the leftovers take under a minute.
 
@@ -56,7 +57,6 @@ Planned next, once "Up next" ships. The order may change.
 
 Ideas that fit the direction but are not scheduled. Reactions on a matching issue help decide what moves up.
 
-- **Raw text that expires.** Window titles and other raw text are deleted once a day is approved, keeping only the sorted result.
 - **Local usage counters, off by default.** If you opt in, lazytrack counts which features and keys you use, on your machine only, so the features people use most get easier and unused ones get cut. No content, no identifiers, nothing sent; sharing would need its own opt-in.
 - **Normal browser tabs by site.** A browser extension for Firefox and Chromium, so websites in ordinary tabs can be sorted like web apps.
 - **Descriptions drafted for you.** Entry descriptions suggested from your git branches and commit subjects.

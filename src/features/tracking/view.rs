@@ -26,7 +26,9 @@ pub const HINTS: &[(&str, &str)] = &[
     ("e", "edit"),
     ("d", "delete / drop agent"),
     ("m", "merge"),
-    ("c", "cut"),
+    ("c", "split"),
+    ("T", "tidy"),
+    ("L", "lock"),
     ("u", "undo"),
     ("E", "end at"),
 ];
@@ -242,6 +244,10 @@ pub enum Effect {
         name: String,
         merge: bool,
     },
+    /// Open the tidy overlay; the app picks the day (nudged oldest unlocked, else today).
+    Tidy,
+    /// Lock a day; the app picks it as for [`Effect::Tidy`].
+    Lock,
 }
 
 impl Default for State {
@@ -395,6 +401,8 @@ fn on_key(state: &mut State, key: KeyEvent) -> Effect {
                 };
                 Effect::None
             }
+            KeyCode::Char('T') => Effect::Tidy,
+            KeyCode::Char('L') => Effect::Lock,
             KeyCode::Char('u') => Effect::Undo,
             KeyCode::Char('E') => end_at_mode(state),
             KeyCode::Char(c @ ('a' | 'e' | 'd' | 'm' | 'c')) => row_key(state, c),
