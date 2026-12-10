@@ -331,7 +331,7 @@ pub fn attach_topic_notes(
 
 /// Put each note on exactly one Today row. The owner is the report's rule
 /// ([`attribution::logic::note_owner`]) over `day`'s blocks: an agent-only owner sends the
-/// note to its agent row; anything else goes to the non-agent row covering the note
+/// note to the agent row built from it (one of a session row's `parts`); anything else goes to the non-agent row covering the note
 /// (blocks merge same-topic neighbours, so a block can span several rows). A row covers
 /// `[start, end)`, an open row up to `now`. Notes of other days or covered by no row are
 /// not shown.
@@ -356,9 +356,12 @@ pub fn attach_notes(
             .filter(|b| b.agent_only);
         let row = rows.iter_mut().find(|r| match owner {
             Some(b) => {
+                let same = |s: Instant, e: Option<Instant>| {
+                    s.utc == b.start.utc && e.map(|e| e.utc) == Some(b.end.utc)
+                };
                 r.agent
-                    && r.start.utc == b.start.utc
-                    && r.end.map(|e| e.utc) == Some(b.end.utc)
+                    && (r.parts.iter().any(|&(s, e)| same(s, Some(e)))
+                        || (r.parts.is_empty() && same(r.start, r.end)))
                     && r.what.as_ref().map(|t| t.id.0) == b.topic
             }
             None => !r.agent && r.start.utc <= at && at < r.end.unwrap_or(now).utc,
@@ -754,6 +757,31 @@ mod tests {
         let notes = [note(2, T + 90 * MIN, "b"), note(1, T + 30 * MIN, "a")];
         attach(&mut rows, &blocks, &notes, T + 200 * MIN);
         assert_eq!(got(&rows), vec![vec!["a"], vec!["b"]]);
+    }
+
+    /// #6: a session row covers several agent-only blocks; a note in any of them lands on
+    /// that row.
+    #[test]
+    fn note_in_any_part_lands_on_the_session_row() {
+        let parts = vec![
+            (at(T), at(T + 10 * MIN)),
+            (at(T + 90 * MIN), at(T + 100 * MIN)),
+        ];
+        let mut rows = [TodayRow {
+            what: Some(tracking::Topic {
+                id: tracking::TopicId(1),
+                name: String::new(),
+            }),
+            parts,
+            ..row(T, Some(T + 100 * MIN), true)
+        }];
+        let blocks = [
+            blk(T, T + 10 * MIN, 10, true),
+            blk(T + 90 * MIN, T + 100 * MIN, 10, true),
+        ];
+        let notes = [note(1, T + 5 * MIN, "a"), note(2, T + 95 * MIN, "b")];
+        attach(&mut rows, &blocks, &notes, T + 200 * MIN);
+        assert_eq!(got(&rows), vec![vec!["a", "b"]]);
     }
 
     /// Overlap: an agent-only block during a break owns the note; with a timer present the
