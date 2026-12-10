@@ -638,3 +638,21 @@ fn retention_runs_once_per_day_not_on_event() {
     assert!(marker.exists());
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn status_line_silent_on_locked_db() {
+    let dir = home_with_warning("line-locked");
+    let db = dir.join("data/lazytrack/lazytrack.db");
+    let c = rusqlite::Connection::open(&db).unwrap();
+    c.execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE")
+        .unwrap();
+    let err = dir.join("err.txt");
+    let start = std::time::Instant::now();
+    let out = run_pty(&dir, &format!("status --line 2>{}", err.display()));
+    assert!(out.status.success());
+    assert!(out.stdout.is_empty(), "{:?}", out.stdout);
+    assert_eq!(std::fs::read(&err).unwrap(), [] as [u8; 0]);
+    assert!(start.elapsed() < std::time::Duration::from_secs(1));
+    drop(c);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

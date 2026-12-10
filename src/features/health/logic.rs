@@ -287,10 +287,14 @@ pub fn summary(yesterday: Day, off_days: &[Weekday], tracked: Option<&str>) -> O
 #[must_use]
 pub fn pick_line(checks: &[Check], nudge: Option<&str>, summary: Option<&str>) -> String {
     let of = |level: Level| {
-        checks
-            .iter()
-            .find(|c| c.level == level)
-            .map(|c| format!("lazytrack: {} {}, run lazytrack doctor", c.name, c.state))
+        checks.iter().find(|c| c.level == level).map(|c| {
+            let hint = if c.state.contains("run ") {
+                ""
+            } else {
+                ", run lazytrack doctor"
+            };
+            format!("lazytrack: {} {}{hint}", c.name, c.state)
+        })
     };
     of(Level::Fail)
         .or_else(|| nudge.map(str::to_owned))
@@ -427,6 +431,19 @@ mod tests {
         let fail = [c("a", Level::Fail)];
         assert!(pick_line(&fail, Some("nudge"), None).contains("a state"));
         assert!(pick_line(&warn, None, Some("sum")).contains("a state"));
+    }
+
+    #[test]
+    fn pick_line_no_doubled_hint() {
+        let own = [check(
+            "claude deny",
+            Level::Warn,
+            "missing, run lazytrack setup claude",
+        )];
+        assert_eq!(
+            pick_line(&own, None, None),
+            "lazytrack: claude deny missing, run lazytrack setup claude"
+        );
     }
 
     #[test]

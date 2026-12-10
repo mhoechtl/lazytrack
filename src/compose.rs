@@ -721,8 +721,8 @@ const RETENTION_PROBLEM: &str = "retention could not run, will retry";
 /// Lazy retention, at most once per tracking day (marker `retention-run` in the state
 /// dir): [`expire_due`] for the locked days, then the sensor file prune. Called at the
 /// start of every command that is not a hook, the sensor, an update or `status --line`.
-/// Never fatal: a failure returns one fixed line for stderr. A failed expiry leaves the
-/// marker unset so the next command retries; a failed prune after a committed expiry
+/// Never fatal: a failure returns one fixed line for stderr. A failed expiry is marked
+/// too (one line a day, retried the next tracking day); a failed prune after a committed expiry
 /// still counts as done (the next day's run prunes again).
 pub fn daily(ctx: &mut Ctx, dirs: &Dirs) -> Option<&'static str> {
     let marker = health::service::marker_path(health::service::RETENTION_MARKER).ok()?;
@@ -735,6 +735,8 @@ fn run_daily(ctx: &mut Ctx, sensors: Option<&Path>, marker: &Path) -> Option<&'s
         return None;
     }
     if expire_locked(ctx).is_err() {
+        // Marked anyway: the line shows once a day, and the next tracking day retries.
+        let _ = health::service::once_per_day(marker, today);
         return Some(RETENTION_PROBLEM);
     }
     let pruned = sensors.map_or(Ok(0), |root| prune_sensors(ctx, root));
@@ -766,6 +768,13 @@ pub fn nudge_banner(ctx: &Ctx) -> Option<String> {
     hl::Nudge::of(oldest, today).map(|n| n.banner())
 }
 
+/// Exact tracked seconds of `day` from the stored attribution blocks: no history load,
+/// no rebuild (the prompt must stay fast; ingest keeps the blocks current).
+fn tracked_seconds(ctx: &Ctx, day: Day) -> Result<i64> {
+    let blocks = attribution::service::blocks(ctx.db.conn(), day, day)?;
+    Ok(blocks.iter().map(|b| b.share_seconds).sum())
+}
+
 /// The one line of `lazytrack status --line` (empty when there is nothing to say), from
 /// the open, read-only `ctx`. A part that cannot be read is left out.
 #[must_use]
@@ -776,8 +785,7 @@ pub fn status_line(ctx: &Ctx, dirs: &Dirs, home: &Path) -> String {
         .and_then(|o| hl::Nudge::of(o, today))
         .map(|n| n.line());
     let tracked = today.0.yesterday().ok().and_then(|y| {
-        let r = report::service::report(ctx, report::Range::Day(Day(y)), &[]).ok()?;
-        let secs = r.first()?.tracked_seconds;
+        let secs = tracked_seconds(ctx, Day(y)).ok()?;
         let text = (secs > 0).then(|| report::logic::hm(secs));
         hl::summary(Day(y), &ctx.config.off_days, text.as_deref())
     });
@@ -3059,6 +3067,23 @@ mod tests {
             banner.starts_with("2 days not locked (oldest 2026-01-30)"),
             "{banner}"
         );
+    }
+
+    #[test]
+    fn tracked_seconds_sums_stored_blocks() {
+        let ctx = ctx_at(T);
+        let c = ctx.db.conn();
+        for share in [3600, 720] {
+            c.execute(
+                "INSERT INTO blocks(day, start_ts, end_ts, utc_offset, topic_id, share_s, agent_only) \
+                 VALUES ('2026-03-09', ?1, ?2, 0, NULL, ?3, 0)",
+                rusqlite::params![share, share + 1, share],
+            )
+            .unwrap();
+        }
+        let secs = tracked_seconds(&ctx, Day("2026-03-09".parse().unwrap())).unwrap();
+        assert_eq!(secs, 4320);
+        assert_eq!(report::logic::hm(secs), "1h12");
     }
 
     #[test]
