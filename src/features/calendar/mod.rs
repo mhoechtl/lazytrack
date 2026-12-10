@@ -21,5 +21,5 @@ pub use service::{
 };
 pub use store::{
     delete_source, events_between, expire_titles, insert_source, replace_events, scrub_titles,
-    set_fetch_state, set_owner_email, source, sources,
+    set_fetch_state, set_owner_email, source, sources, titled_days_before,
 };

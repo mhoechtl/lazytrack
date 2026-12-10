@@ -66,6 +66,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "calendar",
         sql: include_str!("../../migrations/005_calendar.sql"),
     },
+    Migration {
+        version: 6,
+        name: "expired_open_days",
+        sql: include_str!("../../migrations/006_expired_open_days.sql"),
+    },
 ];
 
 /// Default database location under `XDG_DATA_HOME`, falling back to `$HOME/.local/share`.
@@ -376,7 +381,8 @@ mod tests {
                 (2, "sensors".to_owned()),
                 (3, "window_rules".to_owned()),
                 (4, "days".to_owned()),
-                (5, "calendar".to_owned())
+                (5, "calendar".to_owned()),
+                (6, "expired_open_days".to_owned())
             ]
         );
         for t in [
@@ -626,6 +632,7 @@ mod tests {
         ("calendar_events", "uid", Class::Raw),
         ("calendar_events", "title", Class::Raw),
         ("calendar_events", "day", Class::Struct),
+        ("expired_open_days", "day", Class::Struct),
     ];
 
     #[test]

@@ -35,6 +35,37 @@ pub fn retention_cutoff(now: Instant, days: u32) -> i64 {
     now.utc.as_millisecond() - i64::from(days) * DAY_MS
 }
 
+/// The first tracking day whose raw text is still young: a day with nothing to lock
+/// expires by age when it is before this one. Never later than today.
+#[must_use]
+pub fn open_day_limit(now: Instant, days: u32, cutoff: Cutoff) -> Day {
+    let at = jiff::Timestamp::from_millisecond(retention_cutoff(now, days)).unwrap_or(now.utc);
+    day_of(
+        Instant {
+            utc: at.min(now.utc),
+            offset: now.offset,
+        },
+        cutoff,
+    )
+}
+
+/// Upper bound (UTC ms, exclusive) for the rows of any day before `limit`, under any
+/// real offset; a superset that [`open_days_due`] narrows.
+#[must_use]
+pub fn open_rows_before(now: Instant, days: u32) -> i64 {
+    retention_cutoff(now, days) + DAY_MS
+}
+
+/// Tracking days, by each row's own offset, of the `(ts ms, utc_offset s)` rows that fall
+/// before `limit`.
+#[must_use]
+pub fn open_days_due(rows: &[(i64, i32)], limit: Day, cutoff: Cutoff) -> BTreeSet<Day> {
+    rows.iter()
+        .filter_map(|&(ts, off)| row_day(ts, off, cutoff))
+        .filter(|d| *d < limit)
+        .collect()
+}
+
 /// Indexes of the `(ts ms, utc_offset s)` rows that belong to `day` by their own offset.
 #[must_use]
 pub fn rows_of_day(rows: &[(i64, i32)], day: Day, cutoff: Cutoff) -> Vec<usize> {
