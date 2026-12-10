@@ -613,7 +613,8 @@ mod tests {
         ("sensor_coverage", "sensor", Class::Struct),
         ("sensor_coverage", "boot_id", Class::Struct),
         ("days", "day", Class::Struct),
-        // Frozen tidied day: user text only (topic names, notes), no raw activity.
+        // Frozen tidied day: topic names, notes and branch notes. Branch notes come from
+        // branch names; they are user-visible tidy text by decision and stay with the day.
         ("days", "clean_json", Class::Label),
         // The feed URL often carries a token; uid, title and owner email are feed text.
         ("calendar_sources", "kind", Class::Struct),

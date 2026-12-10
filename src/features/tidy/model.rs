@@ -209,6 +209,8 @@ pub enum Error {
     Review(review::Error),
     /// The day is already locked.
     Locked,
+    /// The day has not started yet: nothing to lock.
+    Future,
     /// The undo would unlock a day whose raw text already expired.
     UndoBlocked,
     /// A locked day's stored copy cannot be read back.
@@ -232,6 +234,7 @@ impl fmt::Display for Error {
             Self::Core(e) => e.fmt(f),
             Self::Review(e) => e.fmt(f),
             Self::Locked => write!(f, "day is already locked"),
+            Self::Future => write!(f, "day has not started yet"),
             Self::UndoBlocked => write!(f, "cannot unlock: raw text already expired"),
             Self::Frozen => write!(f, "locked day cannot be read"),
             Self::Json => write!(f, "tidied days cannot be written as JSON"),

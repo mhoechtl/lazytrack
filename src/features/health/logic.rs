@@ -162,7 +162,11 @@ pub fn deny_check(settings_json: Option<&str>, data_dir: &Path, home: &Path) -> 
             })
         });
     if covered {
-        check(name, Level::Ok, "data dir is denied")
+        check(
+            name,
+            Level::Ok,
+            "data dir denied to Claude file reads (best effort, see docs/privacy.md)",
+        )
     } else {
         check(
             name,
@@ -211,7 +215,11 @@ pub fn calendar_check(ages: &[(String, Option<i64>)]) -> Check {
             format!("{n} {noun} synced within {}", hours(CALENDAR_STALE_HOURS)),
         );
     }
-    check("calendar", Level::Warn, stale.join(", "))
+    check(
+        "calendar",
+        Level::Warn,
+        format!("{}, run lazytrack calendar sync", stale.join(", ")),
+    )
 }
 
 /// `n` hours as words, singular for one.
@@ -469,6 +477,7 @@ mod tests {
         let c = calendar_check(&stale);
         assert_eq!(c.level, Level::Warn);
         assert!(c.state.contains("source 2 synced 25 hours ago"));
+        assert!(c.state.ends_with(", run lazytrack calendar sync"));
         let one = [("1".to_owned(), Some(h))];
         assert_eq!(
             calendar_check(&one).state,

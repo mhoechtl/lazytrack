@@ -40,6 +40,26 @@ pub fn is_locked(conn: &Connection, day: Day) -> Result<bool> {
     )?)
 }
 
+/// The undo batch of `day`'s lock, if locked.
+pub fn lock_batch(conn: &Connection, day: Day) -> Result<Option<i64>> {
+    Ok(conn
+        .query_row(
+            "SELECT batch_id FROM days WHERE day = ?1",
+            [day_text(day)],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// The day locked by undo batch `batch`, if any.
+pub fn day_of_batch(conn: &Connection, batch: i64) -> Result<Option<Day>> {
+    Ok(
+        days_of(conn, "SELECT day FROM days WHERE batch_id = ?1", [batch])?
+            .into_iter()
+            .next(),
+    )
+}
+
 /// The frozen tidied day, if locked.
 pub fn locked(conn: &Connection, day: Day) -> Result<Option<String>> {
     Ok(conn
@@ -214,7 +234,7 @@ mod tests {
         let b = batch(ctx.db.conn());
         lock(ctx.db.conn(), d("2026-01-01"), "{}", ts(10), b).unwrap();
         assert!(is_locked(ctx.db.conn(), d("2026-01-01")).unwrap());
-        assert!(review::service::undo(&mut ctx).unwrap());
+        assert!(review::service::undo(&mut ctx).unwrap().is_some());
         let c = ctx.db.conn();
         assert!(!is_locked(c, d("2026-01-01")).unwrap());
         assert_eq!(locked(c, d("2026-01-01")).unwrap(), None);

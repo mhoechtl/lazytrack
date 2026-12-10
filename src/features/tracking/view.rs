@@ -807,11 +807,17 @@ pub fn sort_banner(cards: usize, seconds: i64) -> Option<String> {
     Some(format!("{cards} to sort · {time} · 1"))
 }
 
+/// Marks a locked day: Today's header and the Week tab.
+pub const LOCK_MARK: &str = "\u{1f512}";
+
 fn header(today: Option<&Today>) -> Line<'static> {
     let Some(t) = today else {
         return Line::raw("Loading…");
     };
     let mut line = status_line(t);
+    if t.locked {
+        line.spans.push(Span::raw(format!("  {LOCK_MARK} locked")));
+    }
     if let Some(h) = &t.context_hint {
         line.spans.push(Span::styled(
             format!("  hint: {}", h.name),
@@ -1206,9 +1212,21 @@ mod tests {
                 now: at(100_000),
                 end_hint: hint,
                 context_hint: None,
+                locked: false,
             }),
         );
         s
+    }
+
+    #[test]
+    fn header_marks_locked_today() {
+        let mut s = loaded(0, None, None);
+        let text = |s: &State| header(s.today.as_ref()).to_string();
+        assert!(!text(&s).contains(LOCK_MARK));
+        if let Some(t) = s.today.as_mut() {
+            t.locked = true;
+        }
+        assert!(text(&s).contains(LOCK_MARK));
     }
 
     fn with_topics(mut s: State, active: bool) -> State {

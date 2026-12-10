@@ -117,16 +117,19 @@ pub fn list(ctx: &Ctx) -> Result<Vec<SourceView>> {
         .collect()
 }
 
-/// Deletes a source, its events (see [`store::delete_source`]) and its cache file.
-/// False when there is no such source.
+/// Deletes a source, its events (see [`store::delete_source`]), its cache file and
+/// the temp and header files a fetch cut short may have left. False when there is no
+/// such source.
 pub fn remove(ctx: &Ctx, id: i64) -> Result<bool> {
     let conn = ctx.db.conn();
     let found = store::delete_source(conn, id)?;
     if let Ok(dir) = data_dir(conn) {
         let cache = fetch::cache_path(&dir.join("calendar"), id);
-        match std::fs::remove_file(cache) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-            _ => {}
+        for ext in ["ics", "tmp", "headers"] {
+            match std::fs::remove_file(cache.with_extension(ext)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
         }
     }
     Ok(found)

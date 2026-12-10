@@ -136,9 +136,11 @@ pub fn instance_key(app: Option<&str>, domain: Option<&str>) -> Option<InstanceK
     })
 }
 
+/// `.` also matches a newline, so a title with an embedded newline cannot slip past.
 fn ci_regex(src: &str) -> Option<Regex> {
     RegexBuilder::new(src)
         .case_insensitive(true)
+        .dot_matches_new_line(true)
         .size_limit(REGEX_SIZE_LIMIT)
         .build()
         .ok()
@@ -159,6 +161,7 @@ pub fn compile(kind: RuleKind, pattern: &str, home: &str) -> Option<Regex> {
         RuleKind::Workspace => format!("^{}$", regex::escape(pattern)),
     };
     RegexBuilder::new(&src)
+        .dot_matches_new_line(true)
         .size_limit(REGEX_SIZE_LIMIT)
         .build()
         .ok()
@@ -186,6 +189,7 @@ impl Matcher {
     #[must_use]
     pub fn new(rules: Vec<Rule>, active: HashSet<i64>, home: &str) -> (Self, usize) {
         let mut skipped = 0;
+        let mut skipped_redact = 0;
         let mut compiled = Vec::with_capacity(rules.len());
         let notes = rules
             .iter()
@@ -197,9 +201,11 @@ impl Matcher {
                 (RuleKind::AppTitle, None) => None,
                 _ => Some(None),
             };
-            match (compile(r.kind, &r.pattern, home), title) {
-                (Some(re), Some(title)) => compiled.push((r, re, title)),
-                _ => skipped += 1,
+            if let (Some(re), Some(title)) = (compile(r.kind, &r.pattern, home), title) {
+                compiled.push((r, re, title));
+            } else {
+                skipped += 1;
+                skipped_redact += usize::from(r.redact);
             }
         }
         (
@@ -208,9 +214,17 @@ impl Matcher {
                 active,
                 notes,
                 default_note: note_regex(DEFAULT_NOTE_REGEX),
+                skipped_redact,
             },
             skipped,
         )
+    }
+
+    /// How many redact rules did not compile. Ingest must not store text then: one of
+    /// them might have redacted it.
+    #[must_use]
+    pub fn skipped_redact(&self) -> usize {
+        self.skipped_redact
     }
 
     fn matching<'s>(&'s self, s: &'s Subject<'_>) -> impl Iterator<Item = &'s Rule> + 's {
@@ -360,9 +374,9 @@ const HEADER: &str = "\
 # lazytrack rules. Save to apply, quit without saving to cancel.
 #
 # [[rule]]
-# kind = \"cwd\"          # cwd | git_remote | title_regex | app | app_title | domain | workspace
+# kind = \"cwd\"          # cwd | git_remote | title_regex | app | app_title | domain | workspace | calendar_title
 # pattern = \"~/code/acme-*\"
-# topic = \"Acme\"        # an existing topic name; optional
+# topic = \"Acme\"        # a topic name, created when new; optional
 # redact = true         # keep duration, drop title and directory
 # non_work = true       # never exported
 # note_regex = \"(\\d+)\"  # branch note: first group or match; default a ticket key
@@ -667,6 +681,17 @@ mod tests {
 
     fn hit(m: &Matcher, s: &Subject<'_>) -> Option<i64> {
         m.resolve(s).map(|h| h.rule_id)
+    }
+
+    #[test]
+    fn title_regex_matches_across_a_newline() {
+        let re = compile(RuleKind::TitleRegex, "secret.*bank", "/h").unwrap();
+        assert!(re.is_match("secret\nbank"));
+        assert!(
+            compile_title("secret.*bank")
+                .unwrap()
+                .is_match("secret\nbank")
+        );
     }
 
     #[test]

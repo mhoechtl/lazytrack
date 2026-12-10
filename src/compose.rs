@@ -227,6 +227,14 @@ pub fn ingest_all(ctx: &mut Ctx, dirs: &Dirs) -> Report {
             return report;
         }
     };
+    if m.skipped_redact() > 0 {
+        // Fail closed like the sensor: a broken redact rule could have hidden this text.
+        report.problems.push(format!(
+            "{} redact rules do not compile, nothing ingested; fix them with lazytrack rules edit",
+            m.skipped_redact()
+        ));
+        return report;
+    }
     if skipped > 0 {
         report
             .problems
@@ -978,6 +986,26 @@ pub fn calendar_sync_if_due(
     )
 }
 
+/// How long a command that refreshes attribution (`report`, `tidy`, `lock`, `status`)
+/// waits for the background calendar sync, so it sees fresh meetings and the sync is
+/// not cut short by the process exiting. About one curl connect plus a small feed.
+pub const CALENDAR_JOIN: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Wait at most `bound` for `handle`. True when the thread finished (and was joined);
+/// a thread still running is left alone.
+#[must_use = "false: the sync still runs"]
+pub fn join_within<T>(handle: std::thread::JoinHandle<T>, bound: std::time::Duration) -> bool {
+    let end = std::time::Instant::now() + bound;
+    while !handle.is_finished() {
+        if std::time::Instant::now() >= end {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    drop(handle.join());
+    true
+}
+
 /// `calendar add`: store the source and sync it once in the foreground.
 pub fn calendar_add(ctx: &mut Ctx, input: &str) -> calendar::Result<calendar::Added> {
     let (window, frozen) = calendar_plan(ctx)?;
@@ -1669,8 +1697,9 @@ pub fn attach_topic_notes(
 /// note to the agent row built from it (one of a session row's `parts`); anything else goes to the non-agent row covering the note
 /// (blocks merge same-topic neighbours, so a block can span several rows). A row covers
 /// `[start, end)`, an open row up to `now`. Notes of other days or covered by no row are
-/// not shown. A hint's note (spec S5) instead goes to every row overlapping time that
-/// hint claimed (`hinted`: `(hint id, start, end)`, see [`attribution::service::hinted`]).
+/// not shown. A hint's note (spec S5) instead goes to every non-agent row overlapping
+/// time that hint claimed (`hinted`: `(hint id, start, end)`, see
+/// [`attribution::service::hinted`]); a hint that claimed nothing falls back to the rule.
 pub fn attach_notes(
     rows: &mut [TodayRow],
     blocks: &[attribution::Block],
@@ -1689,15 +1718,20 @@ pub fn attach_notes(
     for n in sorted {
         if let Some(h) = n.hint {
             let spans: Vec<_> = hinted.iter().filter(|x| x.0 == h).collect();
-            for r in rows.iter_mut() {
+            let mut placed = false;
+            for r in rows.iter_mut().filter(|r| !r.agent) {
                 let (rs, re) = (r.start.utc, r.end.unwrap_or(now).utc);
-                if spans.iter().any(|&&(_, s, e)| s.utc < re && rs < e.utc)
-                    && !r.notes.contains(&n.text)
-                {
-                    r.notes.push(n.text.clone());
+                if spans.iter().any(|&&(_, s, e)| s.utc < re && rs < e.utc) {
+                    placed = true;
+                    if !r.notes.contains(&n.text) {
+                        r.notes.push(n.text.clone());
+                    }
                 }
             }
-            continue;
+            // A hint that claimed no time keeps its note by time, like the report.
+            if placed {
+                continue;
+            }
         }
         let at = n.at.utc;
         let owner = attribution::logic::note_owner(blocks.iter().copied(), at)
@@ -1729,6 +1763,36 @@ mod tests {
     use crate::core::db::open_in_memory;
     use crate::core::time::FixedClock;
     use crate::features::tracking;
+
+    #[test]
+    fn broken_redact_rule_stops_ingest() {
+        let mut ctx = Ctx {
+            db: open_in_memory().unwrap(),
+            clock: Box::new(FixedClock(at(0))),
+            config: Config::default(),
+        };
+        ctx.db
+            .conn()
+            .execute(
+                "INSERT INTO rules(kind, pattern, redact, created_at_ts, confirmed_at_ts)
+                 VALUES ('title_regex', '(', 1, 0, 0)",
+                [],
+            )
+            .unwrap();
+        let dirs = Dirs {
+            spool: None,
+            sensors: None,
+        };
+        let report = ingest_all(&mut ctx, &dirs);
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|p| p.contains("nothing ingested")),
+            "{:?}",
+            report.problems
+        );
+    }
 
     #[test]
     fn hook_redact_fails_closed_on_a_refused_db() {
@@ -2821,6 +2885,26 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn hint_note_skips_agent_rows_and_falls_back_without_hinted_time() {
+        let cutoff = Config::default().day_cutoff;
+        let blocks = [blk(T, T + 60 * MIN, 60, false)];
+        let hinted = [(7, at(T), at(T + 30 * MIN))];
+        let mut n = note(0, T + 10 * MIN, "pr");
+        n.hint = Some(7);
+        let d = day_of(at(T), cutoff);
+        let mut rows = [
+            row(T, Some(T + 60 * MIN), false),
+            row(T, Some(T + 60 * MIN), true),
+        ];
+        attach_notes(&mut rows, &blocks, &[n.clone()], &hinted, d, cutoff, at(T));
+        assert_eq!(got(&rows), vec![vec!["pr"], vec![]]);
+        // The hint claimed nothing (a timer covered it): the note still shows.
+        let mut rows = [row(T, Some(T + 60 * MIN), false)];
+        attach_notes(&mut rows, &blocks, &[n], &[], d, cutoff, at(T));
+        assert_eq!(got(&rows), vec![vec!["pr"]]);
+    }
+
     /// Acceptance: a note lands on the row covering it and nowhere else, also when one
     /// same-topic block spans two rows.
     #[test]
@@ -3062,6 +3146,29 @@ mod tests {
         assert_eq!(run_pending_scrubs(&mut ctx).unwrap(), 1);
         assert_eq!(texts_gone(ctx.db.conn()), 1);
         assert_eq!(run_pending_scrubs(&mut ctx).unwrap(), 0, "flag cleared");
+    }
+
+    #[test]
+    fn block_after_expiry_scrubs_the_kept_app() {
+        let mut ctx = sort_ctx(open_in_memory().unwrap(), T);
+        put_window(ctx.db.conn(), T - 60 * MIN, T - 30 * MIN, "zzapp", None);
+        ctx.db
+            .conn()
+            .execute(
+                "UPDATE events SET text_state = 2, data_json = json_object('app', 'zzapp')",
+                [],
+            )
+            .unwrap();
+        answer(&mut ctx, None, "app:zzapp", review::Answer::Blocked).unwrap();
+        run_pending_scrubs(&mut ctx).unwrap();
+        let c = ctx.db.conn();
+        assert_eq!(
+            count(
+                c,
+                "SELECT count(*) FROM events WHERE data_json LIKE '%zzapp%'"
+            ),
+            0
+        );
     }
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -3350,6 +3457,31 @@ mod tests {
     }
 
     #[test]
+    fn join_within_waits_only_up_to_the_bound() {
+        use std::time::Duration;
+        let quick = std::thread::spawn(|| std::thread::sleep(Duration::from_millis(30)));
+        assert!(join_within(quick, Duration::from_secs(5)));
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let slow = std::thread::spawn(move || rx.recv().is_ok());
+        assert!(!join_within(slow, Duration::from_millis(50)));
+        drop(tx);
+    }
+
+    #[test]
+    fn work_as_fallback_clears_the_card() {
+        let mut ctx = sort_ctx(open_in_memory().unwrap(), T);
+        let topic = acme(ctx.db.conn());
+        put_window(ctx.db.conn(), T - 60 * MIN, T - 30 * MIN, "zzapp", None);
+        assert_eq!(keys(&ctx), ["app:zzapp"]);
+        let a = review::Answer::Work {
+            topic,
+            fallback: true,
+        };
+        answer(&mut ctx, None, "app:zzapp", a).unwrap();
+        assert_eq!(keys(&ctx), Vec::<String>::new());
+    }
+
+    #[test]
     fn undo_restores_the_rule_an_answer_overwrote() {
         let mut ctx = sort_ctx(open_in_memory().unwrap(), T);
         let topic = acme(ctx.db.conn());
@@ -3362,7 +3494,11 @@ mod tests {
             )
             .unwrap();
         put_window(ctx.db.conn(), T - 60 * MIN, T - 30 * MIN, "zzapp", None);
-        assert_eq!(keys(&ctx), ["app:zzapp"], "fallback time is a card");
+        assert_eq!(
+            keys(&ctx),
+            Vec::<String>::new(),
+            "a fallback rule answers the key"
+        );
         let before = rule_row(ctx.db.conn());
         answer(&mut ctx, None, "app:zzapp", review::Answer::Hobby).unwrap();
         assert!(rule_row(ctx.db.conn()).3, "now hobby");
@@ -4243,6 +4379,17 @@ mod tidy_tests {
     }
 
     #[test]
+    fn lock_future_day_is_refused() {
+        let mut ctx = ctx_at(T);
+        let tomorrow = Day(day().0.tomorrow().unwrap());
+        assert!(matches!(
+            tidy::service::lock(&mut ctx, tomorrow, &gather),
+            Err(tidy::Error::Future)
+        ));
+        assert!(!tidy::service::is_locked(&ctx, tomorrow).unwrap());
+    }
+
+    #[test]
     fn lock_with_gap_leaves_it() {
         let mut ctx = ctx_at(T);
         timer(&mut ctx, "a", 0, 30, T);
@@ -4269,12 +4416,83 @@ mod tidy_tests {
         let mut ctx = ctx_at(T);
         timer(&mut ctx, "a", 0, 60, T + 3 * DAY);
         tidy::service::lock(&mut ctx, day(), &gather).unwrap();
-        assert!(review::service::undo(&mut ctx).unwrap());
+        assert!(review::service::undo(&mut ctx).unwrap().is_some());
         assert!(!tidy::service::is_locked(&ctx, day()).unwrap());
         let b = tracking::service::ensure_topic(&mut ctx, "b").unwrap();
         review::service::set_slot(&mut ctx, at(T), at(T + 60 * MIN), Slot::Topic(b.id)).unwrap();
         refresh(&mut ctx, &[day()]).unwrap();
         assert_eq!(block_view(&ctx), vec![(Some(b.id.0), false, 3600)]);
+    }
+
+    #[test]
+    fn unlock_keeps_later_edits() {
+        let mut ctx = ctx_at(T);
+        timer(&mut ctx, "a", 0, 60, T + 3 * DAY);
+        tidy::service::lock(&mut ctx, day(), &gather).unwrap();
+        let b = tracking::service::ensure_topic(&mut ctx, "b").unwrap();
+        let later = T + 3 * DAY - 120 * MIN;
+        review::service::set_slot(&mut ctx, at(later), at(later + 10 * MIN), Slot::Topic(b.id))
+            .unwrap();
+        let batches = count(&ctx, "SELECT COUNT(*) FROM batches");
+        assert!(tidy::service::unlock(&mut ctx, day()).unwrap());
+        assert!(!tidy::service::is_locked(&ctx, day()).unwrap());
+        assert_eq!(count(&ctx, "SELECT COUNT(*) FROM batches"), batches - 1);
+        assert_eq!(count(&ctx, "SELECT COUNT(*) FROM overrides"), 1);
+        assert!(!tidy::service::unlock(&mut ctx, day()).unwrap());
+    }
+
+    #[test]
+    fn unlock_refused_after_expiry() {
+        let mut ctx = ctx_at(T);
+        timer(&mut ctx, "a", 0, 60, T + 3 * DAY);
+        tidy::service::lock(&mut ctx, day(), &gather).unwrap();
+        retention::mark_expired(ctx.db.conn(), day(), at(T + 3 * DAY).utc).unwrap();
+        assert!(matches!(
+            tidy::service::unlock(&mut ctx, day()),
+            Err(tidy::Error::UndoBlocked)
+        ));
+        assert!(tidy::service::is_locked(&ctx, day()).unwrap());
+    }
+
+    #[test]
+    fn undo_names_the_unlock() {
+        let mut ctx = ctx_at(T);
+        timer(&mut ctx, "a", 0, 60, T + 3 * DAY);
+        tidy::service::lock(&mut ctx, day(), &gather).unwrap();
+        assert_eq!(
+            review::service::undo(&mut ctx).unwrap(),
+            Some(review::Undone::Unlocked(day()))
+        );
+        assert_eq!(review::service::undo(&mut ctx).unwrap(), None);
+    }
+
+    #[test]
+    fn undo_hint_after_stop_removes_it() {
+        let mut ctx = ctx_at(T);
+        tracking::service::start(&mut ctx, Some("a")).unwrap();
+        set_now(&mut ctx, T + 5 * MIN);
+        review::service::hint(&mut ctx, "b", Some("pr")).unwrap();
+        set_now(&mut ctx, T + 10 * MIN);
+        tracking::service::stop(&mut ctx).unwrap();
+        assert_eq!(
+            review::service::undo(&mut ctx).unwrap(),
+            Some(review::Undone::Hint)
+        );
+        assert_eq!(
+            count(
+                &ctx,
+                "SELECT COUNT(*) FROM manual_events WHERE kind = 'hint'"
+            ),
+            0
+        );
+        assert_eq!(count(&ctx, "SELECT COUNT(*) FROM notes"), 0);
+        assert_eq!(
+            count(
+                &ctx,
+                "SELECT COUNT(*) FROM manual_events WHERE kind = 'stop'"
+            ),
+            1
+        );
     }
 
     #[test]
@@ -4334,7 +4552,7 @@ mod tidy_tests {
         let t = tidy::service::preview(&mut ctx, day(), &gather).unwrap();
         assert_eq!(gaps(&t), 0);
         assert_eq!(t.topics[0].exact_seconds, 90 * 60);
-        assert!(review::service::undo(&mut ctx).unwrap());
+        assert!(review::service::undo(&mut ctx).unwrap().is_some());
         let t = tidy::service::preview(&mut ctx, day(), &gather).unwrap();
         assert_eq!(gaps(&t), 1);
     }
@@ -4416,7 +4634,7 @@ mod tidy_tests {
         let t = tidy::service::preview(&mut ctx, day(), &gather).unwrap();
         assert_eq!(t.topics[0].exact_seconds, 30 * 60);
         assert_eq!(t.agent_only_seconds, 0);
-        assert!(review::service::undo(&mut ctx).unwrap());
+        assert!(review::service::undo(&mut ctx).unwrap().is_some());
         let t = tidy::service::preview(&mut ctx, day(), &gather).unwrap();
         assert_eq!(t.topics[0].exact_seconds, 40 * 60);
     }

@@ -10,6 +10,6 @@ pub mod sort_view;
 mod store;
 
 pub use logic::{apply_overrides, closed, join_at};
-pub use model::{Action, Answer, Error, Override, Span, UndoNote};
+pub use model::{Action, Answer, Error, Override, Span, UndoNote, Undone};
 pub use service::new_batch_in;
 pub use sort::{Card, SNOOZE_DAYS, SORT_MIN_S};

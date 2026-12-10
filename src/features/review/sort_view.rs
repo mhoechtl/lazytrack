@@ -55,6 +55,9 @@ pub struct State {
     pub recent: Vec<TopicId>,
     pub mode: Mode,
     pub message: Option<String>,
+    /// Answers given since the tab was entered; `u` undoes only these, so it never
+    /// walks back into an older visit (a Blocked rule from last week included).
+    pub answered: usize,
 }
 
 pub enum Msg {
@@ -129,7 +132,21 @@ fn picker_rows<'a>(state: &'a State, input: &'a str) -> Vec<Row<'a>> {
 
 pub fn update(state: &mut State, msg: Msg) -> Effect {
     match msg {
-        Msg::Key(key) => on_key(state, key),
+        Msg::Key(key) => match on_key(state, key) {
+            Effect::Undo if state.answered == 0 => {
+                state.message = Some("nothing to undo in this visit".to_owned());
+                Effect::None
+            }
+            Effect::Undo => {
+                state.answered -= 1;
+                Effect::Undo
+            }
+            e @ (Effect::Answer(..) | Effect::WorkNew { .. }) => {
+                state.answered += 1;
+                e
+            }
+            e => e,
+        },
         Msg::Loaded {
             cards,
             topics,
@@ -391,6 +408,18 @@ mod tests {
                 fallback,
             },
         )
+    }
+
+    #[test]
+    fn u_undoes_only_answers_of_this_visit() {
+        let mut s = loaded();
+        assert_eq!(update(&mut s, ch('u')), Effect::None);
+        assert_eq!(
+            update(&mut s, ch('z')),
+            Effect::Answer("app:zzapp".to_owned(), Answer::Later)
+        );
+        assert_eq!(update(&mut s, ch('u')), Effect::Undo);
+        assert_eq!(update(&mut s, ch('u')), Effect::None);
     }
 
     #[test]

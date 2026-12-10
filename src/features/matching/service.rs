@@ -270,12 +270,12 @@ pub fn undo_sort_rule(conn: &Connection, id: i64, prior: Option<&PriorRule>) -> 
     }
 }
 
-/// Keys (`app:<x>`, `domain:<x>`) of every non-fallback app or domain rule without a
-/// title regex: instances that need no sorting.
+/// Keys (`app:<x>`, `domain:<x>`) of every app or domain rule without a title regex,
+/// fallback or not: instances that are answered and need no sorting.
 pub fn ruled_keys(conn: &Connection) -> Result<HashSet<String>> {
     Ok(store::all(conn)?
         .into_iter()
-        .filter(|r| !r.fallback && r.title_regex.is_none())
+        .filter(|r| r.title_regex.is_none())
         .filter_map(|r| match r.kind {
             RuleKind::App => Some(InstanceKey::App(r.pattern)),
             RuleKind::Domain => Some(InstanceKey::Domain(r.pattern)),

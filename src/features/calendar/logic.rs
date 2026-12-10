@@ -134,6 +134,9 @@ pub fn normalize_url(input: &str) -> Result<(SourceKind, String, bool), UrlError
     let Some((scheme, rest)) = split_scheme(input) else {
         return Ok((SourceKind::File, input.to_owned(), false));
     };
+    // A fragment is never sent; dropping it leaves nothing for a URL parser to
+    // misread as userinfo (`http://localhost#@evil.example`).
+    let rest = rest.split('#').next().unwrap_or_default();
     let rest = rest.strip_prefix("//").ok_or(UrlError::Invalid)?;
     if input.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err(UrlError::Invalid);
@@ -262,7 +265,7 @@ pub fn parse_headers(raw: &str) -> (Option<String>, Option<String>) {
 
 /// Guesses the calendar owner's address: the one appearing (as ORGANIZER or
 /// ATTENDEE, once per event) in the most events, if it reaches
-/// `OWNER_DOMINANCE_PERMILLE` of them. Instances of one series count once: the
+/// `OWNER_DOMINANCE_PERMILLE` of them and no other address ties it. Instances of one series count once: the
 /// first occurrence seen per UID is the one whose addresses are counted.
 pub fn owner_email(occ: &[Occurrence]) -> Option<String> {
     let mut seen = HashSet::new();
@@ -284,9 +287,13 @@ pub fn owner_email(occ: &[Occurrence]) -> Option<String> {
             *counts.entry(a).or_default() += 1;
         }
     }
-    let (addr, n) = counts
-        .into_iter()
-        .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(a.0)))?;
+    let mut ranked: Vec<(&str, usize)> = counts.into_iter().collect();
+    ranked.sort_by_key(|a| std::cmp::Reverse(a.1));
+    let (addr, n) = *ranked.first()?;
+    // A tie means the feed does not say whose calendar it is: no owner, no filter.
+    if ranked.get(1).is_some_and(|r| r.1 == n) {
+        return None;
+    }
     (n * 1000 >= events * OWNER_DOMINANCE_PERMILLE).then(|| addr.to_owned())
 }
 
@@ -542,13 +549,17 @@ mod tests {
             normalize_url("http://evil.example\\@localhost/"),
             Err(UrlError::Invalid)
         );
-        // `#` ends the authority: the request goes to localhost; the fragment is kept
-        // but never sent by curl.
+        // `#` ends the authority: the request goes to localhost. The fragment is
+        // dropped, so no curl can read `localhost#` as userinfo of evil.example.
         assert_eq!(
             normalize_url("http://localhost#@evil.example"),
+            Ok((SourceKind::Url, "http://localhost".to_owned(), false))
+        );
+        assert_eq!(
+            normalize_url("https://h.example/c.ics?a=1#x@y"),
             Ok((
                 SourceKind::Url,
-                "http://localhost#@evil.example".to_owned(),
+                "https://h.example/c.ics?a=1".to_owned(),
                 false
             ))
         );
@@ -707,6 +718,20 @@ mod tests {
             .chain((0..3).map(|i| occ(&format!("m{i}"), None, false, false, Some(ME), &[])))
             .collect();
         assert_eq!(owner_email(&series).as_deref(), Some(ME));
+    }
+
+    #[test]
+    fn tied_owner_disables_declined_filter() {
+        // Same team in every event: every address ties, so no one is the owner.
+        let team = [
+            ("aaron@example.invalid", PartStat::Declined),
+            (ME, PartStat::Accepted),
+        ];
+        let v = vec![
+            occ("a", None, false, false, None, &team),
+            occ("b", None, false, false, None, &team),
+        ];
+        assert_eq!(owner_email(&v), None);
     }
 
     #[test]

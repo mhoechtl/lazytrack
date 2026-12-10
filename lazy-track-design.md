@@ -246,7 +246,7 @@ Per slice, the foreground claimant is the highest present layer. The order is `F
 | unsorted focus | nothing above matched |
 | tentative meeting (with a topic) | only where no foreground exists at all |
 
-**Masks.** Away and a non-work window (Hobby or Blocked rule) leave no foreground below the firm meeting; agent time inside becomes `agent_only`. A long idle gap also masks the manual timer for its span (see `IDLE_CUTS_TIMER` in [`src/features/attribution/logic.rs`](src/features/attribution/logic.rs)).
+**Masks.** Away and a non-work window (Hobby or Blocked rule) leave no foreground below the firm meeting; agent time inside becomes `agent_only`. A long idle gap also masks the manual timer for its span (see `IDLE_CUTS_TIMER` in [`src/compose.rs`](src/compose.rs)).
 
 Within a layer, the longer pattern wins, then the most recently confirmed rule.
 

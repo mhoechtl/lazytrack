@@ -141,8 +141,15 @@ pub fn edit(ctx: &mut Ctx, after: &dyn Fn(&Connection, bool) -> Result<usize>) -
     loop {
         write_private(&file.0, &text)?;
         if !run_editor(&file.0)? {
-            println!("editor failed; nothing changed");
-            return Ok(());
+            if errored.is_none() {
+                println!("editor failed; nothing changed");
+                return Ok(());
+            }
+            // After an error round the text holds the user's edits: keep them.
+            let left = fs::read_to_string(&file.0).unwrap_or(text);
+            return Err(Error::RulesEditorFailed {
+                kept: save_draft(&left)?,
+            });
         }
         let edited = fs::read_to_string(&file.0)?;
         match logic::edit_outcome(&edited, &text, &original, errored.is_some()) {

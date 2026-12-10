@@ -22,8 +22,9 @@ const APP: &str = "app";
 const APP_TITLE: &str = "app_title";
 const DOMAIN: &str = "domain";
 
-/// One exported redact rule.
+/// One exported redact rule. An unknown field fails the whole file closed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RedactRule {
     pub id: i64,
     pub kind: String,
@@ -34,6 +35,7 @@ pub struct RedactRule {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RedactFile {
     contract: u32,
     #[serde(default)]
@@ -111,6 +113,7 @@ fn stamp(path: &Path) -> Option<(u64, i64, i64, u64)> {
 fn regex(src: &str) -> Option<Regex> {
     RegexBuilder::new(src)
         .case_insensitive(true)
+        .dot_matches_new_line(true)
         .size_limit(REGEX_SIZE_LIMIT)
         .build()
         .ok()
@@ -279,6 +282,26 @@ mod tests {
         let p = temp("contract");
         replace(&p, "contract = 2\n");
         assert_eq!(Redactor::load(&p).check(&subject("editor")), Some(0));
+    }
+
+    #[test]
+    fn unknown_field_fails_closed() {
+        let p = temp("field");
+        replace(
+            &p,
+            "contract = 1\n[[rule]]\nid = 3\nkind = \"app\"\npattern = \"x\"\nexcept = \"y\"\n",
+        );
+        assert_eq!(Redactor::load(&p).check(&subject("editor")), Some(0));
+        replace(&p, "contract = 1\nextra = 1\n");
+        assert_eq!(Redactor::load(&p).check(&subject("editor")), Some(0));
+    }
+
+    #[test]
+    fn title_pattern_matches_across_a_newline() {
+        let p = temp("newline");
+        replace(&p, &encode_redact(&[rule(4, "secret.*bank")]));
+        let r = Redactor::load(&p);
+        assert_eq!(r.check(&subject("secret\nbank")), Some(4));
     }
 
     #[test]

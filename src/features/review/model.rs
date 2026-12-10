@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use crate::core::time::Instant;
+use crate::core::time::{Day, Instant};
 use crate::features::tracking::{self, Slot, TopicId};
 
 /// A closed stretch of time spent on one slot, after overrides.
@@ -82,6 +82,30 @@ pub enum UndoNote {
     ScrubKept,
     /// The rule was edited after the answer: kept as it is, only the answer undone.
     RuleChanged,
+}
+
+/// What one batch undo removed, so the message can name it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Undone {
+    /// A day lock: the day is open again.
+    Unlocked(Day),
+    /// A context hint (and its note).
+    Hint,
+    /// The end of a context hint: the hint runs again.
+    HintEnd,
+    /// Any other edit (reassign, insert, gap fill, backdated start or stop).
+    Edit,
+}
+
+impl fmt::Display for Undone {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unlocked(d) => write!(f, "unlocked {}", d.0),
+            Self::Hint => write!(f, "hint removed"),
+            Self::HintEnd => write!(f, "hint end undone"),
+            Self::Edit => write!(f, "edit undone"),
+        }
+    }
 }
 
 /// The newest `sort_answers` row.

@@ -69,7 +69,8 @@ pub enum Command {
     },
     /// Sort unsorted app and site time one card at a time (opens the TUI on Sort).
     Sort,
-    /// List Blocked apps and sites: id, pattern, hits. Hidden ones are left out.
+    /// List Blocked apps and sites: id, pattern, hits (the pattern only on a terminal).
+    /// Hidden ones are left out.
     Blocked,
     /// Print topic totals per day: today (default), yesterday, week or YYYY-MM-DD.
     Report {
@@ -140,6 +141,16 @@ impl Command {
     #[must_use]
     pub fn syncs_calendar_in_background(&self) -> bool {
         !matches!(self, Self::Sort | Self::Calendar { .. })
+    }
+
+    /// Whether the command refreshes attribution and so waits a short while for that
+    /// background sync (`status --line` never gets here).
+    #[must_use]
+    pub fn waits_for_calendar(&self) -> bool {
+        matches!(
+            self,
+            Self::Report { .. } | Self::Tidy { .. } | Self::Lock { .. } | Self::Status { .. }
+        )
     }
 }
 

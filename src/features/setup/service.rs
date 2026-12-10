@@ -41,10 +41,16 @@ const TEMPLATE_BIN: &str = "%h/.local/bin/lazytrack";
 
 /// The unit text for the binary at `exe`: the template with `ExecStart` pointing at it,
 /// so a cargo or package install gets a unit that runs the copy that wrote it. Systemd
-/// specifiers (`%`) are escaped; a path with spaces or quotes is quoted.
+/// specifiers (`%`) are escaped; a path with spaces or quotes is quoted. A path with a
+/// control character (a newline would start a new unit line) is refused: the template
+/// comes back as shipped.
 #[must_use]
 pub fn render_unit(template: &str, exe: &Path) -> String {
-    let raw = exe.to_string_lossy().replace('%', "%%").replace('$', "$$");
+    let lossy = exe.to_string_lossy();
+    if lossy.chars().any(char::is_control) {
+        return template.to_owned();
+    }
+    let raw = lossy.replace('%', "%%").replace('$', "$$");
     let path = if raw.contains(|c: char| c.is_whitespace() || c == '"' || c == '\\') {
         format!("\"{}\"", raw.replace('\\', "\\\\").replace('"', "\\\""))
     } else {
@@ -462,5 +468,11 @@ mod tests {
             odd.contains("ExecStart=\"/a b/100%%/lazytrack\" watch\n"),
             "{odd}"
         );
+    }
+
+    #[test]
+    fn render_unit_refuses_a_path_with_a_newline() {
+        let evil = Path::new("/tmp/x\nExecStartPre=/bin/evil/lazytrack");
+        assert_eq!(render_unit(UNIT, evil), UNIT);
     }
 }

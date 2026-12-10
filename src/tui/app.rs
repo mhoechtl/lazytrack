@@ -397,6 +397,7 @@ fn run_week_effect(ctx: &mut Ctx, app: &mut App, effect: report::view::Effect) {
         E::None => return,
         E::Tidy(day) => return open_tidy(ctx, app, day),
         E::Lock(day) => lock_day(ctx, day),
+        E::Unlock(day) => unlock_day(ctx, day),
         E::Undo => undo_line(ctx),
     };
     reload(ctx, app);
@@ -405,7 +406,20 @@ fn run_week_effect(ctx: &mut Ctx, app: &mut App, effect: report::view::Effect) {
 
 fn undo_line(ctx: &mut Ctx) -> Result<String, String> {
     review::service::undo(ctx)
-        .map(|done| if done { "undone" } else { "nothing to undo" }.to_owned())
+        .map(|done| done.map_or_else(|| "nothing to undo".to_owned(), |u| u.to_string()))
+        .map_err(|e| e.to_string())
+}
+
+/// Unlock `day` alone (`u` on a locked day in Week or the overlay); the line to show.
+fn unlock_day(ctx: &mut Ctx, day: Day) -> Result<String, String> {
+    tidy::service::unlock(ctx, day)
+        .map(|done| {
+            if done {
+                review::Undone::Unlocked(day).to_string()
+            } else {
+                "nothing to undo".to_owned()
+            }
+        })
         .map_err(|e| e.to_string())
 }
 
@@ -431,6 +445,7 @@ fn run_tidy_effect(ctx: &mut Ctx, app: &mut App, effect: tidy_view::Effect) {
             return;
         }
         E::Lock(d) => lock_day(ctx, d),
+        E::Undo if st.locked => unlock_day(ctx, day),
         E::Undo => undo_line(ctx),
         E::FillGap { row: i, with } => match row(i) {
             None => Err("that row changed; try again".to_owned()),
@@ -473,6 +488,9 @@ fn switch_tab(ctx: &mut Ctx, app: &mut App, tab: usize) {
         && let Err(e) = compose::run_pending_scrubs(ctx)
     {
         view::update(&mut app.today, Msg::Failed(format!("scrub failed: {e}")));
+    }
+    if tab == SORT && app.tab != SORT {
+        app.sort.answered = 0;
     }
     app.tab = tab;
     reload(ctx, app);
@@ -786,6 +804,8 @@ fn load_today(ctx: &Ctx) -> Result<service::Today, String> {
     let mut today = service::today(ctx).map_err(|e| e.to_string())?;
     today.status = review::service::status(ctx).map_err(|e| e.to_string())?;
     today.context_hint = compose::active_hint(ctx).map_err(|e| e.to_string())?;
+    let day = day_of(today.now, ctx.config.day_cutoff);
+    today.locked = tidy::service::is_locked(ctx, day).map_err(|e| e.to_string())?;
     let spans = review::service::rows(ctx).map_err(|e| e.to_string())?;
     let cutoff = ctx.config.day_cutoff;
     let day = day_of(today.now, cutoff);
@@ -910,11 +930,7 @@ fn edit_effect(ctx: &mut Ctx, effect: Effect) -> Result<String, String> {
     let now = ctx.clock.now();
     let err = |e: &dyn std::fmt::Display| e.to_string();
     match effect {
-        Effect::Undo => Ok(if review::service::undo(ctx).map_err(|e| err(&e))? {
-            "undone".to_owned()
-        } else {
-            "nothing to undo".to_owned()
-        }),
+        Effect::Undo => undo_line(ctx),
         Effect::Reassign { start, topic } => {
             let (span, _) = span_at(ctx, start)?;
             let slot = match topic {
@@ -1105,7 +1121,8 @@ fn draw(frame: &mut Frame, app: &App) {
     } else {
         view_hints
     };
-    let all: Vec<(&str, &str)> = view_hints.iter().chain(GLOBAL_HINTS).copied().collect();
+    // Globals first: on a narrow terminal the end of the line is cut, never `? help`.
+    let all: Vec<(&str, &str)> = GLOBAL_HINTS.iter().chain(view_hints).copied().collect();
     frame.render_widget(Paragraph::new(hint_line(&all)), hints);
     if app.help {
         draw_help(frame);
@@ -1118,6 +1135,8 @@ fn draw_help(frame: &mut Frame) {
         "S      stop",
         "b      break on / off",
         "n      add a note",
+        "h      context hint: topic + note (h again = end hint)",
+        "i      insert a past entry HH:MM-HH:MM topic",
         "j k    select row (↑ ↓ too); j at the end enters lane",
         "a r    in lane: pick topic, r = always this repo",
         "Enter  in lane: accept the suggested repo topic (and rule)",
@@ -1127,14 +1146,15 @@ fn draw_help(frame: &mut Frame) {
         "m      merge row with the next",
         "c      split row at HH:MM",
         "F2     in a picker: rename topic (taken name = merge, no undo)",
-        "u      undo last edit",
+        "u      undo last edit; on a locked day (Week, tidy): unlock it",
         "E      end running timer at last activity or HH:MM",
         "T      tidy: Today = nudged day or today; Week = selected",
-        "L      lock that day (approve; u unlocks); h l pick on Week",
+        "L      lock that day (approve, not after today); h l pick on Week",
         "t b l  in tidy, on a gap: topic (Enter empty = guess), break, leave",
         "d      in tidy: drop agent time inside idle",
         "w → W  on Sort: work (W = fallback); h ← hobby; b blocked",
-        "z u B  on Sort: later; undo last answer; Blocked list",
+        "z u B  on Sort: later; undo an answer of this visit; Blocked list",
+        "e x H  in Blocked: edit, unblock (y confirms), hide / unhide",
         "Tab    switch Sort / Today / Week (or 1, 2, 3)",
         "Esc    cancel input",
         "q      quit (timer keeps running)",

@@ -10,7 +10,8 @@ use lazytrack::core::ctx::Ctx;
 use lazytrack::core::db;
 use lazytrack::core::time::{SystemClock, day_of};
 use lazytrack::features::{
-    calendar, claude, health, matching, report, review, setup, spool, tidy, tracking, update,
+    calendar, claude, health, matching, report, retention, review, setup, spool, tidy, tracking,
+    update,
 };
 
 fn main() -> std::process::ExitCode {
@@ -145,11 +146,18 @@ fn report_cmd(
 }
 
 /// The background calendar sync of the startup block (see
-/// [`Command::syncs_calendar_in_background`]). A CLI run does not wait for it; a sync
-/// cut short by the process exiting is retried once its lease runs out.
+/// [`Command::syncs_calendar_in_background`]). Commands that refresh attribution wait
+/// up to [`rules::CALENDAR_JOIN`] for it; others do not, and a sync cut short by the
+/// process exiting is retried once its lease runs out.
 fn calendar_in_background(ctx: &Ctx, command: Option<&Command>) {
-    if command.is_some_and(Command::syncs_calendar_in_background) {
-        drop(rules::calendar_sync_if_due(ctx));
+    let Some(command) = command.filter(|c| c.syncs_calendar_in_background()) else {
+        return;
+    };
+    let Some(handle) = rules::calendar_sync_if_due(ctx) else {
+        return;
+    };
+    if command.waits_for_calendar() {
+        let _finished = rules::join_within(handle, rules::CALENDAR_JOIN);
     }
 }
 
@@ -233,9 +241,16 @@ fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
         Command::Hint { topic, note, end } => hint(&mut ctx, topic.as_deref(), &note, end)?,
         Command::Sort => lazytrack::tui::run_at(&mut ctx, lazytrack::tui::StartTab::Sort)?,
         Command::Blocked => {
-            // The user's own patterns; hidden entries never print.
+            // The user's own patterns, only to a terminal: into a pipe (an agent's
+            // shell) only ids and hit counts. Hidden entries never print.
+            use std::io::IsTerminal;
+            let show = std::io::stdout().is_terminal();
             for e in rules::blocked(&ctx)?.0 {
-                println!("{}\t{}\t{} hits", e.rule_id, e.pattern, e.hits);
+                if show {
+                    println!("{}\t{}\t{} hits", e.rule_id, e.pattern, e.hits);
+                } else {
+                    println!("{}\t{} hits", e.rule_id, e.hits);
+                }
             }
         }
         Command::Report { range, format } => report_cmd(&mut ctx, range.as_deref(), format)?,
@@ -250,6 +265,9 @@ fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             matching::cmd::edit(&mut ctx, &|conn, scrub| {
                 rules::after_rules_change(conn, &home, now, scrub, dirs.sensors.as_deref())
             })?;
+            // A new redact rule scrubbed text; move it out of the `-wal` file too. A
+            // busy WAL is left to SQLite's own checkpoint.
+            drop(retention::checkpoint(ctx.db.conn()));
         }
         Command::Calendar { command } => return calendar_cmd(&mut ctx, command),
         Command::Topic {
