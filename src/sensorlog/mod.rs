@@ -6,9 +6,17 @@
 
 mod error;
 mod line;
+mod manifest;
+mod paths;
+mod writer;
 
 pub use error::{Error, Result};
 pub use line::{Line, Parsed, Shape, TITLE_MAX_BYTES, encode, parse};
+pub use manifest::{MANIFEST_FILE, Manifest, read_manifest};
+pub use paths::{
+    create_private_dir, date_of_file, day_file_name, sensors_dir, utc_date, write_atomic,
+};
+pub use writer::{LOCK_FILE, Writer};
 
 /// Contract version this build writes and reads.
 pub const CONTRACT: u32 = 1;
