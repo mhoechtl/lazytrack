@@ -323,9 +323,8 @@ fn blocked_effect(
                 Some(review::UndoNote::ScrubKept) => {
                     "unblocked; already scrubbed text stays gone".to_owned()
                 }
-                Some(review::UndoNote::Undone | review::UndoNote::RuleChanged) => {
-                    "unblocked".to_owned()
-                }
+                Some(review::UndoNote::Undone) => "unblocked".to_owned(),
+                Some(review::UndoNote::RuleChanged) => "rule changed since; kept".to_owned(),
                 None => "already gone".to_owned(),
             },
         ),

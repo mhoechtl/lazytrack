@@ -811,14 +811,24 @@ pub fn undo_answer(
     let Some(last) = review::service::last_answer(&tx)? else {
         return Ok(None);
     };
-    review::service::delete_answer(&tx, last.id)?;
     let mut note = review::UndoNote::Undone;
-    if let Some(rule) = last.rule_id {
+    let state = match last.rule_id {
+        Some(rule) => matching::service::rule_state(&tx, rule)?.map(|s| (rule, s)),
+        None => None,
+    };
+    if let Some((_, now)) = &state
+        && rule_changed(&last, now)
+        && last.scrub_pending
+    {
+        // The rule stays and keeps redacting: run the scrub this answer still owed.
+        scrub_now(&tx)?;
+    }
+    review::service::delete_answer(&tx, last.id)?;
+    if let Some((rule, now)) = state {
         let prior = last
             .prior
             .map(|(t, f, c)| matching::PriorRule::from_flags(t, f, c));
-        let now = matching::service::rule_state(&tx, rule)?;
-        if now.is_none_or(|r| rule_changed(&last, &r)) {
+        if rule_changed(&last, &now) {
             note = review::UndoNote::RuleChanged;
         } else {
             // Only an answer that turned redaction on can have scrubbed anything.
@@ -2320,6 +2330,39 @@ mod tests {
         assert_eq!(
             undo_answer(&mut ctx, None).unwrap(),
             Some(review::UndoNote::RuleChanged)
+        );
+    }
+
+    #[test]
+    fn undo_of_changed_blocked_rule_runs_its_pending_scrub() {
+        let mut ctx = sort_ctx(open_in_memory().unwrap(), T);
+        put_window(ctx.db.conn(), T - 60 * MIN, T - 30 * MIN, "zzapp", None);
+        answer(&mut ctx, None, "app:zzapp", review::Answer::Blocked).unwrap();
+        ctx.db
+            .conn()
+            .execute("UPDATE rules SET confirmed_at_ts = confirmed_at_ts + 1", [])
+            .unwrap();
+        assert_eq!(
+            undo_answer(&mut ctx, None).unwrap(),
+            Some(review::UndoNote::RuleChanged)
+        );
+        assert_eq!(texts_gone(ctx.db.conn()), 1, "pending scrub not lost");
+    }
+
+    #[test]
+    fn undo_with_rule_already_gone_is_plain_undone() {
+        let mut ctx = sort_ctx(open_in_memory().unwrap(), T);
+        put_window(ctx.db.conn(), T - 60 * MIN, T - 30 * MIN, "zzapp", None);
+        answer(&mut ctx, None, "app:zzapp", review::Answer::Hobby).unwrap();
+        ctx.db
+            .conn()
+            .execute_batch(
+                "PRAGMA foreign_keys = OFF; DELETE FROM rules; PRAGMA foreign_keys = ON;",
+            )
+            .unwrap();
+        assert_eq!(
+            undo_answer(&mut ctx, None).unwrap(),
+            Some(review::UndoNote::Undone)
         );
     }
 }
