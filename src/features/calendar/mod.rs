@@ -2,6 +2,7 @@
 //! names the parser crate; the feed URL and event titles never leave this feature as text.
 
 mod ics;
+mod logic;
 mod model;
 mod store;
 
