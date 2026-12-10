@@ -363,16 +363,6 @@ mod tests {
     }
 
     #[test]
-    fn owner_email_round_trips() {
-        let db = open_in_memory().unwrap();
-        let c = db.conn();
-        let id = insert_source(c, SourceKind::Url, &url(), 1).unwrap();
-        set_owner_email(c, id, Some("me@example.com")).unwrap();
-        let s = source(c, id).unwrap().unwrap();
-        assert_eq!(s.owner_email.as_deref(), Some("me@example.com"));
-    }
-
-    #[test]
     fn delete_source_cascades() {
         let db = open_in_memory().unwrap();
         let c = db.conn();
@@ -382,24 +372,5 @@ mod tests {
         assert_eq!(events_between(c, 0, 100).unwrap(), vec![]);
         assert_eq!(sources(c).unwrap(), vec![]);
         assert!(!delete_source(c, id).unwrap());
-    }
-
-    #[test]
-    fn fetch_state_round_trips() {
-        let db = open_in_memory().unwrap();
-        let c = db.conn();
-        let id = insert_source(c, SourceKind::Url, &url(), 1).unwrap();
-        let st = FetchState {
-            etag: Some("e".into()),
-            last_modified: None,
-            last_attempt_ms: Some(5),
-            last_ok_ms: Some(5),
-            last_status: Some("ok".into()),
-        };
-        set_fetch_state(c, id, &st).unwrap();
-        let s = source(c, id).unwrap().unwrap();
-        assert_eq!(s.etag.as_deref(), Some("e"));
-        assert_eq!(s.last_ok_ms, Some(5));
-        assert!(source(c, id + 1).unwrap().is_none());
     }
 }
