@@ -150,6 +150,14 @@ fn seed_json(class: &str, title: &str) -> String {
     )
 }
 
+static NO_IDLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn record_notice(n: watch::Notice) {
+    if n == watch::Notice::NoIdle {
+        NO_IDLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 struct Running {
     sensors: PathBuf,
     stop: Sender<()>,
@@ -170,7 +178,7 @@ fn start(runtime: &Path, rules: &[RedactRule]) -> Running {
         wayland: false,
         sensors_dir: sensors.clone(),
         stop: rx,
-        notice: |_| {},
+        notice: record_notice,
     };
     let handle = thread::spawn(move || watch::run(src));
     Running {
@@ -315,4 +323,14 @@ fn harness_webapp_path_never_written() {
         !raw.contains("secret_path") && !raw.contains("other_path"),
         "{raw}"
     );
+}
+
+#[test]
+fn harness_without_wayland_reports_no_idle() {
+    let rt = fresh_dir("noidle");
+    let (_dir, conns) = fake_instance(&rt, "sig", &seed_json("a", "A"));
+    let r = start(&rt, &[]);
+    let _s2 = conns.recv_timeout(WAIT).unwrap();
+    stop(r);
+    assert!(NO_IDLE.load(std::sync::atomic::Ordering::Relaxed) > 0);
 }

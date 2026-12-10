@@ -1,7 +1,7 @@
 //! Hyprland socket2 event lines and the `j/activewindow` reply. Pure.
 //!
 //! Web-app classes are normalized here, before anything else sees them: the path and
-//! profile part of a `chrome-<host>__<path>-<Profile>` class never leave this module.
+//! profile part of a `<browser>-<host>__<path>-<Profile>` class never leave this module.
 
 use serde_json::Value;
 
@@ -101,24 +101,33 @@ pub fn parse_activewindow_json(bytes: &[u8]) -> Option<Seed> {
     })
 }
 
-/// Host of a Chromium web-app class `chrome-<host>__<path>-<Profile>`.
+/// A Chromium-family web-app class `<browser>-<host>__<path>-<Profile>` (`chrome-`,
+/// `brave-`, `msedge-`, ...): `Some(Some(host))`, or `Some(None)` when the host is not
+/// a plain host name. Other classes give `None`.
 #[must_use]
-pub fn webapp_domain(class: &str) -> Option<String> {
-    let rest = class.strip_prefix("chrome-")?;
-    let (host, _) = rest.split_once("__")?;
+pub fn webapp_domain(class: &str) -> Option<Option<String>> {
+    let (head, _) = class.split_once("__")?;
+    let (browser, host) = head.split_once('-')?;
+    if browser.is_empty()
+        || !browser
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    {
+        return None;
+    }
     let valid = !host.is_empty()
         && host
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b':');
-    valid.then(|| host.to_owned())
+    Some(valid.then(|| host.to_owned()))
 }
 
-/// `(app, domain)`: web-app classes become `(WEBAPP_CLASS, Some(host))`, others
-/// `(class, None)`.
+/// `(app, domain)`: web-app classes become `(WEBAPP_CLASS, host)`, so their path and
+/// profile are never kept; others `(class, None)`.
 #[must_use]
 pub fn normalize_class(class: &str) -> (String, Option<String>) {
     match webapp_domain(class) {
-        Some(host) => (WEBAPP_CLASS.to_owned(), Some(host)),
+        Some(host) => (WEBAPP_CLASS.to_owned(), host),
         None => (class.to_owned(), None),
     }
 }
@@ -188,17 +197,43 @@ mod tests {
 
     #[test]
     fn webapp_domain_cases() {
+        let host = |s: &str| Some(Some(s.to_owned()));
         assert_eq!(
-            webapp_domain("chrome-app.example.com__-Default").as_deref(),
-            Some("app.example.com")
+            webapp_domain("chrome-app.example.com__-Default"),
+            host("app.example.com")
         );
         assert_eq!(
-            webapp_domain("chrome-my-host.io__path_with_under-Profile_1").as_deref(),
-            Some("my-host.io")
+            webapp_domain("chrome-my-host.io__path_with_under-Profile_1"),
+            host("my-host.io")
         );
         assert_eq!(webapp_domain("firefox"), None);
-        assert_eq!(webapp_domain("chrome-__x-Default"), None);
+        assert_eq!(webapp_domain("chrome-__x-Default"), Some(None));
         assert_eq!(webapp_domain("google-chrome"), None);
+        assert_eq!(webapp_domain("Some-App__x"), None);
+    }
+
+    #[test]
+    fn webapp_of_any_chromium_browser_is_normalized() {
+        for class in [
+            "brave-h.io__p-Default",
+            "msedge-h.io__p-Default",
+            "vivaldi-h.io__p-Default",
+        ] {
+            assert_eq!(
+                normalize_class(class),
+                (WEBAPP_CLASS.to_owned(), Some("h.io".to_owned())),
+                "{class}"
+            );
+        }
+    }
+
+    #[test]
+    fn webapp_with_odd_host_drops_the_class() {
+        assert_eq!(
+            normalize_class("chrome-my_host.io__secret-Default"),
+            (WEBAPP_CLASS.to_owned(), None)
+        );
+        assert_eq!(normalize_class("firefox"), ("firefox".to_owned(), None));
     }
 
     #[test]

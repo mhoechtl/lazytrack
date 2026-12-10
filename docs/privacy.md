@@ -86,7 +86,7 @@ The plugin's hook wrapper ([`claude-plugin/bin/lazytrack-hook`](../claude-plugin
 
 **Reads**
 
-- From Hyprland's event socket and one "focused window" request per (re)connect: the focused window's class, title and workspace name ([`src/watch/hypr.rs`](../src/watch/hypr.rs)). For a web app (class `chrome-<host>__<path>-<Profile>`) only the host is kept; the path and profile are dropped by the parser (`normalize_class`).
+- From Hyprland's event socket and one "focused window" request per (re)connect: the focused window's class, title and workspace name ([`src/watch/hypr.rs`](../src/watch/hypr.rs)). For a web app (class `<browser>-<host>__<path>-<Profile>` of any Chromium-family browser) only the host is kept, or nothing when the host is unusual; the path and profile are dropped by the parser (`normalize_class`).
 - From the compositor: whether you have been idle for the idle threshold (`IDLE_MS` in [`src/watch/idle.rs`](../src/watch/idle.rs)), never what you typed.
 - Suspend is inferred from the clocks ([`src/watch/clock.rs`](../src/watch/clock.rs)); the kernel boot id tells reboots apart.
 

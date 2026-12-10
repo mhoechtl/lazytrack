@@ -16,6 +16,11 @@ pub struct Window {
     pub workspace: Option<String>,
 }
 
+/// Same window, maybe another title.
+fn same_window(a: &Window, b: &Window) -> bool {
+    a.class == b.class && a.domain == b.domain && a.workspace == b.workspace
+}
+
 /// Tracks the focused window and debounces commits.
 #[derive(Debug, Default)]
 pub struct Focus {
@@ -70,7 +75,9 @@ impl Focus {
     }
 
     /// The latest observed focus becomes the candidate, unless it already is one or is
-    /// the committed window (a switch back within the dwell writes nothing).
+    /// the committed window (a switch back within the dwell writes nothing). A title
+    /// change of the candidate's window keeps the candidate's start, so a title that
+    /// changes faster than the dwell (a timer in a tab) still gets written.
     fn propose(&mut self, now_ms: i64) {
         if self
             .candidate
@@ -79,11 +86,15 @@ impl Focus {
         {
             return;
         }
-        self.candidate = if self.committed.as_ref() == Some(&self.current) {
-            None
-        } else {
-            Some((now_ms, self.current.clone()))
+        if self.committed.as_ref() == Some(&self.current) {
+            self.candidate = None;
+            return;
+        }
+        let start = match &self.candidate {
+            Some((start, w)) if same_window(w, &self.current) => *start,
+            _ => now_ms,
         };
+        self.candidate = Some((start, self.current.clone()));
     }
 
     /// Due commit: the candidate that held [`MIN_DWELL_MS`], with its start time. Call
@@ -190,6 +201,28 @@ mod tests {
             10_000,
         );
         assert_eq!(f.poll(12_000), Some((10_000, win("a", "A2"))));
+    }
+
+    #[test]
+    fn churning_title_commits_from_first_change() {
+        let mut f = committed_a();
+        f.on_event(
+            HyprEvent::ActiveWindowV2 {
+                addr: "bb".to_owned(),
+            },
+            10_000,
+        );
+        f.on_event(active("b", "0:01"), 10_000);
+        for (i, t) in [(1, 11_000), (2, 12_000)] {
+            f.on_event(
+                HyprEvent::WindowTitleV2 {
+                    addr: "bb".to_owned(),
+                    title: format!("0:0{}", i + 1),
+                },
+                t,
+            );
+        }
+        assert_eq!(f.poll(12_000), Some((10_000, win("b", "0:03"))));
     }
 
     #[test]

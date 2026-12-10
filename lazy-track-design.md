@@ -144,7 +144,7 @@ Make daily time tracking cost almost nothing, and still end each week with accur
 - **Lock:** not recorded in 0.3.0; hypridle locks after idle, so `afk` covers it.
 - **Suspend:** monotonic vs wall-clock drift at each tick ([`src/watch/clock.rs`](src/watch/clock.rs)); no logind.
 - **Debounce:** a focus is written only after it held `MIN_DWELL_MS` ([`src/watch/focus.rs`](src/watch/focus.rs)), with the time it started.
-- **Web-app domain:** Omarchy `--app` windows have class `chrome-<host>__<path>-<Profile>`; the parser turns it into `app = WEBAPP_CLASS` plus `domain = <host>` and drops path and profile before anything else sees them (`normalize_class` in [`src/watch/hypr.rs`](src/watch/hypr.rs)).
+- **Web-app domain:** Chromium-family `--app` windows have class `<browser>-<host>__<path>-<Profile>`; the parser turns it into `app = WEBAPP_CLASS` plus `domain = <host>` (no domain when the host is unusual) and drops path and profile before anything else sees them (`normalize_class` in [`src/watch/hypr.rs`](src/watch/hypr.rs)).
 - **Normal browser tabs:** title only in V1. The daily browser here is Firefox, so `domain` rules do not apply to normal tabs until an extension exists. Consequences: default private rules are title-based, and the post-V1 extension must cover Firefox.
 - **Crates:** `wayland-client`, `wayland-protocols`, own tolerant socket2 parser.
 

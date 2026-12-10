@@ -299,6 +299,8 @@ pub fn run(sources: Sources) -> Result<()> {
             }
             None => (sources.notice)(Notice::NoIdle),
         }
+    } else {
+        (sources.notice)(Notice::NoIdle);
     }
     {
         let tx = tx.clone();
