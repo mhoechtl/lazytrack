@@ -24,6 +24,7 @@ src/
     sensors/         # sensor log consumer: incremental ingest, coverage, focus/away intervals
     matching/        # rules, priority, privacy flags
     attribution/     # timeline slices, weighted split, allocations
+    tidy/            # tidy a day (pure rows, gap fill) and lock it; overlay and CLI
     review/          # inbox, overrides, approve
     report/          # day/week totals, Markdown/CSV
     export/          # Tracker trait, project sync, aggregation, outbox; trackers/toggl.rs

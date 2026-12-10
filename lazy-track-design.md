@@ -76,7 +76,7 @@ Make daily time tracking cost almost nothing, and still end each week with accur
 | D17 | No automatic export | User | |
 | D18 | **No LLM, no git, no Waybar in V1** | User | V1 descriptions are the user's notes, editable at the weekly confirm. |
 | D19 | Rules live in the DB; `lazytrack rules edit` round-trips them as TOML in `$EDITOR` | Proposed | One-key rules from the TUI must persist without rewriting a hand-edited file. A topic name the DB does not know is created on apply and listed as `+ topic <name>` in the confirm diff, so a typo is visible before Enter (amended in 0.3.0, issue #7). Leaving the editor unchanged after an error round discards the edit with a non-zero exit and keeps the text in a draft file. |
-| D20 | Approved days are frozen against rule changes | Proposed, from review | A day is approved by locking it (planned key `L`, separate from tidying with `T`; both land with the tidy plan, 0.3.0). A lock is a row in `days` ([`migrations/004_days.sql`](migrations/004_days.sql)): the tidied day, kept forever, and the start of the raw-text retention clock. Days are never locked automatically. Known limitation: frozen means attribution rebuilds only; a topic merge or rename after the lock still changes what `report` shows for that day, and expiry strips raw text the frozen copy never needed. |
+| D20 | Approved days are frozen against rule changes | Built (0.3.0) | A day is approved by locking it (`L`, separate from tidying with `T`, which only previews). A lock is a row in `days` ([`migrations/004_days.sql`](migrations/004_days.sql)): the tidied day ([`tidy::logic::tidy`](src/features/tidy/logic.rs)), kept forever, and the start of the raw-text retention clock. Nothing locks a day by itself, not even an empty one; only the user does (`L`, `lazytrack lock`), and gaps left unfilled stay as they are. Known limitation: frozen means attribution rebuilds only; a topic merge or rename after the lock still changes what `report` shows for that day, and expiry strips raw text the frozen copy never needed. |
 | D21 | One repo, one crate, feature-based modules; name and binary `lazytrack`, optional `lt` alias (ticket 22) | Proposed | Not multi-repo: one binary, one release, one version. See `docs/dev/architecture.md`. |
 | D22 | **Manual tracking comes first:** start/switch/stop a topic and start/stop a break from the TUI with one key | User | The tool is usable before any sensor exists. |
 | D23 | **Agent work while the user is away is tracked** and shown next to breaks | User | Marked `agent_only` so it can be reviewed and excluded. |
@@ -309,14 +309,16 @@ trait Tracker {
 | `Enter` | accept the suggested topic |
 | `a` | assign another topic → offer a rule |
 | `p` | mark private → offer a rule, scrub past |
-| `m` / `c` | merge / cut (split) |
+| `m` / `c` | merge / split |
 | `d` | delete an interval / drop an agent-only block |
 | `n` | note |
 | `A` | approve day / week |
-| `T` / `L` | planned (tidy plan): tidy a day (preview only) / lock it, which approves it and starts the retention clock |
+| `T` / `L` | tidy a day (preview overlay, writes nothing) / lock it, which approves it and starts the retention clock. Today: today or the nudged oldest unlocked day. Week: `h`/`l` select a day, `T` / `L` act on it, `u` undoes a lock |
+| `t` / `b` / `l` | in the tidy overlay, on a gap: fill with a topic / a break / leave it |
+| `d` | in the tidy overlay, on a row marked "agent worked": drop the agent time inside the gap |
 | `x` | export |
 
-**CLI:** `lazytrack`, `lazytrack start [TOPIC]`, `lazytrack stop`, `lazytrack break`, `lazytrack setup`, `lazytrack doctor`, `lazytrack watch`, `lazytrack event <source>`, `lazytrack note`, `lazytrack status`, `lazytrack report [DAY|WEEK]`, `lazytrack reprocess`, `lazytrack rules edit`, `lazytrack topic rename OLD NEW`, `lazytrack topics sync`, `lazytrack export`.
+**CLI:** `lazytrack`, `lazytrack start [TOPIC]`, `lazytrack stop`, `lazytrack break`, `lazytrack setup`, `lazytrack doctor`, `lazytrack watch`, `lazytrack event <source>`, `lazytrack note`, `lazytrack status`, `lazytrack report [DAY|WEEK]`, `lazytrack tidy [DAY|WEEK] [--json]`, `lazytrack lock [DAY|WEEK]`, `lazytrack reprocess`, `lazytrack rules edit`, `lazytrack topic rename OLD NEW`, `lazytrack topics sync`, `lazytrack export`.
 
 First terminal of the day prints one line (`lazytrack: yesterday 7h12 sorted, 2 in inbox`, or a sensor warning). It never opens the TUI.
 
