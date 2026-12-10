@@ -110,6 +110,14 @@ pub fn run(ctx: &mut Ctx) -> Result<(), Box<dyn std::error::Error>> {
 /// that restores the terminal.
 pub fn run_at(ctx: &mut Ctx, start: StartTab) -> Result<(), Box<dyn std::error::Error>> {
     let result = event_loop(ctx, start);
+    finish(ctx, result)
+}
+
+/// Run the Blocked scrubs the Sort tab deferred, whatever ended the loop.
+fn finish(
+    ctx: &mut Ctx,
+    result: Result<(), Box<dyn std::error::Error>>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let scrubbed = compose::run_pending_scrubs(ctx);
     result?;
     scrubbed?;
@@ -385,15 +393,18 @@ fn lane_effect(ctx: &mut Ctx, effect: agent::view::Effect) -> Result<String, Str
 }
 
 /// One idle tick: ingest when due, reload so CLI changes from other terminals and day
-/// rollover show up, and pick up a finished update check.
+/// rollover show up, and pick up a finished update check. Sort cards (and the Today
+/// banner) are recomputed only after an ingest.
 fn on_idle(ctx: &mut Ctx, app: &mut App, ingest: &mut IngestTimer, dirs: &compose::Dirs) {
     if ingest.due(ctx.clock.now().utc.as_millisecond()) {
         let report = compose::ingest_all(ctx, dirs);
         if let Some(p) = report.problems.into_iter().next() {
             view::update(&mut app.today, Msg::Failed(p));
         }
+        reload(ctx, app);
+    } else {
+        reload_tick(ctx, app);
     }
-    reload(ctx, app);
     if app
         .update_check
         .as_ref()
@@ -423,12 +434,31 @@ fn step(tab: usize, forward: bool) -> usize {
     LIVE_TABS.get(j).copied().unwrap_or(TODAY)
 }
 
-/// Reload the active tab only.
+/// Reload the active tab only, sort cards included: on entering a tab, after an
+/// effect and after an ingest.
 fn reload(ctx: &mut Ctx, app: &mut App) {
     if app.tab == SORT {
         reload_sort(ctx, app);
         return;
     }
+    reload_view(ctx, app);
+    if app.tab == TODAY {
+        // Best effort: a failure hides the banner.
+        let cards = compose::sort_cards(ctx).unwrap_or_default();
+        app.today.to_sort = (cards.len(), cards.iter().map(|c| c.seconds).sum());
+    }
+}
+
+/// Idle-tick reload: Today and Week as before, but the Sort tab and the cached banner
+/// are left alone (cards cost an attribution rebuild).
+fn reload_tick(ctx: &mut Ctx, app: &mut App) {
+    if app.tab != SORT {
+        reload_view(ctx, app);
+    }
+}
+
+/// Today or Week, without sort cards.
+fn reload_view(ctx: &mut Ctx, app: &mut App) {
     if app.tab == WEEK {
         let today = day_of(ctx.clock.now(), ctx.config.day_cutoff);
         let msg = match report::logic::parse_range(Some("week"), today)
@@ -461,9 +491,6 @@ fn reload(ctx: &mut Ctx, app: &mut App) {
         Err(e) => Msg::Failed(e),
     };
     view::update(&mut app.today, msg);
-    // Best effort: a failure hides the banner.
-    let cards = compose::sort_cards(ctx).unwrap_or_default();
-    app.today.to_sort = (cards.len(), cards.iter().map(|c| c.seconds).sum());
 }
 
 fn reload_sort(ctx: &mut Ctx, app: &mut App) {
@@ -484,6 +511,7 @@ fn reload_sort(ctx: &mut Ctx, app: &mut App) {
             Ok(blocked_view::Msg::Loaded {
                 entries,
                 hidden: compose::hidden_blocked(ctx)?,
+                offset: ctx.clock.now().offset,
             })
         }) {
             Ok(m) => m,
@@ -864,6 +892,43 @@ fn draw_help(frame: &mut Frame) {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    fn mem_ctx() -> Ctx {
+        Ctx {
+            db: crate::core::db::open_in_memory().unwrap(),
+            clock: Box::new(crate::core::time::FixedClock(at(0))),
+            config: crate::core::config::Config::default(),
+        }
+    }
+
+    #[test]
+    fn idle_tick_keeps_cached_banner_and_cards() {
+        let mut ctx = mem_ctx();
+        let mut app = App::new(TODAY);
+        app.today.to_sort = (99, 1);
+        reload_tick(&mut ctx, &mut app);
+        assert_eq!(app.today.to_sort, (99, 1), "tick does not recompute cards");
+        reload(&mut ctx, &mut app);
+        assert_eq!(app.today.to_sort, (0, 0));
+        let mut app = App::new(SORT);
+        app.sort.cards = vec![review::Card {
+            key: "app:x".to_owned(),
+            label: "x".to_owned(),
+            seconds: 600,
+            days: 1,
+        }];
+        reload_tick(&mut ctx, &mut app);
+        assert_eq!(app.sort.cards.len(), 1, "tick leaves Sort alone");
+    }
+
+    #[test]
+    fn quitting_runs_pending_scrubs_even_on_error() {
+        let mut ctx = mem_ctx();
+        compose::answer(&mut ctx, None, "app:zzapp", review::Answer::Blocked).unwrap();
+        let r = finish(&mut ctx, Err("loop failed".into()));
+        assert!(r.is_err());
+        assert_eq!(review::service::pending_scrubs(ctx.db.conn()).unwrap(), 0);
+    }
 
     #[test]
     fn leaving_sort_tab_runs_pending_scrubs() {

@@ -36,6 +36,8 @@ pub enum Mode {
     Cards,
     /// Topic picker for a Work answer.
     Picker {
+        /// The card the picker opened on; reloads may reorder the cards.
+        key: String,
         input: String,
         selected: usize,
         fallback: bool,
@@ -188,6 +190,7 @@ fn on_card(state: &mut State, key: KeyEvent) -> Effect {
     let k = card.key.clone();
     state.message = None;
     let work = |fallback| Mode::Picker {
+        key: k.clone(),
         input: String::new(),
         selected: 0,
         fallback,
@@ -210,6 +213,7 @@ fn on_card(state: &mut State, key: KeyEvent) -> Effect {
 
 fn on_picker(state: &mut State, key: KeyEvent) -> Effect {
     let Mode::Picker {
+        key: k,
         input,
         selected,
         fallback,
@@ -231,12 +235,7 @@ fn on_picker(state: &mut State, key: KeyEvent) -> Effect {
             *selected = 0;
         }
         KeyCode::Enter => {
-            let (input, selected) = (input.clone(), *selected);
-            let Some(card) = state.cards.first() else {
-                state.mode = Mode::Cards;
-                return Effect::None;
-            };
-            let k = card.key.clone();
+            let (k, input, selected) = (k.clone(), input.clone(), *selected);
             let rows = picker_rows(state, &input);
             let pick = rows.get(selected.min(rows.len().saturating_sub(1)));
             return match pick {
@@ -295,6 +294,7 @@ pub fn draw(state: &State, frame: &mut Frame, area: Rect) {
     }
     if let Mode::Picker {
         input,
+        key: _,
         selected,
         fallback,
     } = &state.mode
@@ -421,6 +421,32 @@ mod tests {
                 fallback: false
             }
         );
+    }
+
+    #[test]
+    fn picker_answers_card_it_opened_on() {
+        let mut s = loaded();
+        update(&mut s, ch('w'));
+        let mut cards = s.cards.clone();
+        cards.insert(
+            0,
+            Card {
+                key: "app:other".to_owned(),
+                label: "other".to_owned(),
+                seconds: 9000,
+                days: 1,
+            },
+        );
+        let (topics, recent) = (s.topics.clone(), s.recent.clone());
+        update(
+            &mut s,
+            Msg::Loaded {
+                cards,
+                topics,
+                recent,
+            },
+        );
+        assert_eq!(update(&mut s, key(KeyCode::Enter)), work(false));
     }
 
     #[test]

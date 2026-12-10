@@ -20,7 +20,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("Esc", "back"),
 ];
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct State {
     pub entries: Vec<BlockedEntry>,
     /// Loaded with the list but shown only after Enter on the `N hidden` line.
@@ -31,6 +31,22 @@ pub struct State {
     /// Inline pattern edit of the selected entry.
     pub edit: Option<(i64, TextInput)>,
     pub message: Option<String>,
+    /// Local offset for the created dates.
+    pub offset: jiff::tz::Offset,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            hidden: Vec::new(),
+            open: false,
+            selected: 0,
+            edit: None,
+            message: None,
+            offset: jiff::tz::Offset::UTC,
+        }
+    }
 }
 
 pub enum Msg {
@@ -38,6 +54,7 @@ pub enum Msg {
     Loaded {
         entries: Vec<BlockedEntry>,
         hidden: Vec<BlockedEntry>,
+        offset: jiff::tz::Offset,
     },
     Done(String),
     Failed(String),
@@ -84,7 +101,12 @@ impl State {
 pub fn update(state: &mut State, msg: Msg) -> Effect {
     match msg {
         Msg::Key(key) => on_key(state, key),
-        Msg::Loaded { entries, hidden } => {
+        Msg::Loaded {
+            entries,
+            hidden,
+            offset,
+        } => {
+            state.offset = offset;
             state.entries = entries;
             state.hidden = hidden;
             if state.hidden.is_empty() {
@@ -160,18 +182,20 @@ fn on_key(state: &mut State, key: KeyEvent) -> Effect {
     }
 }
 
-/// Creation date (UTC) as `YYYY-MM-DD`.
-fn created(ms: i64) -> String {
-    jiff::Timestamp::from_millisecond(ms)
-        .map_or_else(|_| String::new(), |t| t.strftime("%Y-%m-%d").to_string())
+/// Creation date at the local `offset` as `YYYY-MM-DD`.
+fn created(ms: i64, offset: jiff::tz::Offset) -> String {
+    jiff::Timestamp::from_millisecond(ms).map_or_else(
+        |_| String::new(),
+        |t| offset.to_datetime(t).date().to_string(),
+    )
 }
 
-fn entry_line(e: &BlockedEntry, hidden: bool) -> Line<'static> {
+fn entry_line(e: &BlockedEntry, hidden: bool, offset: jiff::tz::Offset) -> Line<'static> {
     let mark = if hidden { "  (hidden)" } else { "" };
     let text = format!(
         "{}  {}  {} hits{mark}",
         e.pattern,
-        created(e.created_at),
+        created(e.created_at, offset),
         e.hits
     );
     if hidden {
@@ -199,8 +223,8 @@ pub fn draw(state: &State, frame: &mut Frame, area: Rect) {
     let items: Vec<ListItem> = rows
         .iter()
         .map(|r| match r {
-            Row::Entry(e) => ListItem::new(entry_line(e, false)),
-            Row::Hidden(e) => ListItem::new(entry_line(e, true)),
+            Row::Entry(e) => ListItem::new(entry_line(e, false, state.offset)),
+            Row::Hidden(e) => ListItem::new(entry_line(e, true, state.offset)),
             Row::HiddenCount(n) => ListItem::new(Line::styled(
                 format!("{n} hidden"),
                 Style::default().add_modifier(Modifier::DIM),
@@ -256,7 +280,14 @@ mod tests {
 
     fn loaded(entries: Vec<BlockedEntry>, hidden: Vec<BlockedEntry>) -> State {
         let mut s = State::default();
-        update(&mut s, Msg::Loaded { entries, hidden });
+        update(
+            &mut s,
+            Msg::Loaded {
+                entries,
+                hidden,
+                offset: jiff::tz::Offset::UTC,
+            },
+        );
         s
     }
 
@@ -269,6 +300,15 @@ mod tests {
                 Row::HiddenCount(n) => format!("{n} hidden"),
             })
             .collect()
+    }
+
+    #[test]
+    fn created_date_is_local() {
+        // 2026-03-09 23:00 UTC is already the 10th at UTC+2.
+        let ms = 1_773_097_200_000;
+        let plus2 = jiff::tz::Offset::from_hours(2).unwrap();
+        assert_eq!(created(ms, plus2), "2026-03-10");
+        assert_eq!(created(ms, jiff::tz::Offset::UTC), "2026-03-09");
     }
 
     #[test]
@@ -313,6 +353,7 @@ mod tests {
             Msg::Loaded {
                 entries: vec![entry(1, "a"), entry(2, "b")],
                 hidden: vec![],
+                offset: jiff::tz::Offset::UTC,
             },
         );
         assert_eq!(labels(&s), ["a", "b"]);
