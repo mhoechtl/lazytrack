@@ -2,6 +2,7 @@
 pub mod agent;
 pub mod attribution;
 pub mod claude;
+pub mod health;
 pub mod matching;
 pub mod report;
 pub mod retention;

@@ -91,6 +91,9 @@ pub enum Command {
         #[command(subcommand)]
         what: SetupWhat,
     },
+    /// Check that tracking is healthy: sensors alive, redaction working, nothing piling
+    /// up. One line per check; exit 1 when any check fails. Prints counts and states only.
+    Doctor,
     /// Update to the latest release. Replaces the binary only if install.sh put it
     /// in ~/.local/bin; for a cargo or package install, prints the command to run.
     Update,

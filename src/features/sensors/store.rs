@@ -268,6 +268,18 @@ pub fn redact_id(conn: &Connection, id: i64, rule: i64) -> Result<()> {
     Ok(())
 }
 
+/// `(rows stored under fail-closed rule 0, all rows)` of `window` events of `sensor`
+/// at or after `since_ms`. Counts only.
+pub fn fail_closed_share(conn: &Connection, sensor: &str, since_ms: i64) -> Result<(u64, u64)> {
+    let (rule0, total): (i64, i64) = conn.query_row(
+        "SELECT COALESCE(SUM(redact_rule_id = 0), 0), COUNT(*) FROM events
+         WHERE source = ?1 AND kind = 'window' AND ts >= ?2",
+        params![format!("sensor:{sensor}"), since_ms],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok((to_u64(rule0), to_u64(total)))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -296,5 +308,34 @@ mod tests {
             .query_row("SELECT duration_ms FROM events", [], |r| r.get(0))
             .unwrap();
         assert_eq!(d, 5);
+    }
+
+    #[test]
+    fn fail_closed_share_counts_rule_zero_windows_since() {
+        let db = db::open_in_memory().unwrap();
+        let c = db.conn();
+        for (i, (ts, rule)) in [(10, Some(0)), (20, Some(0)), (30, None), (5, Some(0))]
+            .into_iter()
+            .enumerate()
+        {
+            let ext = format!("a-{i}");
+            insert(
+                c,
+                &NewRow {
+                    source: "sensor:x",
+                    ext_id: &ext,
+                    kind: "window",
+                    ts,
+                    off: 0,
+                    duration_ms: None,
+                    boot: "b",
+                    data_json: "{}",
+                    redact_rule: rule,
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(fail_closed_share(c, "x", 10).unwrap(), (2, 3));
+        assert_eq!(fail_closed_share(c, "y", 0).unwrap(), (0, 0));
     }
 }

@@ -8,6 +8,11 @@ use super::store;
 use crate::core::error::Result;
 use crate::core::time::{Cutoff, Day, Instant};
 
+/// Days that have allocations (tracked time), oldest first.
+pub fn allocation_days(conn: &Connection) -> Result<Vec<Day>> {
+    store::allocation_days(conn)
+}
+
 /// Recompute `days` from `input` and replace their rows in one transaction.
 /// Days for which `is_approved` is true are left untouched.
 pub fn rebuild(

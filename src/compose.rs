@@ -12,6 +12,7 @@ use crate::core::error::Result;
 use crate::core::time::{Cutoff, Day, Instant, day_of};
 use crate::features::agent::{self, Assignment, Rules, SessionFacts};
 use crate::features::claude;
+use crate::features::health::{self, Check, Level, logic as hl};
 use crate::features::matching::{self, Matcher, Subject, WindowSubject};
 use crate::features::sensors::{self, WindowFacts};
 use crate::features::spool::{self, SpoolLine};
@@ -696,6 +697,171 @@ pub fn expire_due(ctx: &mut Ctx, sensors: Option<&Path>) -> retention::Result<us
         retention::prune_sensor_files(ctx.db.conn(), root, sensorlog::utc_date(now.utc), cutoff)?;
     }
     Ok(due.len())
+}
+
+/// Oldest unlocked work day with tracked time, and how many such days there are: days
+/// with allocations that are not locked, today and off days excluded. For the nudge.
+pub fn oldest_unlocked(ctx: &Ctx) -> Result<Option<(Day, usize)>> {
+    let today = day_of(ctx.clock.now(), ctx.config.day_cutoff);
+    let mut days = Vec::new();
+    for d in attribution::service::allocation_days(ctx.db.conn())? {
+        let off = ctx.config.off_days.contains(&d.0.weekday());
+        if d != today && !off && !retention::is_locked(ctx.db.conn(), d).map_err(retention_err)? {
+            days.push(d);
+        }
+    }
+    Ok(days.first().map(|&d| (d, days.len())))
+}
+
+fn retention_err(e: retention::Error) -> crate::core::error::Error {
+    match e {
+        retention::Error::Core(c) => c,
+        other @ retention::Error::Locked => {
+            crate::core::error::Error::Io(std::io::Error::other(other.to_string()))
+        }
+    }
+}
+
+/// A check whose input could not be read fails with a fixed text, never the error.
+fn or_fail<T>(
+    name: &str,
+    r: std::result::Result<T, impl Sized>,
+    f: impl FnOnce(T) -> Check,
+) -> Check {
+    match r {
+        Ok(v) => f(v),
+        Err(_) => Check {
+            name: name.to_owned(),
+            level: Level::Fail,
+            state: "could not be read".to_owned(),
+        },
+    }
+}
+
+fn skip(name: &str, state: &str) -> Check {
+    Check {
+        name: name.to_owned(),
+        level: Level::Skip,
+        state: state.to_owned(),
+    }
+}
+
+/// Every health check for `lazytrack doctor`, from the inputs under `dirs`, the database
+/// and `<home>/.claude`. Counts, ages and states only: no title, path or prompt reaches a
+/// check. The `calendar` check is plan 05's.
+#[must_use]
+pub fn health(ctx: &Ctx, dirs: &Dirs, home: &Path) -> Vec<Check> {
+    let conn = ctx.db.conn();
+    let now = ctx.clock.now();
+    let now_ms = now.utc.as_millisecond();
+    let today_utc = sensorlog::utc_date(now.utc);
+    let mut out = Vec::new();
+    let backlog = dirs
+        .sensors
+        .as_deref()
+        .map(|root| sensors::backlog(conn, root));
+    let mut oldest_unread: Option<i64> = None;
+    for &name in SENSORS {
+        let dir = dirs.sensors.as_deref().map(|r| r.join(name));
+        let Some(dir) = dir.filter(|d| d.is_dir()) else {
+            out.push(skip(&format!("sensor {name}"), "not installed"));
+            continue;
+        };
+        let files = sensorlog::list_day_files(&dir).unwrap_or_default();
+        let last = files
+            .last()
+            .and_then(|f| sensorlog::last_ts(&f.path).ok().flatten());
+        let unsupported =
+            matches!(&backlog, Some(Ok(b)) if b.iter().any(|b| b.sensor == name && b.unsupported));
+        out.push(hl::with_unsupported(
+            hl::sensor_check(name, last, now_ms),
+            unsupported,
+        ));
+        let since = now_ms - 24 * 3_600_000;
+        out.push(or_fail(
+            &format!("redaction {name}"),
+            sensors::fail_closed_share(conn, name, since),
+            |(r0, total)| hl::redaction_check(name, r0, total),
+        ));
+        for f in &files {
+            let read = sensors::ingested_len(conn, name, &f.name).ok().flatten();
+            if read.is_none_or(|n| n < f.len) {
+                let age = hl::days_between(f.date, today_utc);
+                oldest_unread = Some(oldest_unread.map_or(age, |o| o.max(age)));
+            }
+        }
+    }
+    if dirs.sensors.as_deref().is_some_and(Path::is_dir) {
+        out.push(hl::cap_check(oldest_unread, ctx.config.raw_retention_days));
+    }
+    let unread = match backlog {
+        Some(Ok(b)) => Ok(b.iter().map(|b| b.unread_bytes).sum()),
+        Some(Err(e)) => Err(e),
+        None => Ok(0),
+    };
+    let spool = dirs
+        .spool
+        .as_deref()
+        .map_or(Ok(0), |d| spool::service::pending(conn, d));
+    out.push(or_fail(
+        "backlog",
+        unread.and_then(|u| Ok((u, spool?))),
+        |(u, n)| hl::backlog_check(u, n),
+    ));
+    out.push(database_check(ctx));
+    out.push(hl::deny_check(
+        health::service::claude_settings(home).as_deref(),
+        &data_dir(ctx, dirs),
+        home,
+    ));
+    let due = retention::due_days(
+        conn,
+        retention::retention_cutoff(now, ctx.config.raw_retention_days),
+    );
+    out.push(or_fail("retention", due, |d| hl::retention_check(d.len())));
+    let today = day_of(now, ctx.config.day_cutoff);
+    out.push(or_fail("unlocked", oldest_unlocked(ctx), |o| {
+        hl::unlocked_check(o, today)
+    }));
+    out
+}
+
+/// The lazytrack data dir: the parent of the sensors dir, else of the database file.
+fn data_dir(ctx: &Ctx, dirs: &Dirs) -> PathBuf {
+    let from_db = || {
+        ctx.db
+            .conn()
+            .path()
+            .and_then(|p| Path::new(p).parent())
+            .map(Path::to_path_buf)
+    };
+    dirs.sensors
+        .as_deref()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .or_else(from_db)
+        .unwrap_or_default()
+}
+
+fn database_check(ctx: &Ctx) -> Check {
+    let conn = ctx.db.conn();
+    let Some(path) = conn.path().filter(|p| !p.is_empty()) else {
+        return skip("database", "in memory");
+    };
+    let expected = db::MIGRATIONS.last().map_or(0, |m| m.version);
+    let mode = health::service::file_mode(Path::new(path));
+    or_fail(
+        "database",
+        health::service::db_facts(conn),
+        |(journal, version)| match mode {
+            Some(m) => hl::db_check(m, &journal, version, expected),
+            None => Check {
+                name: "database".to_owned(),
+                level: Level::Fail,
+                state: "file not readable".to_owned(),
+            },
+        },
+    )
 }
 
 /// Today and yesterday: the days a fresh ingest can touch.
@@ -2773,5 +2939,92 @@ mod tests {
         drop(reader);
         drop(ctx);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn alloc(c: &Connection, day: &str) {
+        c.execute(
+            "INSERT INTO allocations(day, slice_start_ts, slice_end_ts, utc_offset, topic_id, \
+             share_s, agent_only, evidence) VALUES (?1, 0, 1, 0, NULL, 60, 0, 'timer')",
+            [day],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn oldest_unlocked_skips_today_off_days_and_locked() {
+        let ctx = ctx_at(T);
+        let c = ctx.db.conn();
+        assert_eq!(oldest_unlocked(&ctx).unwrap(), None);
+        // T is Tuesday 2026-03-10; 03-07 is a Saturday.
+        for d in [
+            "2026-03-10",
+            "2026-03-07",
+            "2026-03-04",
+            "2026-03-03",
+            "2026-03-05",
+        ] {
+            alloc(c, d);
+        }
+        lock_day(c, Day("2026-03-04".parse().unwrap()), T);
+        let (day, n) = oldest_unlocked(&ctx).unwrap().unwrap();
+        assert_eq!((day.0.to_string(), n), ("2026-03-03".to_owned(), 2));
+    }
+
+    #[test]
+    fn doctor_output_has_no_title() {
+        let root = std::env::temp_dir().join(format!("lt-health-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let sensors_root = root.join("lazytrack").join("sensors");
+        let dir = sensors_root.join("hyprland");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut facts = serde_json::Map::new();
+        facts.insert("app".into(), "term".into());
+        facts.insert("title".into(), "secret".into());
+        let line = sensorlog::Line {
+            v: 1,
+            id: "id-1".to_owned(),
+            ts_ms: T - 60_000,
+            off_s: 0,
+            shape: sensorlog::Shape::State,
+            stream: "window".to_owned(),
+            dur_ms: None,
+            data: facts,
+            boot: "b".to_owned(),
+            redact_rule: Some(0),
+        };
+        let date = sensorlog::utc_date(at(T).utc);
+        std::fs::write(
+            dir.join(sensorlog::day_file_name(date)),
+            sensorlog::encode(&line),
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join(".claude")).unwrap();
+        let mut ctx = ctx_at(T);
+        sensors::ingest(
+            ctx.db.conn_mut(),
+            &sensors_root,
+            SENSORS,
+            at(T).utc,
+            &|_| None,
+        )
+        .unwrap();
+        let dirs = Dirs {
+            spool: None,
+            sensors: Some(sensors_root),
+        };
+        let checks = health(&ctx, &dirs, &root);
+        let text: String = checks
+            .iter()
+            .map(|c| format!("{} {}", c.name, c.state))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!text.contains("secret"), "{text}");
+        assert!(!text.contains(root.to_str().unwrap()), "{text}");
+        let by = |n: &str| checks.iter().find(|c| c.name == n).unwrap().level;
+        assert_eq!(by("sensor hyprland"), Level::Ok);
+        assert_eq!(by("backlog"), Level::Ok);
+        assert_eq!(by("claude deny"), Level::Warn);
+        assert_eq!(by("unlocked"), Level::Ok);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

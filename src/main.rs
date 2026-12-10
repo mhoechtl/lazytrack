@@ -7,7 +7,9 @@ use lazytrack::core::config;
 use lazytrack::core::ctx::Ctx;
 use lazytrack::core::db;
 use lazytrack::core::time::SystemClock;
-use lazytrack::features::{claude, matching, report, review, setup, spool, tracking, update};
+use lazytrack::features::{
+    claude, health, matching, report, review, setup, spool, tracking, update,
+};
 
 fn main() -> std::process::ExitCode {
     let cli = Cli::parse();
@@ -18,7 +20,8 @@ fn main() -> std::process::ExitCode {
         return lazytrack::watch::cmd::watch(watch_keep_days());
     }
     match run(cli) {
-        Ok(()) => std::process::ExitCode::SUCCESS,
+        Ok(false) => std::process::ExitCode::SUCCESS,
+        Ok(true) => std::process::ExitCode::FAILURE,
         Err(e) => {
             // One line, prefixed once; e.g. a refused pre-release database.
             eprintln!("lazytrack: {e}");
@@ -74,15 +77,17 @@ fn status(ctx: &Ctx, unknown_spool: usize) -> Result<(), Box<dyn std::error::Err
     Ok(())
 }
 
-fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
+/// `Ok(true)` when the command ran but asks for exit code 1 (`doctor` found a failure).
+fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
     // Hooks call this; it must not depend on config, and only reads the DB.
     if let Some(Command::Event { source, .. }) = &cli.command {
         event(cli.db.as_deref(), source);
-        return Ok(());
+        return Ok(false);
     }
     // Needs no config or database; a broken database must not block the fix.
     if let Some(Command::Update) = &cli.command {
-        return Ok(update::cmd::update()?);
+        update::cmd::update()?;
+        return Ok(false);
     }
     // Read-only: a missing config file yields defaults and creates nothing.
     let config = config::load(&config::default_path()?)?;
@@ -93,13 +98,19 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     };
     let home = rules::home();
     let dirs = rules::Dirs::from_env();
+    // Before ingest, so the backlog and heartbeat it shows are what is really waiting.
+    if let Some(Command::Doctor) = &cli.command {
+        let checks = rules::health(&ctx, &dirs, std::path::Path::new(&home));
+        return Ok(health::cmd::doctor(&checks));
+    }
     let report = rules::startup(&mut ctx, &dirs);
     for p in &report.problems {
         eprintln!("lazytrack: {p}");
     }
     let unknown_spool = report.unknown_spool;
     let Some(command) = cli.command else {
-        return lazytrack::tui::run(&mut ctx);
+        lazytrack::tui::run(&mut ctx)?;
+        return Ok(false);
     };
     update_notice(&ctx, &command);
     match command {
@@ -133,7 +144,10 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 tracking::cmd::hint(true, &t);
             }
         }
-        Command::Sort => return lazytrack::tui::run_at(&mut ctx, lazytrack::tui::StartTab::Sort),
+        Command::Sort => {
+            lazytrack::tui::run_at(&mut ctx, lazytrack::tui::StartTab::Sort)?;
+            return Ok(false);
+        }
         Command::Blocked => {
             // The user's own patterns; hidden entries never print.
             for e in rules::blocked(&ctx)?.0 {
@@ -164,7 +178,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Command::Setup {
             what: SetupWhat::Watcher { remove },
         } => setup::cmd::watcher(remove)?,
-        Command::Event { .. } | Command::Update | Command::Watch => {}
+        Command::Event { .. } | Command::Update | Command::Watch | Command::Doctor => {}
     }
-    Ok(())
+    Ok(false)
 }

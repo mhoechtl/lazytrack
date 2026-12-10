@@ -54,6 +54,18 @@ pub fn replace_day(
     Ok(())
 }
 
+/// Every day that has cached allocations, oldest first. Unparsable text is skipped.
+pub fn allocation_days(conn: &Connection) -> Result<Vec<Day>> {
+    let mut st = conn.prepare("SELECT DISTINCT day FROM allocations ORDER BY day")?;
+    let texts = st
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(texts
+        .iter()
+        .filter_map(|t| t.parse().ok().map(Day))
+        .collect())
+}
+
 /// Point every cached allocation and block of topic `from` at `to`, keeping the rows.
 pub fn move_topic(conn: &Connection, from: i64, to: i64) -> Result<()> {
     conn.execute(
