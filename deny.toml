@@ -1,0 +1,22 @@
+# cargo-deny policy, run in CI by `mise run deny`. Rationale: docs/dev/dependencies.md.
+
+[graph]
+all-features = false
+
+[advisories]
+# Every advisory fails; unmaintained only for crates we depend on directly.
+unmaintained = "workspace"
+yanked = "deny"
+
+[licenses]
+confidence-threshold = 0.9
+allow = ["MIT", "Apache-2.0", "Zlib", "Unicode-3.0"]
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
