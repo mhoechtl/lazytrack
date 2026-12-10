@@ -363,9 +363,9 @@ const HEADER: &str = "\
 # lazytrack rules. Save to apply, quit without saving to cancel.
 #
 # [[rule]]
-# kind = \"cwd\"          # cwd | git_remote | title_regex | app | app_title | domain | workspace
+# kind = \"cwd\"          # cwd | git_remote | title_regex | app | app_title | domain | workspace | calendar_title
 # pattern = \"~/code/acme-*\"
-# topic = \"Acme\"        # an existing topic name; optional
+# topic = \"Acme\"        # a topic name, created when new; optional
 # redact = true         # keep duration, drop title and directory
 # non_work = true       # never exported
 # note_regex = \"(\\d+)\"  # branch note: first group or match; default a ticket key

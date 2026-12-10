@@ -162,7 +162,11 @@ pub fn deny_check(settings_json: Option<&str>, data_dir: &Path, home: &Path) -> 
             })
         });
     if covered {
-        check(name, Level::Ok, "data dir is denied")
+        check(
+            name,
+            Level::Ok,
+            "data dir denied to Claude file reads (best effort, see docs/privacy.md)",
+        )
     } else {
         check(
             name,
