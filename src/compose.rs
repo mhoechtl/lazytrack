@@ -673,6 +673,40 @@ fn expire_day(
     Ok((sensors, events, sessions, turns))
 }
 
+/// Run `step` for each of `days` in its own transaction. Whatever happens, once any day
+/// committed `checkpoint` runs, so a later day's failure does not leave the committed
+/// days' text in the `-wal` file; the step's error wins over the checkpoint's.
+fn expire_days(
+    conn: &mut Connection,
+    days: &[Day],
+    step: &mut dyn FnMut(&Connection, Day) -> retention::Result<()>,
+    checkpoint: &dyn Fn(&Connection) -> retention::Result<bool>,
+) -> retention::Result<()> {
+    let mut committed = false;
+    let mut result = Ok(());
+    for &day in days {
+        let one = conn.transaction().map_err(Into::into).and_then(|tx| {
+            step(&tx, day)?;
+            tx.commit()?;
+            Ok(())
+        });
+        match one {
+            Ok(()) => committed = true,
+            Err(e) => {
+                result = Err(e);
+                break;
+            }
+        }
+    }
+    if committed {
+        let cp = checkpoint(conn);
+        if result.is_ok() {
+            cp?;
+        }
+    }
+    result
+}
+
 /// Expire the raw text of every locked day whose lock is older than
 /// `raw_retention_days`, one transaction per day, then checkpoint the WAL so the text
 /// leaves the `-wal` file too. Returns how many days expired. Unlocked days never expire.
@@ -683,14 +717,12 @@ fn expire_locked(ctx: &mut Ctx) -> retention::Result<usize> {
         ctx.db.conn(),
         retention::retention_cutoff(now, ctx.config.raw_retention_days),
     )?;
-    for &day in &due {
-        let tx = ctx.db.conn_mut().transaction()?;
-        expire_day(&tx, day, cutoff, now.utc)?;
-        tx.commit()?;
-    }
-    if !due.is_empty() {
-        retention::checkpoint(ctx.db.conn())?;
-    }
+    expire_days(
+        ctx.db.conn_mut(),
+        &due,
+        &mut |tx, day| expire_day(tx, day, cutoff, now.utc).map(drop),
+        &retention::checkpoint,
+    )?;
     Ok(due.len())
 }
 
@@ -2955,6 +2987,46 @@ mod tests {
             2
         );
         assert_eq!(expire_due(&mut ctx, None).unwrap(), 0, "nothing left due");
+    }
+
+    #[test]
+    fn partial_expiry_failure_still_checkpoints_committed_days() {
+        let mut ctx = ctx_at(T);
+        let cut = ctx.config.day_cutoff;
+        let d0 = day_of(at(T - 5 * DAY), cut);
+        let d1 = day_of(at(T - 4 * DAY), cut);
+        let mut ran = Vec::new();
+        let ck = std::cell::Cell::new(0);
+        let r = expire_days(
+            ctx.db.conn_mut(),
+            &[d0, d1],
+            &mut |_, d| {
+                ran.push(d);
+                if d == d1 {
+                    Err(retention::Error::Locked)
+                } else {
+                    Ok(())
+                }
+            },
+            &|_| {
+                ck.set(ck.get() + 1);
+                Ok(true)
+            },
+        );
+        assert!(r.is_err());
+        assert_eq!(ran, vec![d0, d1]);
+        assert_eq!(ck.get(), 1, "checkpoint ran after the failure");
+        let none = expire_days(
+            ctx.db.conn_mut(),
+            &[d0],
+            &mut |_, _| Err(retention::Error::Locked),
+            &|_| {
+                ck.set(ck.get() + 1);
+                Ok(true)
+            },
+        );
+        assert!(none.is_err());
+        assert_eq!(ck.get(), 1, "nothing committed: no checkpoint");
     }
 
     /// A sensor day file of one window line at `ts`, ingested into `ctx`.
