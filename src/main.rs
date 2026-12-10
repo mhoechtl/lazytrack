@@ -1,16 +1,22 @@
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
 use clap::Parser;
-use lazytrack::cli::{Cli, Command, FormatArg, RulesCommand, TopicCommand};
+use lazytrack::cli::{Cli, Command, FormatArg, RulesCommand, SetupWhat, TopicCommand};
 use lazytrack::compose as rules;
 use lazytrack::core::config;
 use lazytrack::core::ctx::Ctx;
 use lazytrack::core::db;
 use lazytrack::core::time::SystemClock;
-use lazytrack::features::{claude, matching, report, review, spool, tracking, update};
+use lazytrack::features::{claude, matching, report, review, setup, spool, tracking, update};
 
 fn main() -> std::process::ExitCode {
-    match run() {
+    let cli = Cli::parse();
+    // The sensor never opens the database or reads the config: a broken one of either
+    // must not stop recording. It prints its own lines and picks its exit code.
+    if let Some(Command::Watch) = &cli.command {
+        return lazytrack::watch::cmd::watch();
+    }
+    match run(cli) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
             // One line, prefixed once; e.g. a refused pre-release database.
@@ -56,8 +62,7 @@ fn status(ctx: &Ctx, unknown_spool: usize) -> Result<(), Box<dyn std::error::Err
     Ok(())
 }
 
-fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let cli = Cli::parse();
+fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     // Hooks call this; it must not depend on config, and only reads the DB.
     if let Some(Command::Event { source, .. }) = &cli.command {
         event(cli.db.as_deref(), source);
@@ -155,7 +160,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Command::Topic {
             command: TopicCommand::Rename { old, new },
         } => tracking::cmd::rename(&mut ctx, &old, &new, &rules::merge_topic)?,
-        Command::Event { .. } | Command::Update => {}
+        Command::Setup {
+            what: SetupWhat::Watcher { remove },
+        } => setup::cmd::watcher(remove)?,
+        Command::Event { .. } | Command::Update | Command::Watch => {}
     }
     Ok(())
 }

@@ -67,6 +67,14 @@ pub enum Command {
         #[command(subcommand)]
         command: TopicCommand,
     },
+    /// Record window focus, idle and suspend on Hyprland. Runs in the background as a
+    /// systemd user unit (`lazytrack setup watcher`); writes no database.
+    Watch,
+    /// One-time installation steps.
+    Setup {
+        #[command(subcommand)]
+        what: SetupWhat,
+    },
     /// Update to the latest release. Replaces the binary only if install.sh put it
     /// in ~/.local/bin; for a cargo or package install, prints the command to run.
     Update,
@@ -85,6 +93,16 @@ pub enum Command {
 pub enum RulesCommand {
     /// Edit all rules as TOML in `$EDITOR`; shows the changes before saving.
     Edit,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SetupWhat {
+    /// Install, enable and start the systemd user unit that runs `lazytrack watch`.
+    Watcher {
+        /// Stop, disable and delete the unit instead.
+        #[arg(long)]
+        remove: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]

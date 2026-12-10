@@ -24,8 +24,8 @@ Planned for V1. Versions are pinned when each is first added; a crate is not add
 | `clap` (derive) | CLI | ~15 subcommands with help; hand-rolled parsing would be more code than logic |
 | `ratatui`, `crossterm` | `tui` | terminal UI |
 | `regex` | `matching` | `title_regex` rules; also backs cwd globs |
-| `wayland-client`, `wayland-protocols` | `watch` (planned) | idle and lock protocols |
-| `signal-hook` | `watch` (planned) | SIGTERM for clean shutdown; std cannot handle signals |
+| `wayland-client`, `wayland-protocols` | `watch` | input idle (`ext_idle_notifier_v1`, in `wayland-protocols`' `staging` feature); `wayland-client` without default features is the pure-Rust backend, so the static musl build needs no libwayland |
+| `signal-hook` | `watch` | SIGTERM for clean shutdown; std cannot handle signals |
 | `ureq` | `export` (planned) | blocking HTTPS for the tracker API; no async runtime needed |
 | `proptest` (dev only) | `attribution` | property tests for the split |
 
