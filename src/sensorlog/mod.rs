@@ -5,5 +5,10 @@
 //! (`tests/boundaries.rs`), so a sensor can be built from it alone.
 
 mod error;
+mod line;
 
 pub use error::{Error, Result};
+pub use line::{Line, Parsed, Shape, TITLE_MAX_BYTES, encode, parse};
+
+/// Contract version this build writes and reads.
+pub const CONTRACT: u32 = 1;
