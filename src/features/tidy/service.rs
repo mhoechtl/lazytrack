@@ -25,8 +25,12 @@ fn day_of_row(ctx: &Ctx, row: &Row) -> Day {
     day_of(row.start, ctx.config.day_cutoff)
 }
 
-/// Put a topic or a break over a gap row: one undo batch. A locked day is refused.
+/// Put a topic or a break over a gap row: one undo batch. Any other row kind writes
+/// nothing. A locked day is refused.
 pub fn fill_gap(ctx: &mut Ctx, gap: &Row, with: Slot) -> Result<(), Error> {
+    if gap.kind != RowKind::Gap {
+        return Ok(());
+    }
     if retention::is_locked(ctx.db.conn(), day_of_row(ctx, gap))? {
         return Err(Error::Locked);
     }

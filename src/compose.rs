@@ -3505,6 +3505,20 @@ mod tidy_tests {
     }
 
     #[test]
+    fn fill_gap_ignores_non_gap_rows() {
+        let mut ctx = ctx_at(T);
+        timer(&mut ctx, "a", 0, 30, T + 3 * DAY);
+        let t = tidy::service::preview(&mut ctx, day(), &gather).unwrap();
+        let row = t.rows.iter().find(|r| r.kind != RowKind::Gap).unwrap();
+        assert!(matches!(row.kind, RowKind::Topic { .. }));
+        let b = tracking::service::ensure_topic(&mut ctx, "b").unwrap();
+        tidy::service::fill_gap(&mut ctx, row, Slot::Topic(b.id)).unwrap();
+        let t = tidy::service::preview(&mut ctx, day(), &gather).unwrap();
+        assert_eq!(t.topics.len(), 1);
+        assert_eq!(t.topics[0].exact_seconds, 30 * 60);
+    }
+
+    #[test]
     fn lock_empty_day() {
         let mut ctx = ctx_at(T + 3 * DAY);
         let (t, _) = tidy::service::lock(&mut ctx, day(), &gather).unwrap();

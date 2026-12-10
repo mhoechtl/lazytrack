@@ -858,33 +858,36 @@ mod tests {
             let permille: u32 = d.topics.iter().map(|t| u32::from(t.permille)).sum();
             assert_eq!(permille, if total > 0 { 1000 } else { 0 }, "case {case}");
             // (c) sorted; no two non-AgentOnly rows overlap and no two AgentOnly rows
-            // overlap. One exception is unavoidable: a cap merge (spec step 3) spans the
-            // gap between two rows of a topic, so it covers other topics' rows in that
-            // gap, and two capped topics can interleave. So only Topic rows of different
-            // topics may overlap, and only when one of them hit the cap.
+            // overlap. Rows of one topic never overlap. One exception is unavoidable: a
+            // cap merge (spec step 3) spans the gap between two rows of a topic, so it
+            // covers other topics' rows in that gap, and two merged topics can
+            // interleave. So only Topic rows of different topics may overlap, and only
+            // when one of them was actually cap-merged.
             assert!(
                 d.rows.windows(2).all(|w| w[0].start.utc <= w[1].start.utc),
                 "case {case}"
             );
             let agent = |r: &Row| matches!(r.kind, RowKind::AgentOnly { .. });
             let topic = |r: &Row| matches!(r.kind, RowKind::Topic { .. });
-            let at_cap = |r: &Row| {
-                d.rows
-                    .iter()
-                    .filter(|x| topic(x) && topic_of(x) == topic_of(r))
-                    .count()
-                    >= MAX_ROWS_PER_TOPIC
+            let uncapped = foreground_rows(&inp, &|_| UserText::topic("t"));
+            let merged = |r: &Row| {
+                let count = |rows: &[Row]| {
+                    rows.iter()
+                        .filter(|x| topic(x) && topic_of(x) == topic_of(r))
+                        .count()
+                };
+                count(&uncapped) > count(&d.rows)
             };
             for (x, a) in d.rows.iter().enumerate() {
                 for b in &d.rows[x + 1..] {
                     if agent(a) != agent(b) || !overlap(a, b) {
                         continue;
                     }
-                    let capped = topic(a)
+                    let exempt = topic(a)
                         && topic(b)
                         && topic_of(a) != topic_of(b)
-                        && (at_cap(a) || at_cap(b));
-                    assert!(capped, "case {case}: {a:?} / {b:?}");
+                        && (merged(a) || merged(b));
+                    assert!(exempt, "case {case}: {a:?} / {b:?}");
                 }
             }
             // (d) per topic with rows, row seconds sum to the topic's seconds.
