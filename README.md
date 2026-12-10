@@ -18,7 +18,7 @@ Design: [lazy-track-design.md](lazy-track-design.md)
 
 ## Status
 
-Early development, version 0.x. The manual timer, breaks, notes, reports, the TUI and the Claude Code hook work. Directory rules for Claude sessions work. The window watcher and Toggl sync are not built yet.
+Early development, version 0.x. The manual timer, breaks, notes, reports, the TUI and the Claude Code hook work. Directory rules for Claude sessions work. The window watcher records focus, idle and suspend (`lazytrack setup watcher` on Hyprland); sorting that time into topics and Toggl sync are not built yet.
 
 What is planned next, and how to suggest something: [ROADMAP.md](ROADMAP.md). Bugs and ideas go to [GitHub issues](https://github.com/mhoechtl/lazytrack/issues/new/choose), questions to [Discussions](https://github.com/mhoechtl/lazytrack/discussions).
 

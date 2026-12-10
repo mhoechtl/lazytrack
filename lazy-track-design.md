@@ -62,10 +62,10 @@ Make daily time tracking cost almost nothing, and still end each week with accur
 | D3 | V1 coding-agent integration: Claude Code hooks only | User | |
 | D4 | Native window + idle watcher inside `lazytrack` (`lazytrack watch`) | Proposed; research and review both support it | More code for us (~400–600 lines), nothing for the user to install. M0 compares it against awatcher for one day. |
 | D5 | ActivityWatch is an optional importer only | Proposed | |
-| D6 | **`lazytrack watch` writes SQLite directly. A JSONL spool exists only for short-lived writers** (hooks, notes, third-party sensors) | Proposed, changed by review | v0.2 routed everything through the spool; that could lose data. |
-| D7 | `lazytrack watch` drains the spool every minute; any other `lazytrack` run drains it too | Proposed | No separate timer unit. |
+| D6 | ~~`lazytrack watch` writes SQLite directly.~~ **Superseded (0.3.0):** every long-running sensor, `lazytrack watch` included, writes its own append-only JSONL log under `sensors/<sensor>/` (contract v1, D27); lazytrack ingests it. The spool stays for short-lived writers (Claude hook). | Superseded | A sensor that never opens the DB cannot be blocked by a locked DB or a failed migration, and works standalone. |
+| D7 | ~~`lazytrack watch` drains the spool every minute.~~ **Superseded (0.3.0):** `lazytrack watch` never opens the DB; every `lazytrack` run, and the open TUI every minute, ingests sensor logs and drains the spool (`compose::ingest_all` in [`src/compose.rs`](src/compose.rs)). | Superseded | No separate timer unit. |
 | D8 | Layers: events → allocations/blocks → entries | Proposed | |
-| D9 | **Private rules run inside the sensor, before write.** A new private rule also scrubs matching past events | Proposed | Scrubbing is the one allowed mutation of events. Built in 09: the Claude hook drops a private session's `cwd` and never reads its transcript; the spool drain redacts again (by `cwd`, `git_remote` or title) before the row is written, see `compose::drain_scrub` in [`src/compose.rs`](src/compose.rs). `secure_delete` (see `finish` in [`src/core/db.rs`](src/core/db.rs)) and a WAL checkpoint after a scrub keep old text out of the file. A drained spool file is rotated at once and deleted after a short grace, see `ROTATE_BYTES` in [`src/features/spool/service.rs`](src/features/spool/service.rs). |
+| D9 | **Private rules run inside the sensor, before write.** A new private rule also scrubs matching past events | Proposed | Scrubbing is the one allowed mutation of events. Built in 09: the Claude hook drops a private session's `cwd` and never reads its transcript; the spool drain redacts again (by `cwd`, `git_remote` or title) before the row is written, see `compose::drain_scrub` in [`src/compose.rs`](src/compose.rs). `secure_delete` (see `finish` in [`src/core/db.rs`](src/core/db.rs)) and a WAL checkpoint after a scrub keep old text out of the file. A drained spool file is rotated at once and deleted after a short grace, see `ROTATE_BYTES` in [`src/features/spool/service.rs`](src/features/spool/service.rs). The watcher redacts with `sensors/redact.toml`, exported from the DB's window redact rules (`compose::export_redact`), and fails closed when it cannot use that file; ingest redacts again (`compose::sensor_redact`). |
 | D10 | Two separate flags: `redact` (drop text) and `non_work` (do not export) | Proposed, from review | A client portal can be billable and redacted. |
 | D11 | Matching = rules engine + label-to-rule suggestions, no LLM | User | |
 | D12 | Target tracker: Toggl first, behind a `Tracker` trait | User | |
@@ -83,22 +83,23 @@ Make daily time tracking cost almost nothing, and still end each week with accur
 | D24 | **Titles (window and Claude session) are matching input** and are structurally excluded from anything that leaves the machine | User + proposed | §5.5. |
 | D25 | Toggl export must work on the **Free plan** quota | User | 30 requests/hour reported; the outbox paces itself. |
 | D26 | Build order: TUI with manual tracking → Claude hook → Hyprland watcher → Toggl | User | §11. |
+| D27 | **Sensor log contract v1**: one append-only JSONL file per sensor and UTC write day, line shapes `state`/`span`/`point`/`pulse`, redacted in the sensor, ingested incrementally by offset and upserted by line id | User (0.3.0) | The contract is the module doc of [`src/sensorlog/mod.rs`](src/sensorlog/mod.rs); `tests/boundaries.rs` keeps `sensorlog` free of crate code and `watch` limited to `sensorlog`. |
 
 ---
 
 ## 4. Architecture
 
 ```
- lazytrack watch (long-running user service)
+ lazytrack watch (systemd user unit, never opens the DB)
  ├─ Hyprland socket2 ─ focus, title, workspace ─┐
- ├─ Wayland idle + lock, logind sleep ──────────┼─► private filter ─► events (SQLite, WAL)
- └─ every minute: drain spool ──────────────────┘        ▲
-                                                         │
- short-lived writers (append one JSONL line, exit)       │
- ├─ Claude Code hook   lazytrack event claude ──► spool/claude.jsonl
- ├─ shell precmd hook  lazytrack event shell  ──► spool/shell.jsonl
- ├─ lazytrack note                            ──► spool/note.jsonl
- └─ third-party sensors                ──► spool/<name>.jsonl
+ ├─ Wayland idle, suspend (clock drift) ────────┼─► redact.toml ─► sensors/hyprland/YYYY-MM-DD.jsonl
+ └─ pulse every minute ─────────────────────────┘                          │
+                                                                           ▼
+ every lazytrack run, TUI every minute: ingest + redact again ──► events (SQLite, WAL)
+                                                                           ▲
+ short-lived writers (append one JSONL line, exit)                         │
+ ├─ Claude Code hook   lazytrack event claude ──► spool/claude.jsonl ──────┘
+ └─ shell precmd hook  lazytrack event shell  ──► spool/shell.jsonl
 
  events ─► timeline slices ─► allocations (split) ─► blocks ─► inbox (TUI)
                                                                   │
@@ -111,7 +112,7 @@ Make daily time tracking cost almost nothing, and still end each week with accur
 | Piece | Required | What it does | Must never |
 |---|---|---|---|
 | `lazytrack` TUI + CLI | **yes** | Store, match, inbox, approve, export. Works alone as a manual tracker. | Call an LLM during matching |
-| `lazytrack watch` | no (on by default) | Focus, idle, lock, sleep; drains the spool. | Write unredacted private text |
+| `lazytrack watch` | no (on by default; `lazytrack setup watcher`) | Focus, idle, sleep, liveness into its sensor log. | Write unredacted private text; open the DB |
 | Claude Code hook | no | Turn start/stop with session id and cwd; session title. | Store prompt text; block Claude (<50 ms, exit 0) |
 | Shell precmd hook | no | cwd of the focused terminal, so terminals without Claude still map to a repo. | |
 | Tracker (Toggl) | for export only | Pull projects, push entries. | Push without confirmation |
@@ -119,16 +120,16 @@ Make daily time tracking cost almost nothing, and still end each week with accur
 
 ### How they communicate
 
-- **`lazytrack watch` → DB:** direct SQLite writes (WAL, `busy_timeout`). It is the same binary, so no intermediate format.
+- **`lazytrack watch` → sensor log → DB:** the watcher appends redacted lines to `~/.local/share/lazytrack/sensors/hyprland/`, one file per UTC write day, and holds `writer.lock` so only one instance writes. Every DB-opening run reads each file from its stored offset, committing offset and rows in one transaction, and upserts by line id, so a re-read or a line carried into the next day's file is a no-op. Fully read old day files are never opened again (`src/features/sensors/`).
 - **Short-lived writers → spool:** one JSON object per line appended to `~/.local/share/lazytrack/spool/<source>.jsonl`, directory mode 0700. No lock and no running `lazytrack` needed, so a hook costs a few milliseconds.
 - **Spool → DB:** the reader never truncates. It stores a byte offset per file **in the same transaction** as the events it inserted, keeps an unterminated last line for the next pass, and relies on a unique index on the event columns so a crash cannot duplicate. Files rotate once fully consumed (see `ROTATE_BYTES` in [`src/features/spool/service.rs`](src/features/spool/service.rs)).
 - **`lazytrack` ↔ tracker:** HTTPS to Toggl on `lazytrack topics sync` and on confirmed export only.
 
 ### Sensor health
 
-- `lazytrack watch` writes a heartbeat every minute, so "sensor dead" and "user idle" are distinguishable.
-- Events carry `boot_id` and a monotonic timestamp next to wall-clock time.
-- Suspend is detected from the gap between monotonic and wall-clock time at the one-minute tick; the open focus interval is closed at the last heartbeat, so a suspend does not stretch the last window across the night.
+- `lazytrack watch` writes a `pulse` line every minute; ingest merges pulses into `sensor_coverage`, so "sensor dead" and "user idle" are distinguishable.
+- Sensor lines carry `boot_id`; `events.mono_ts` stays empty for them.
+- Suspend is detected from the gap between monotonic and wall-clock time at the one-minute tick and written as a `sleep` span; an open state is closed at the last pulse before a gap, so a suspend does not stretch the last window across the night.
 - On Hyprland restart the socket path changes; the watcher rescans `$XDG_RUNTIME_DIR/hypr/` instead of trusting `HYPRLAND_INSTANCE_SIGNATURE`.
 - The first-terminal line and `lazytrack doctor` report a dead sensor.
 
@@ -139,9 +140,11 @@ Make daily time tracking cost almost nothing, and still end each week with accur
 ### 5.1 `lazytrack watch` (native, Hyprland)
 
 - **Focus:** socket2 lines `EVENT>>DATA`. `activewindow>>CLASS,TITLE` (split on the first comma), `activewindowv2>>ADDR` to know the focused address, `windowtitlev2>>ADDR,TITLE` filtered to that address (it fires for every window), `workspacev2>>ID,NAME`. One `hyprctl activewindow -j` at start and on reconnect.
-- **Idle:** `ext_idle_notifier_v1` v2 `get_input_idle_notification`, which ignores inhibitors, so a playing video is not presence.
-- **Lock:** `hyprland_lock_notifier_v1` if advertised (to verify), else idle only.
-- **Web-app domain:** Omarchy `--app` windows have class `chrome-<host>__<path>-<Profile>`; the domain is parsed from it.
+- **Idle:** `ext_idle_notifier_v1` v2 `get_input_idle_notification`, which ignores inhibitors, so a playing video is not presence. The `afk` state is back-dated to the last input (see `IDLE_MS` in [`src/watch/idle.rs`](src/watch/idle.rs)).
+- **Lock:** not recorded in 0.3.0; hypridle locks after idle, so `afk` covers it.
+- **Suspend:** monotonic vs wall-clock drift at each tick ([`src/watch/clock.rs`](src/watch/clock.rs)); no logind.
+- **Debounce:** a focus is written only after it held `MIN_DWELL_MS` ([`src/watch/focus.rs`](src/watch/focus.rs)), with the time it started.
+- **Web-app domain:** Omarchy `--app` windows have class `chrome-<host>__<path>-<Profile>`; the parser turns it into `app = WEBAPP_CLASS` plus `domain = <host>` and drops path and profile before anything else sees them (`normalize_class` in [`src/watch/hypr.rs`](src/watch/hypr.rs)).
 - **Normal browser tabs:** title only in V1. The daily browser here is Firefox, so `domain` rules do not apply to normal tabs until an extension exists. Consequences: default private rules are title-based, and the post-V1 extension must cover Firefox.
 - **Crates:** `wayland-client`, `wayland-protocols`, own tolerant socket2 parser.
 
@@ -209,18 +212,18 @@ Window titles and Claude session titles are good matching input (`title_regex` a
 
 | Layer | Tables | Mutable? |
 |---|---|---|
-| Events | `events` · `agent_turns` · `spool_offsets` | Append-only, except the private scrub (D9) |
+| Events | `events` · `agent_turns` · `spool_offsets` · `sensor_offsets` · `sensor_coverage` | Append-only, except the private scrub (D9) and closing a sensor state |
 | User input | `manual_events` · `notes` · `rules` · `overrides` · `batches` · `topics` · `agent_session_topics` | Edited by the user |
 | Derived | `allocations` · `blocks` · `agent_sessions` | Cache, rebuilt for days that are not approved |
 | Entries (later) | `entries` · `outbox` | Changed only by re-opening a day |
 
-Columns live in [`migrations/001_initial.sql`](migrations/001_initial.sql); the layering and open decisions in [docs/tickets/db-layout.md](docs/tickets/db-layout.md).
+Columns live in [`migrations/`](migrations/); the layering and open decisions in [docs/tickets/db-layout.md](docs/tickets/db-layout.md).
 
 - **User edits survive reprocessing** because they are stored as time-range overrides and applied last, not as labels on blocks whose boundaries can move.
 - **Approved days are frozen.** New rules re-apply to open days only.
 - **Day boundary** is a config value fixed before the schema ships (open question 3); events also store their UTC offset.
 
-**Files:** `~/.config/lazytrack/config.toml` (settings), `~/.local/share/lazytrack/lazytrack.db`, `~/.local/share/lazytrack/spool/*.jsonl`.
+**Files:** `~/.config/lazytrack/config.toml` (settings), `~/.local/share/lazytrack/lazytrack.db`, `~/.local/share/lazytrack/spool/*.jsonl`, `~/.local/share/lazytrack/sensors/<sensor>/{manifest.json,writer.lock,YYYY-MM-DD.jsonl}`, `~/.local/share/lazytrack/sensors/redact.toml`, `~/.config/systemd/user/lazytrack-watch.service`.
 
 ---
 
@@ -279,7 +282,7 @@ trait Tracker {
 ```
 
 - **Aggregation:** contiguous allocations of one topic become one entry; small fragments merge until the day has at most N entries per topic. This avoids six-minute fragments in client reports.
-- **Sized for the Free plan:** 30 requests/hour reported, no bulk create found. A week of 5 days × ~4 entries plus one project sync and one reconcile fits in one hour. When it does not, the user still confirms once; the outbox sends what the quota allows and `lazytrack watch` (or the next `lazytrack` run) sends the rest when the quota resets. Quota is a config value so higher plans go faster.
+- **Sized for the Free plan:** 30 requests/hour reported, no bulk create found. A week of 5 days × ~4 entries plus one project sync and one reconcile fits in one hour. When it does not, the user still confirms once; the outbox sends what the quota allows and the next `lazytrack` run (or the open TUI) sends the rest when the quota resets. Quota is a config value so higher plans go faster.
 - **Split time needs concrete start times.** Shares are laid out one after another inside the slice they came from, so entries do not overlap.
 - **Idempotent export:** each entry goes through the outbox (`pending → sent → confirmed`). Before retrying after a failure, `list(range)` is fetched once and matched, so a crash between POST and saving the id cannot create a duplicate.
 - **Edits made in Toggl after export** win; `lazytrack` shows the difference and does not overwrite.
