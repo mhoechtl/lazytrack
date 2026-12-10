@@ -2,7 +2,7 @@
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
-use super::model::{Rule, RuleKind};
+use super::model::{BlockedEntry, Rule, RuleKind};
 use crate::core::error::Result;
 
 const COLS: &str = "id, kind, pattern, topic_id, redact, non_work, confirmed_at_ts, note_regex, \
@@ -140,6 +140,90 @@ pub fn upsert_topic_rule(
         params![kind.as_str(), pattern, topic_id, now_ms],
         |r| r.get(0),
     )?)
+}
+
+/// Create the rule of a sort answer, or overwrite the flags and topic of the existing
+/// `(kind, pattern)` rule without a title regex. Either way it counts as confirmed now.
+pub fn upsert_sort_rule(conn: &Connection, f: &Fields<'_>, now_ms: i64) -> Result<i64> {
+    Ok(conn.query_row(
+        "INSERT INTO rules(kind, pattern, topic_id, redact, non_work, fallback, created_at_ts,
+                           confirmed_at_ts)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
+         ON CONFLICT(kind, pattern, coalesce(title_regex, '')) DO UPDATE
+           SET topic_id = excluded.topic_id, redact = excluded.redact,
+               non_work = excluded.non_work, fallback = excluded.fallback,
+               confirmed_at_ts = excluded.confirmed_at_ts
+         RETURNING id",
+        params![
+            f.kind.as_str(),
+            f.pattern,
+            f.topic_id,
+            f.redact,
+            f.non_work,
+            f.fallback,
+            now_ms
+        ],
+        |r| r.get(0),
+    )?)
+}
+
+/// What makes a rule Blocked: redact and non-work on an app or domain, no topic.
+const BLOCKED: &str = "redact = 1 AND non_work = 1 AND topic_id IS NULL AND title_regex IS NULL \
+                       AND kind IN ('app', 'domain')";
+
+/// Blocked rules with `hidden` as given, oldest first.
+pub fn blocked(conn: &Connection, hidden: bool) -> Result<Vec<BlockedEntry>> {
+    let mut st = conn.prepare(&format!(
+        "SELECT id, pattern, created_at_ts, hits FROM rules WHERE {BLOCKED} AND hidden = ?1
+         ORDER BY id"
+    ))?;
+    let rows = st.query_map([hidden], |r| {
+        Ok(BlockedEntry {
+            rule_id: r.get(0)?,
+            pattern: r.get(1)?,
+            created_at: r.get(2)?,
+            hits: r.get(3)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Kind of a Blocked rule; `None` when `id` is no Blocked rule.
+pub fn blocked_kind(conn: &Connection, id: i64) -> Result<Option<RuleKind>> {
+    let kind: Option<String> = conn
+        .query_row(
+            &format!("SELECT kind FROM rules WHERE id = ?1 AND {BLOCKED}"),
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(kind.as_deref().and_then(RuleKind::parse))
+}
+
+/// Whether another rule of `kind` already has `pattern` (no title regex).
+pub fn pattern_taken(conn: &Connection, kind: RuleKind, pattern: &str, id: i64) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM rules WHERE kind = ?1 AND pattern = ?2
+                       AND title_regex IS NULL AND id <> ?3)",
+        params![kind.as_str(), pattern, id],
+        |r| r.get(0),
+    )?)
+}
+
+pub fn set_pattern(conn: &Connection, id: i64, pattern: &str, now_ms: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE rules SET pattern = ?2, confirmed_at_ts = ?3 WHERE id = ?1",
+        params![id, pattern, now_ms],
+    )?;
+    Ok(())
+}
+
+pub fn set_hidden(conn: &Connection, id: i64, hidden: bool) -> Result<()> {
+    conn.execute(
+        "UPDATE rules SET hidden = ?2 WHERE id = ?1",
+        params![id, hidden],
+    )?;
+    Ok(())
 }
 
 /// Point every rule of topic `from` at `to`.

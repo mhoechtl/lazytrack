@@ -7,5 +7,8 @@ mod model;
 pub mod service;
 mod store;
 
-pub use logic::normalize_remote;
-pub use model::{Hit, Matcher, Rule, RuleKind, Subject, WindowHit, WindowSubject};
+pub use logic::{instance_key, normalize_remote};
+pub use model::{
+    BlockedEntry, Hit, InstanceKey, Matcher, Rule, RuleError, RuleKind, Subject, WindowHit,
+    WindowSubject,
+};

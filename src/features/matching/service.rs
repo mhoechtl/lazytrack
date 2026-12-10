@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use rusqlite::Connection;
 
 use super::logic;
-use super::model::{Diff, Matcher, RuleDoc, RuleError, RuleKind};
+use super::model::{BlockedEntry, Diff, InstanceKey, Matcher, RuleDoc, RuleError, RuleKind};
 use super::store::{self, Fields};
 use crate::core::error::Result;
 use crate::features::tracking;
@@ -205,6 +205,131 @@ pub fn move_topic(conn: &Connection, from: i64, to: i64) -> Result<()> {
 /// focus data is rebuilt.
 pub fn record_window_hits(conn: &Connection, hits: &[(i64, i64, i64)]) -> Result<()> {
     store::record_window_hits(conn, hits)
+}
+
+/// What a sort answer makes of its key's rule (spec S6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortRule {
+    /// Places the key on `topic`; a fallback ranks below a context hint.
+    Work { topic: i64, fallback: bool },
+    /// Not work, never exported, text kept.
+    Hobby,
+    /// Not work, redacted at the sensor and in the DB.
+    Blocked,
+}
+
+/// Create (or overwrite) the rule a sort answer makes for `key`. Returns its id.
+pub fn add_sort_rule(
+    conn: &Connection,
+    key: &InstanceKey,
+    rule: SortRule,
+    now_ms: i64,
+) -> Result<i64> {
+    let (kind, pattern) = key.rule();
+    let (topic_id, redact, non_work, fallback) = match rule {
+        SortRule::Work { topic, fallback } => (Some(topic), false, false, fallback),
+        SortRule::Hobby => (None, false, true, false),
+        SortRule::Blocked => (None, true, true, false),
+    };
+    let f = Fields {
+        kind,
+        pattern,
+        topic_id,
+        redact,
+        non_work,
+        note_regex: None,
+        fallback,
+        title_regex: None,
+    };
+    store::upsert_sort_rule(conn, &f, now_ms)
+}
+
+/// Keys (`app:<x>`, `domain:<x>`) of every non-fallback app or domain rule without a
+/// title regex: instances that need no sorting.
+pub fn ruled_keys(conn: &Connection) -> Result<HashSet<String>> {
+    Ok(store::all(conn)?
+        .into_iter()
+        .filter(|r| !r.fallback && r.title_regex.is_none())
+        .filter_map(|r| match r.kind {
+            RuleKind::App => Some(InstanceKey::App(r.pattern)),
+            RuleKind::Domain => Some(InstanceKey::Domain(r.pattern)),
+            _ => None,
+        })
+        .map(|k| k.as_str())
+        .collect())
+}
+
+/// Delete one rule; a sort answer pointing at it goes with it.
+pub fn delete_rule(conn: &Connection, id: i64) -> Result<()> {
+    store::delete(conn, id)
+}
+
+/// Blocked rules shown in the Blocked list, oldest first; hidden ones left out.
+pub fn blocked(conn: &Connection) -> Result<Vec<BlockedEntry>> {
+    store::blocked(conn, false)
+}
+
+/// Hidden Blocked rules only, oldest first.
+pub fn hidden(conn: &Connection) -> Result<Vec<BlockedEntry>> {
+    store::blocked(conn, true)
+}
+
+pub fn hidden_count(conn: &Connection) -> Result<usize> {
+    Ok(hidden(conn)?.len())
+}
+
+/// Give a Blocked rule a new pattern, validated like `rules edit`. `Ok(Err(_))` names
+/// the problem without echoing the pattern.
+pub fn set_pattern(
+    conn: &Connection,
+    rule_id: i64,
+    pattern: &str,
+    now_ms: i64,
+) -> Result<std::result::Result<(), RuleError>> {
+    let err = |m: &str| {
+        Ok(Err(RuleError {
+            rule: None,
+            message: m.to_owned(),
+        }))
+    };
+    let Some(kind) = store::blocked_kind(conn, rule_id)? else {
+        return err("no such blocked rule");
+    };
+    let pattern = pattern.trim();
+    if logic::compile(kind, pattern, "").is_none() {
+        return err("pattern does not compile");
+    }
+    if store::pattern_taken(conn, kind, pattern, rule_id)? {
+        return err("another rule has this pattern");
+    }
+    store::set_pattern(conn, rule_id, pattern, now_ms)?;
+    Ok(Ok(()))
+}
+
+/// Delete a Blocked rule: future windows are no longer redacted. Returns whether it
+/// was one.
+pub fn unblock(conn: &Connection, rule_id: i64) -> Result<bool> {
+    if store::blocked_kind(conn, rule_id)?.is_none() {
+        return Ok(false);
+    }
+    store::delete(conn, rule_id)?;
+    Ok(true)
+}
+
+/// Leave a Blocked rule out of every view; it keeps matching.
+pub fn hide(conn: &Connection, rule_id: i64) -> Result<()> {
+    if store::blocked_kind(conn, rule_id)?.is_some() {
+        store::set_hidden(conn, rule_id, true)?;
+    }
+    Ok(())
+}
+
+/// Bring a hidden Blocked rule back into every view.
+pub fn unhide(conn: &Connection, rule_id: i64) -> Result<()> {
+    if store::blocked_kind(conn, rule_id)?.is_some() {
+        store::set_hidden(conn, rule_id, false)?;
+    }
+    Ok(())
 }
 
 /// Count a match for each rule id and stamp it.

@@ -190,3 +190,55 @@ impl Diff {
         self.added.is_empty() && self.changed.is_empty() && self.removed.is_empty()
     }
 }
+
+/// What one sort card stands for (spec S6): a web-app domain, else an app class.
+/// Never holds a title; lives in memory only.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum InstanceKey {
+    App(String),
+    Domain(String),
+}
+
+impl InstanceKey {
+    /// `app:<class>` or `domain:<host>`.
+    #[must_use]
+    pub fn as_str(&self) -> String {
+        match self {
+            Self::App(a) => format!("app:{a}"),
+            Self::Domain(d) => format!("domain:{d}"),
+        }
+    }
+
+    /// The inverse of [`Self::as_str`]; `None` for anything else or an empty value.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        let (kind, value) = s.split_once(':')?;
+        if value.is_empty() {
+            return None;
+        }
+        match kind {
+            "app" => Some(Self::App(value.to_owned())),
+            "domain" => Some(Self::Domain(value.to_owned())),
+            _ => None,
+        }
+    }
+
+    /// Rule kind and pattern a sort answer creates for this key.
+    #[must_use]
+    pub fn rule(&self) -> (RuleKind, &str) {
+        match self {
+            Self::App(a) => (RuleKind::App, a),
+            Self::Domain(d) => (RuleKind::Domain, d),
+        }
+    }
+}
+
+/// One Blocked rule (redact and non-work, app or domain) as the Blocked list shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockedEntry {
+    pub rule_id: i64,
+    pub pattern: String,
+    /// UTC unix ms.
+    pub created_at: i64,
+    pub hits: i64,
+}

@@ -249,6 +249,16 @@ pub fn unredacted_windows(conn: &Connection) -> Result<Vec<(i64, String)>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// Whether any stored row was redacted by rule `rule`.
+pub fn redacted_by(conn: &Connection, rule: i64) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events WHERE source LIKE 'sensor:%'
+                       AND text_state = 1 AND redact_rule_id = ?1)",
+        [rule],
+        |r| r.get(0),
+    )?)
+}
+
 pub fn redact_id(conn: &Connection, id: i64, rule: i64) -> Result<()> {
     conn.execute(
         "UPDATE events SET data_json = '{}', text_state = 1, redact_rule_id = ?2

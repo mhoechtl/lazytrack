@@ -294,6 +294,11 @@ pub fn scrub(conn: &Connection, redact: Redact<'_>) -> Result<usize> {
     Ok(n)
 }
 
+/// Whether rule `rule` already redacted stored windows (their text is gone for good).
+pub fn redacted_by(conn: &Connection, rule: i64) -> Result<bool> {
+    store::redacted_by(conn, rule)
+}
+
 /// Coverage rows overlapping `[from_ms, to_ms)`, oldest first: when sensors were alive.
 pub fn coverage(conn: &Connection, from_ms: i64, to_ms: i64) -> Result<Vec<(i64, i64)>> {
     store::coverage_between(conn, from_ms, to_ms)

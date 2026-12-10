@@ -81,7 +81,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     };
     let home = rules::home();
     let dirs = rules::Dirs::from_env();
-    let report = rules::ingest_all(&mut ctx, &dirs);
+    let report = rules::startup(&mut ctx, &dirs);
     for p in &report.problems {
         eprintln!("lazytrack: {p}");
     }

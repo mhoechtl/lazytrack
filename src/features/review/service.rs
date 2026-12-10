@@ -308,6 +308,54 @@ pub fn undo(ctx: &mut Ctx) -> Result<bool, Error> {
     Ok(true)
 }
 
+/// Record a sort answer (inside the caller's transaction). A rule answer passes its
+/// rule; `Later` passes the card key, stored only as a hash with the snooze end.
+pub fn record_answer(
+    conn: &Connection,
+    answer: super::Answer,
+    rule_id: Option<i64>,
+    key: &str,
+    now_ms: i64,
+) -> crate::core::error::Result<i64> {
+    const DAY_MS: i64 = 86_400_000;
+    let snooze = matches!(answer, super::Answer::Later).then(|| {
+        (
+            super::sort::key_hash(key),
+            now_ms + super::sort::SNOOZE_DAYS * DAY_MS,
+        )
+    });
+    let pending = matches!(answer, super::Answer::Blocked);
+    store::insert_answer(conn, answer.as_str(), rule_id, snooze, pending, now_ms)
+}
+
+/// Key hashes of live snoozes, as [`super::sort::rank`] takes them.
+pub fn snoozed(
+    conn: &Connection,
+    now_ms: i64,
+) -> crate::core::error::Result<std::collections::HashSet<u64>> {
+    Ok(super::sort::snooze_set(&store::snoozed(conn, now_ms)?))
+}
+
+/// The newest sort answer, if any.
+pub fn last_answer(
+    conn: &Connection,
+) -> crate::core::error::Result<Option<super::model::LastAnswer>> {
+    store::last_answer(conn)
+}
+
+pub fn delete_answer(conn: &Connection, id: i64) -> crate::core::error::Result<()> {
+    store::delete_answer(conn, id)
+}
+
+/// How many Blocked answers still wait for their DB scrub.
+pub fn pending_scrubs(conn: &Connection) -> crate::core::error::Result<usize> {
+    store::pending_scrubs(conn)
+}
+
+pub fn clear_pending_scrubs(conn: &Connection) -> crate::core::error::Result<()> {
+    store::clear_pending_scrubs(conn)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {

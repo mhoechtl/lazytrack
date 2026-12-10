@@ -7,7 +7,8 @@ use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 
 use super::model::{
-    Diff, Hit, Matcher, Rule, RuleDoc, RuleError, RuleKind, Subject, WindowHit, WindowSubject,
+    Diff, Hit, InstanceKey, Matcher, Rule, RuleDoc, RuleError, RuleKind, Subject, WindowHit,
+    WindowSubject,
 };
 
 /// Upper bound on a compiled rule, so a pathological pattern cannot eat memory.
@@ -122,6 +123,17 @@ pub fn window_glob_regex(glob: &str) -> Option<String> {
     }
     re.push('$');
     Some(re)
+}
+
+/// Instance key of a focused window (spec S6): its domain when it has one, else its
+/// app class. A redacted window (no app) has none. Never built from a title.
+#[must_use]
+pub fn instance_key(app: Option<&str>, domain: Option<&str>) -> Option<InstanceKey> {
+    let app = app.filter(|a| !a.is_empty())?;
+    Some(match domain.filter(|d| !d.is_empty()) {
+        Some(d) => InstanceKey::Domain(d.to_owned()),
+        None => InstanceKey::App(app.to_owned()),
+    })
 }
 
 fn ci_regex(src: &str) -> Option<Regex> {
@@ -1085,5 +1097,19 @@ mod tests {
         )
         .unwrap_err();
         assert!(!e[0].to_string().contains("(zz"));
+    }
+
+    #[test]
+    fn instance_key_prefers_domain_and_skips_redacted() {
+        let k = instance_key(Some("chromium"), Some("mail.example")).unwrap();
+        assert_eq!(k.as_str(), "domain:mail.example");
+        assert_eq!(k.rule(), (RuleKind::Domain, "mail.example"));
+        let k = instance_key(Some("kitty"), None).unwrap();
+        assert_eq!(k.as_str(), "app:kitty");
+        assert_eq!(InstanceKey::parse("app:kitty"), Some(k));
+        assert_eq!(instance_key(None, Some("x.example")), None);
+        assert_eq!(instance_key(Some(""), None), None);
+        assert_eq!(InstanceKey::parse("title:x"), None);
+        assert_eq!(InstanceKey::parse("app:"), None);
     }
 }
