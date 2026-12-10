@@ -154,15 +154,8 @@ fn finish(
     Ok(())
 }
 
-fn event_loop(ctx: &mut Ctx, start: StartTab) -> Result<(), Box<dyn std::error::Error>> {
-    use std::io::IsTerminal;
-    if !std::io::stdout().is_terminal() || !std::io::stdin().is_terminal() {
-        return Err(
-            "the TUI needs a terminal; run a command instead (see lazytrack --help)".into(),
-        );
-    }
-    let mut terminal = ratatui::init();
-    let _restore = Restore;
+/// The app on its start tab, with the update check and first calendar sync started.
+fn open_app(ctx: &mut Ctx, start: StartTab) -> App {
     let mut app = App::new(match start {
         StartTab::Today => TODAY,
         StartTab::Sort => SORT,
@@ -173,6 +166,19 @@ fn event_loop(ctx: &mut Ctx, start: StartTab) -> Result<(), Box<dyn std::error::
     }
     calendar_tick(ctx, &mut app.calendar_sync, true);
     reload(ctx, &mut app);
+    app
+}
+
+fn event_loop(ctx: &mut Ctx, start: StartTab) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::IsTerminal;
+    if !std::io::stdout().is_terminal() || !std::io::stdin().is_terminal() {
+        return Err(
+            "the TUI needs a terminal; run a command instead (see lazytrack --help)".into(),
+        );
+    }
+    let mut terminal = ratatui::init();
+    let _restore = Restore;
+    let mut app = open_app(ctx, start);
     // `main` ingested just before the TUI opened.
     let mut ingest = IngestTimer::started(ctx.clock.now().utc.as_millisecond());
     let dirs = compose::Dirs::from_env();
