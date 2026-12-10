@@ -3350,6 +3350,20 @@ mod tests {
     }
 
     #[test]
+    fn work_as_fallback_clears_the_card() {
+        let mut ctx = sort_ctx(open_in_memory().unwrap(), T);
+        let topic = acme(ctx.db.conn());
+        put_window(ctx.db.conn(), T - 60 * MIN, T - 30 * MIN, "zzapp", None);
+        assert_eq!(keys(&ctx), ["app:zzapp"]);
+        let a = review::Answer::Work {
+            topic,
+            fallback: true,
+        };
+        answer(&mut ctx, None, "app:zzapp", a).unwrap();
+        assert_eq!(keys(&ctx), Vec::<String>::new());
+    }
+
+    #[test]
     fn undo_restores_the_rule_an_answer_overwrote() {
         let mut ctx = sort_ctx(open_in_memory().unwrap(), T);
         let topic = acme(ctx.db.conn());
@@ -3362,7 +3376,11 @@ mod tests {
             )
             .unwrap();
         put_window(ctx.db.conn(), T - 60 * MIN, T - 30 * MIN, "zzapp", None);
-        assert_eq!(keys(&ctx), ["app:zzapp"], "fallback time is a card");
+        assert_eq!(
+            keys(&ctx),
+            Vec::<String>::new(),
+            "a fallback rule answers the key"
+        );
         let before = rule_row(ctx.db.conn());
         answer(&mut ctx, None, "app:zzapp", review::Answer::Hobby).unwrap();
         assert!(rule_row(ctx.db.conn()).3, "now hobby");
