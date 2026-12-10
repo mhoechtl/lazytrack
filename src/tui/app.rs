@@ -272,6 +272,7 @@ fn run_sort_effect(ctx: &mut Ctx, effect: sort_view::Effect) -> Option<sort_view
                 Some(review::UndoNote::ScrubKept) => {
                     "rule removed, scrubbed text stays gone".to_owned()
                 }
+                Some(review::UndoNote::RuleChanged) => "rule changed since; kept".to_owned(),
             })
             .map_err(|e| e.to_string()),
         E::Blocked(b) => {
@@ -322,7 +323,9 @@ fn blocked_effect(
                 Some(review::UndoNote::ScrubKept) => {
                     "unblocked; already scrubbed text stays gone".to_owned()
                 }
-                Some(review::UndoNote::Undone) => "unblocked".to_owned(),
+                Some(review::UndoNote::Undone | review::UndoNote::RuleChanged) => {
+                    "unblocked".to_owned()
+                }
                 None => "already gone".to_owned(),
             },
         ),

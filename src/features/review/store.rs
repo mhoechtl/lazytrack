@@ -99,6 +99,10 @@ pub fn move_topic(conn: &Connection, from: TopicId, to: TopicId) -> Result<()> {
         "UPDATE overrides SET topic_id = ?2 WHERE topic_id = ?1",
         (from.0, to.0),
     )?;
+    conn.execute(
+        "UPDATE sort_answers SET prior_topic_id = ?2 WHERE prior_topic_id = ?1",
+        (from.0, to.0),
+    )?;
     Ok(())
 }
 
@@ -190,7 +194,7 @@ pub fn last_answer(conn: &Connection) -> Result<Option<LastAnswer>> {
     Ok(conn
         .query_row(
             "SELECT id, answer = 'blocked', rule_id, scrub_pending, prior_topic_id, prior_flags,
-                    prior_confirmed_at_ts
+                    prior_confirmed_at_ts, answer, created_at_ts
              FROM sort_answers ORDER BY id DESC LIMIT 1",
             [],
             |r| {
@@ -203,6 +207,8 @@ pub fn last_answer(conn: &Connection) -> Result<Option<LastAnswer>> {
                     rule_id: r.get(2)?,
                     scrub_pending: r.get(3)?,
                     prior: flags.zip(confirmed).map(|(f, c)| (topic, f, c)),
+                    answer: r.get(7)?,
+                    created_at: r.get(8)?,
                 })
             },
         )

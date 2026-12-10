@@ -248,6 +248,20 @@ pub fn add_sort_rule(
     Ok((store::upsert_sort_rule(conn, &f, now_ms)?, prior))
 }
 
+/// Topic, flags and confirmation time of rule `id` now; `None` when it is gone.
+pub fn rule_state(conn: &Connection, id: i64) -> Result<Option<PriorRule>> {
+    Ok(store::all(conn)?
+        .into_iter()
+        .find(|r| r.id == id)
+        .map(|r| PriorRule {
+            topic_id: r.topic_id,
+            redact: r.redact,
+            non_work: r.non_work,
+            fallback: r.fallback,
+            confirmed_at: r.confirmed_at,
+        }))
+}
+
 /// Undo a sort rule: put an overwritten rule back as it was, else delete it.
 pub fn undo_sort_rule(conn: &Connection, id: i64, prior: Option<&PriorRule>) -> Result<()> {
     match prior {

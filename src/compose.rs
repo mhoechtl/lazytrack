@@ -814,17 +814,45 @@ pub fn undo_answer(
     review::service::delete_answer(&tx, last.id)?;
     let mut note = review::UndoNote::Undone;
     if let Some(rule) = last.rule_id {
-        if last.blocked && sensors::redacted_by(&tx, rule)? {
-            note = review::UndoNote::ScrubKept;
-        }
         let prior = last
             .prior
             .map(|(t, f, c)| matching::PriorRule::from_flags(t, f, c));
-        matching::service::undo_sort_rule(&tx, rule, prior.as_ref())?;
+        let now = matching::service::rule_state(&tx, rule)?;
+        if now.is_none_or(|r| rule_changed(&last, &r)) {
+            note = review::UndoNote::RuleChanged;
+        } else {
+            // Only an answer that turned redaction on can have scrubbed anything.
+            let could_scrub = last.blocked && prior.is_none_or(|p| !p.redact);
+            if could_scrub && sensors::redacted_by(&tx, rule)? {
+                note = review::UndoNote::ScrubKept;
+            }
+            let topics: Vec<i64> = tracking::service::topic_index(&tx)?
+                .into_iter()
+                .map(|(id, _, _)| id.0)
+                .collect();
+            let prior = prior.map(|p| matching::PriorRule {
+                topic_id: p.topic_id.filter(|t| topics.contains(t)),
+                ..p
+            });
+            matching::service::undo_sort_rule(&tx, rule, prior.as_ref())?;
+        }
     }
     tx.commit()?;
     after_sort_change(ctx, sensors)?;
     Ok(Some(note))
+}
+
+/// Whether a sort answer's rule was edited after the answer: confirmed later, or its
+/// flags differ from what the answer wrote.
+fn rule_changed(last: &review::model::LastAnswer, r: &matching::PriorRule) -> bool {
+    let wrote = match last.answer.as_str() {
+        "work" => (false, false),
+        "hobby" => (false, true),
+        _ => (true, true),
+    };
+    r.confirmed_at > last.created_at
+        || (r.redact, r.non_work) != wrote
+        || (last.answer != "work" && (r.fallback || r.topic_id.is_some()))
 }
 
 /// Blocked list entries (hidden ones left out) and how many are hidden.
@@ -2200,5 +2228,98 @@ mod tests {
         let cards = sort_cards(&ctx).unwrap();
         assert_eq!(cards.len(), 1);
         assert_eq!(cards[0].seconds, 30 * 60, "hinted half does not count");
+    }
+
+    fn fallback_rule(c: &Connection, topic: i64, redact: bool) {
+        c.execute(
+            "INSERT INTO rules(kind, pattern, topic_id, fallback, redact, created_at_ts,
+                               confirmed_at_ts)
+             VALUES ('app', 'zzapp', ?1, 1, ?2, 5, 5)",
+            rusqlite::params![topic, redact],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn undo_over_redacting_rule_does_not_claim_scrub() {
+        let mut ctx = sort_ctx(open_in_memory().unwrap(), T);
+        let topic = acme(ctx.db.conn());
+        fallback_rule(ctx.db.conn(), topic.0, true);
+        ctx.db
+            .conn()
+            .execute(
+                "INSERT INTO events(ts, utc_offset, duration_ms, source, kind, data_json,
+                                    text_state, redact_rule_id, dedup)
+                 VALUES (?1, 0, ?2, 'sensor:hyprland', 'window', '{}', 1, 1, 1)",
+                rusqlite::params![T - 60 * MIN, 30 * MIN],
+            )
+            .unwrap();
+        answer(&mut ctx, None, "app:zzapp", review::Answer::Blocked).unwrap();
+        run_pending_scrubs(&mut ctx).unwrap();
+        assert_eq!(
+            undo_answer(&mut ctx, None).unwrap(),
+            Some(review::UndoNote::Undone),
+            "the prior rule already redacted; this answer scrubbed nothing"
+        );
+    }
+
+    #[test]
+    fn undo_survives_prior_topic_merge_and_loss() {
+        let mut ctx = sort_ctx(open_in_memory().unwrap(), T);
+        let topic = acme(ctx.db.conn());
+        let c = ctx.db.conn();
+        c.execute(
+            "INSERT INTO topics(name, created_at_ts) VALUES ('beta', 0)",
+            [],
+        )
+        .unwrap();
+        let beta = tracking::TopicId(c.last_insert_rowid());
+        fallback_rule(c, topic.0, false);
+        put_window(c, T - 60 * MIN, T - 30 * MIN, "zzapp", None);
+        answer(&mut ctx, None, "app:zzapp", review::Answer::Hobby).unwrap();
+        merge_topic(ctx.db.conn(), topic, beta).unwrap();
+        undo_answer(&mut ctx, None).unwrap();
+        assert_eq!(
+            rule_row(ctx.db.conn()).1,
+            Some(beta.0),
+            "merged topic followed"
+        );
+        // A prior topic that is gone restores as no topic.
+        answer(&mut ctx, None, "app:zzapp", review::Answer::Hobby).unwrap();
+        ctx.db
+            .conn()
+            .execute("UPDATE sort_answers SET prior_topic_id = 999", [])
+            .unwrap();
+        undo_answer(&mut ctx, None).unwrap();
+        assert_eq!(rule_row(ctx.db.conn()).1, None);
+    }
+
+    #[test]
+    fn undo_keeps_a_rule_edited_since() {
+        let mut ctx = sort_ctx(open_in_memory().unwrap(), T);
+        put_window(ctx.db.conn(), T - 60 * MIN, T - 30 * MIN, "zzapp", None);
+        answer(&mut ctx, None, "app:zzapp", review::Answer::Blocked).unwrap();
+        let id = blocked(&ctx).unwrap().0[0].rule_id;
+        ctx.clock = Box::new(FixedClock(at(T + MIN)));
+        set_blocked_pattern(&mut ctx, None, id, "zz*")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            undo_answer(&mut ctx, None).unwrap(),
+            Some(review::UndoNote::RuleChanged)
+        );
+        let c = ctx.db.conn();
+        assert_eq!(count(c, "SELECT count(*) FROM rules"), 1, "rule kept");
+        assert_eq!(count(c, "SELECT count(*) FROM sort_answers"), 0);
+        // Flags changed without a newer timestamp also count as an edit.
+        answer(&mut ctx, None, "app:zzb", review::Answer::Hobby).unwrap();
+        ctx.db
+            .conn()
+            .execute("UPDATE rules SET non_work = 0 WHERE pattern = 'zzb'", [])
+            .unwrap();
+        assert_eq!(
+            undo_answer(&mut ctx, None).unwrap(),
+            Some(review::UndoNote::RuleChanged)
+        );
     }
 }

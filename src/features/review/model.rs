@@ -80,10 +80,12 @@ pub enum UndoNote {
     Undone,
     /// Rule removed, but text it already scrubbed stays gone.
     ScrubKept,
+    /// The rule was edited after the answer: kept as it is, only the answer undone.
+    RuleChanged,
 }
 
 /// The newest `sort_answers` row.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LastAnswer {
     pub id: i64,
     pub blocked: bool,
@@ -91,6 +93,10 @@ pub struct LastAnswer {
     pub scrub_pending: bool,
     /// `(topic_id, flags, confirmed_at)` of the rule the answer overwrote.
     pub prior: Option<(Option<i64>, i64, i64)>,
+    /// `sort_answers.answer`: `work`, `hobby`, `blocked` or `later`.
+    pub answer: String,
+    /// UTC unix ms.
+    pub created_at: i64,
 }
 
 /// Every failure the review feature can report.
