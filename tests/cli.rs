@@ -448,6 +448,8 @@ fn watch_prunes(name: &str, config: Option<&str>, date: &str) -> (bool, String) 
         .env("XDG_CONFIG_HOME", dir.join("config"))
         .env("XDG_STATE_HOME", dir.join("state"))
         .env("XDG_RUNTIME_DIR", &runtime)
+        .env_remove("HYPRLAND_INSTANCE_SIGNATURE")
+        .env_remove("WAYLAND_SOCKET")
         .env_remove("WAYLAND_DISPLAY")
         .stderr(Stdio::piped())
         .spawn()
@@ -460,7 +462,7 @@ fn watch_prunes(name: &str, config: Option<&str>, date: &str) -> (bool, String) 
             break;
         }
     }
-    child.kill().unwrap();
+    let _ = child.kill();
     let out = child.wait_with_output().unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
     (gone, String::from_utf8_lossy(&out.stderr).into_owned())
