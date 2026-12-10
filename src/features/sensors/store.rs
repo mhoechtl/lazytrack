@@ -239,11 +239,12 @@ pub fn coverage_end(conn: &Connection, sensor: &str, ts: i64) -> Result<Option<i
         .optional()?)
 }
 
-/// Unredacted `window` rows of sensor sources: `(id, data_json)`.
+/// Unredacted `window` rows of sensor sources, expired ones (app class kept) too:
+/// `(id, data_json)`.
 pub fn unredacted_windows(conn: &Connection) -> Result<Vec<(i64, String)>> {
     let mut stmt = conn.prepare(
         "SELECT id, data_json FROM events
-         WHERE source LIKE 'sensor:%' AND kind = 'window' AND text_state = 0",
+         WHERE source LIKE 'sensor:%' AND kind = 'window' AND text_state IN (0, 2)",
     )?;
     let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -262,7 +263,7 @@ pub fn redacted_by(conn: &Connection, rule: i64) -> Result<bool> {
 pub fn redact_id(conn: &Connection, id: i64, rule: i64) -> Result<()> {
     conn.execute(
         "UPDATE events SET data_json = '{}', text_state = 1, redact_rule_id = ?2
-         WHERE id = ?1 AND text_state = 0",
+         WHERE id = ?1 AND text_state IN (0, 2)",
         params![id, rule],
     )?;
     Ok(())

@@ -3110,6 +3110,29 @@ mod tests {
         assert_eq!(run_pending_scrubs(&mut ctx).unwrap(), 0, "flag cleared");
     }
 
+    #[test]
+    fn block_after_expiry_scrubs_the_kept_app() {
+        let mut ctx = sort_ctx(open_in_memory().unwrap(), T);
+        put_window(ctx.db.conn(), T - 60 * MIN, T - 30 * MIN, "zzapp", None);
+        ctx.db
+            .conn()
+            .execute(
+                "UPDATE events SET text_state = 2, data_json = json_object('app', 'zzapp')",
+                [],
+            )
+            .unwrap();
+        answer(&mut ctx, None, "app:zzapp", review::Answer::Blocked).unwrap();
+        run_pending_scrubs(&mut ctx).unwrap();
+        let c = ctx.db.conn();
+        assert_eq!(
+            count(
+                c,
+                "SELECT count(*) FROM events WHERE data_json LIKE '%zzapp%'"
+            ),
+            0
+        );
+    }
+
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("lt-sort-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
