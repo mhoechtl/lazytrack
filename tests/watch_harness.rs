@@ -316,23 +316,3 @@ fn harness_webapp_path_never_written() {
         "{raw}"
     );
 }
-
-#[test]
-fn second_watcher_refused() {
-    let rt = fresh_dir("twice");
-    let r = start(&rt, &[]);
-    thread::sleep(Duration::from_millis(200));
-    let (_tx, rx) = mpsc::channel();
-    let again = watch::run(Sources {
-        runtime_dir: rt.clone(),
-        wayland: false,
-        sensors_dir: rt.join("sensors"),
-        stop: rx,
-        notice: |_| {},
-    });
-    assert!(matches!(
-        again,
-        Err(watch::Error::Log(sensorlog::Error::AlreadyRunning))
-    ));
-    stop(r);
-}

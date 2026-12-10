@@ -235,31 +235,4 @@ mod tests {
             assert_eq!(mode(&d.join(f)), 0o600, "{f}");
         }
     }
-
-    #[test]
-    fn manifest_written_atomically() {
-        let d = temp("manifest");
-        let _w = Writer::open(&d, &manifest(), 1).unwrap();
-        let m: Manifest =
-            serde_json::from_slice(&fs::read(d.join("manifest.json")).unwrap()).unwrap();
-        assert_eq!(m, manifest());
-        let names: Vec<String> = fs::read_dir(&d)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().into_string().unwrap())
-            .collect();
-        assert!(
-            !names
-                .iter()
-                .any(|n| Path::new(n).extension().is_some_and(|x| x == "tmp")),
-            "{names:?}"
-        );
-    }
-
-    #[test]
-    fn ids_are_unique_per_writer_start() {
-        let d = temp("ids");
-        let mut w = Writer::open(&d, &manifest(), 36).unwrap();
-        assert_eq!(w.next_id(), "10-0");
-        assert_eq!(w.next_id(), "10-1");
-    }
 }

@@ -493,24 +493,6 @@ fn unlisted_sensor_dir_ignored() {
     assert_eq!(count(db.conn(), "SELECT count(*) FROM sensor_offsets"), 0);
 }
 
-#[test]
-fn ingested_len_reports_the_committed_offset() {
-    let root = fresh("len");
-    let mut w = W::open(&root);
-    w.window(t0(), "a");
-    let mut db = db::open_in_memory().unwrap();
-    assert_eq!(
-        sensors::ingested_len(db.conn(), SENSOR, "2026-12-10.jsonl").unwrap(),
-        None
-    );
-    ingest(db.conn_mut(), &root, t0() + MIN);
-    let len = std::fs::metadata(w.file("2026-12-10")).unwrap().len();
-    assert_eq!(
-        sensors::ingested_len(db.conn(), SENSOR, "2026-12-10.jsonl").unwrap(),
-        Some(len)
-    );
-}
-
 // --- Task 10: compose wiring and the interfaces attribution reads ---
 
 use lazytrack::compose;

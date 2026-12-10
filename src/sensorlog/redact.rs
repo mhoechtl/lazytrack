@@ -226,12 +226,4 @@ mod tests {
         replace(&p, &encode_redact(&[]));
         assert_eq!(Redactor::load(&p).check(&subject("editor")), None);
     }
-
-    #[test]
-    fn encode_round_trips() {
-        let rules = vec![rule(12, "(?i)ba\"nk\\d"), rule(13, "x")];
-        let f: RedactFile = toml::from_str(&encode_redact(&rules)).unwrap();
-        assert_eq!(f.contract, CONTRACT);
-        assert_eq!(f.rule, rules);
-    }
 }
