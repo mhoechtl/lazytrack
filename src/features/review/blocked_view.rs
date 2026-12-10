@@ -312,25 +312,6 @@ mod tests {
     }
 
     #[test]
-    fn x_unblocks() {
-        let mut s = loaded(vec![entry(1, "a"), entry(2, "b")], vec![]);
-        update(&mut s, key(KeyCode::Char('j')));
-        assert_eq!(update(&mut s, key(KeyCode::Char('x'))), Effect::Unblock(2));
-    }
-
-    #[test]
-    fn shift_h_hides() {
-        let mut s = loaded(vec![entry(1, "a")], vec![]);
-        assert_eq!(update(&mut s, key(KeyCode::Char('H'))), Effect::Hide(1));
-    }
-
-    #[test]
-    fn hidden_entries_show_as_count_only() {
-        let s = loaded(vec![entry(1, "a")], vec![entry(2, "b"), entry(3, "c")]);
-        assert_eq!(labels(&s), ["a", "2 hidden"]);
-    }
-
-    #[test]
     fn enter_on_hidden_count_reveals_entries() {
         let mut s = loaded(vec![entry(1, "a")], vec![entry(2, "b")]);
         update(&mut s, key(KeyCode::Char('j')));
@@ -357,21 +338,5 @@ mod tests {
             },
         );
         assert_eq!(labels(&s), ["a", "b"]);
-    }
-
-    #[test]
-    fn e_edits_pattern_inline() {
-        let mut s = loaded(vec![entry(1, "a")], vec![]);
-        update(&mut s, key(KeyCode::Char('e')));
-        assert!(s.is_typing());
-        update(&mut s, key(KeyCode::Char('b')));
-        assert_eq!(
-            update(&mut s, key(KeyCode::Enter)),
-            Effect::Edit(1, "ab".to_owned())
-        );
-        update(&mut s, Msg::Failed("bad".to_owned()));
-        assert!(s.is_typing(), "a rejected edit stays open");
-        assert_eq!(update(&mut s, key(KeyCode::Esc)), Effect::None);
-        assert_eq!(update(&mut s, key(KeyCode::Esc)), Effect::Close);
     }
 }

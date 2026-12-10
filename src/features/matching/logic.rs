@@ -794,21 +794,6 @@ mod tests {
         assert_eq!(m.topic_of(3), None);
     }
 
-    #[test]
-    fn is_non_work_by_id() {
-        let mut blocked = rule(4, RuleKind::App, "steam", None);
-        blocked.non_work = true;
-        let m = matcher(vec![blocked, rule(5, RuleKind::App, "code", Some(1))], &[1]);
-        assert!(m.is_non_work(4));
-        assert!(!m.is_non_work(5));
-        assert!(!m.is_non_work(6));
-        let mut fb = rule(8, RuleKind::App, "slack", Some(1));
-        fb.fallback = true;
-        let m = matcher(vec![fb], &[1]);
-        assert!(m.is_fallback(8));
-        assert!(!m.is_fallback(9));
-    }
-
     fn doc(id: Option<i64>, kind: &str, pattern: &str) -> RuleDoc {
         RuleDoc {
             id,

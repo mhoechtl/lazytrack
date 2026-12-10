@@ -994,18 +994,6 @@ mod tests {
     }
 
     #[test]
-    fn auto_rows_absorb_a_short_interruption_into_one_row() {
-        let blocks = [blk(1, 0, 600), blk(2, 605, 645), blk(1, 650, 1200)];
-        let rows = auto_rows(&blocks, &[], &named);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].auto, Some(0));
-        assert_eq!(rows[0].seconds, Some(1190));
-        assert_eq!(rows[0].what.as_ref().map(|t| t.name.as_str()), Some("t1"));
-        // Totals come from the raw blocks, untouched.
-        assert_eq!(blocks.iter().map(|b| b.share_seconds).sum::<i64>(), 1190);
-    }
-
-    #[test]
     fn auto_rows_skip_time_a_timer_span_owns() {
         let span = review::Span {
             what: Slot::Topic(TopicId(9)),

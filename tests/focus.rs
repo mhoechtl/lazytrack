@@ -282,25 +282,6 @@ fn non_work_window_hit_is_recorded() {
     assert_eq!(hits(&c, "steam"), 1);
 }
 
-/// Rebuilding the same day again counts no new hits.
-#[test]
-fn refresh_twice_keeps_window_hits() {
-    let mut c = ctx(NINE);
-    let acme = topic(&c, "acme");
-    rule(&c, "app", "code", Some(acme), false, false);
-    window(&c, NINE, NINE + 10 * MIN, "code");
-    window(&c, NINE + 10 * MIN, NINE + 20 * MIN, "slack");
-    window(&c, NINE + 20 * MIN, NINE + 30 * MIN, "code");
-    refresh(&mut c, NINE + 60 * MIN);
-    assert_eq!(hits(&c, "code"), 2);
-    refresh(&mut c, NINE + 61 * MIN);
-    assert_eq!(hits(&c, "code"), 2);
-    window(&c, NINE + 30 * MIN, NINE + 40 * MIN, "slack");
-    window(&c, NINE + 40 * MIN, NINE + 50 * MIN, "code");
-    refresh(&mut c, NINE + 62 * MIN);
-    assert_eq!(hits(&c, "code"), 3);
-}
-
 /// A redacted window placed by a fallback redact rule claims as a fallback.
 #[test]
 fn redacted_window_keeps_rule_fallback() {

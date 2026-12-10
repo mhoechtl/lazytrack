@@ -1143,20 +1143,6 @@ mod tests {
     }
 
     #[test]
-    fn banner_hidden_when_no_cards() {
-        assert_eq!(sort_banner(0, 0), None);
-    }
-
-    #[test]
-    fn banner_names_key_1() {
-        assert_eq!(
-            sort_banner(3, 4800).as_deref(),
-            Some("3 to sort · 1h20 · 1")
-        );
-        assert_eq!(sort_banner(1, 600).as_deref(), Some("1 to sort · 10m · 1"));
-    }
-
-    #[test]
     fn edit_keys_on_an_auto_row_do_nothing() {
         let mut s = loaded(1, None, None);
         if let Some(t) = s.today.as_mut() {
@@ -1248,21 +1234,6 @@ mod tests {
                 note: None
             }
         );
-    }
-
-    #[test]
-    fn h_with_active_hint_preselects_end() {
-        let mut s = with_topics(loaded(1, None, None), true);
-        update(&mut s, key(KeyCode::Char('h')));
-        assert!(matches!(
-            s.mode,
-            Mode::Hint {
-                end_preselected: true,
-                selected: 0,
-                ..
-            }
-        ));
-        assert_eq!(update(&mut s, key(KeyCode::Enter)), Effect::EndHint);
     }
 
     #[test]

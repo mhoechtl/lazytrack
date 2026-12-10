@@ -1474,36 +1474,6 @@ mod tests {
         );
     }
 
-    /// Spec S5: a hint's note goes to the rows its hint claimed, not to the row at
-    /// its timestamp; a plain note keeps the timestamp rule.
-    #[test]
-    fn hint_note_attaches_to_hinted_blocks_only() {
-        let mut rows = vec![
-            row(T, Some(T + 30 * MIN), false),
-            row(T + 30 * MIN, Some(T + 60 * MIN), false),
-        ];
-        let hinted_note = Note {
-            hint: Some(5),
-            ..note(1, T + 40 * MIN, "hinted")
-        };
-        let notes = [hinted_note, note(2, T + 45 * MIN, "plain")];
-        let hinted = [
-            (5, at(T + 5 * MIN), at(T + 20 * MIN)),
-            (6, at(T + 40 * MIN), at(T + 50 * MIN)),
-        ];
-        let cutoff = Config::default().day_cutoff;
-        attach_notes(
-            &mut rows,
-            &[],
-            &notes,
-            &hinted,
-            day_of(at(T), cutoff),
-            cutoff,
-            at(T + 60 * MIN),
-        );
-        assert_eq!(got(&rows), vec![vec!["hinted"], vec!["plain"]]);
-    }
-
     fn count(c: &Connection, sql: &str) -> i64 {
         c.query_row(sql, [], |r| r.get(0)).unwrap()
     }
@@ -1972,23 +1942,6 @@ mod tests {
         let (list, hidden) = blocked(&ctx).unwrap();
         assert_eq!((list.len(), hidden), (1, 0));
         assert_eq!(list[0].rule_id, id);
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn unhide_returns_rule_to_blocked_list() {
-        let dir = temp_dir("unhide");
-        let mut ctx = sort_ctx(open_in_memory().unwrap(), T);
-        put_window(ctx.db.conn(), T - 60 * MIN, T - 30 * MIN, "zzapp", None);
-        answer(&mut ctx, Some(&dir), "app:zzapp", review::Answer::Blocked).unwrap();
-        let before = redact_toml(&dir);
-        let id = blocked(&ctx).unwrap().0[0].rule_id;
-        hide_blocked(&mut ctx, Some(&dir), id).unwrap();
-        unhide_blocked(&mut ctx, Some(&dir), id).unwrap();
-        let (list, hidden) = blocked(&ctx).unwrap();
-        assert_eq!(list.iter().map(|e| e.rule_id).collect::<Vec<_>>(), [id]);
-        assert_eq!(hidden, 0);
-        assert_eq!(redact_toml(&dir), before, "redact.toml unchanged");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

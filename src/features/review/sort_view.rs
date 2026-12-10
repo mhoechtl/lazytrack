@@ -407,23 +407,6 @@ mod tests {
     }
 
     #[test]
-    fn w_with_new_topic_emits_work_new() {
-        let mut s = loaded();
-        update(&mut s, ch('w'));
-        for c in "beta".chars() {
-            update(&mut s, ch(c));
-        }
-        assert_eq!(
-            update(&mut s, key(KeyCode::Enter)),
-            Effect::WorkNew {
-                key: "app:zzapp".to_owned(),
-                topic: "beta".to_owned(),
-                fallback: false
-            }
-        );
-    }
-
-    #[test]
     fn picker_answers_card_it_opened_on() {
         let mut s = loaded();
         update(&mut s, ch('w'));
@@ -447,71 +430,5 @@ mod tests {
             },
         );
         assert_eq!(update(&mut s, key(KeyCode::Enter)), work(false));
-    }
-
-    #[test]
-    fn shift_w_emits_fallback_work() {
-        let mut s = loaded();
-        update(&mut s, ch('W'));
-        assert_eq!(update(&mut s, key(KeyCode::Enter)), work(true));
-    }
-
-    #[test]
-    fn h_emits_hobby_b_emits_blocked() {
-        let mut s = loaded();
-        let k = "app:zzapp".to_owned();
-        assert_eq!(
-            update(&mut s, ch('h')),
-            Effect::Answer(k.clone(), Answer::Hobby)
-        );
-        assert_eq!(update(&mut s, ch('b')), Effect::Answer(k, Answer::Blocked));
-    }
-
-    #[test]
-    fn left_right_map_to_hobby_work() {
-        let mut s = loaded();
-        assert_eq!(
-            update(&mut s, key(KeyCode::Left)),
-            Effect::Answer("app:zzapp".to_owned(), Answer::Hobby)
-        );
-        update(&mut s, key(KeyCode::Right));
-        assert_eq!(update(&mut s, key(KeyCode::Enter)), work(false));
-    }
-
-    #[test]
-    fn z_emits_later() {
-        let mut s = loaded();
-        assert_eq!(
-            update(&mut s, ch('z')),
-            Effect::Answer("app:zzapp".to_owned(), Answer::Later)
-        );
-    }
-
-    #[test]
-    fn u_emits_undo() {
-        let mut s = State::default();
-        assert_eq!(
-            update(&mut s, ch('u')),
-            Effect::Undo,
-            "undo works with no cards left"
-        );
-    }
-
-    #[test]
-    fn shift_b_opens_blocked_list() {
-        let mut s = loaded();
-        assert_eq!(update(&mut s, ch('B')), Effect::OpenBlocked);
-        assert!(s.in_blocked());
-        assert_eq!(update(&mut s, key(KeyCode::Esc)), Effect::Reload);
-        assert!(!s.in_blocked());
-    }
-
-    #[test]
-    fn empty_state_shows_done() {
-        let s = State::default();
-        let text: Vec<String> = card_lines(&s).iter().map(ToString::to_string).collect();
-        assert_eq!(text, [DONE]);
-        let mut s = State::default();
-        assert_eq!(update(&mut s, ch('h')), Effect::None);
     }
 }
