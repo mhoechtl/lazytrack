@@ -1578,7 +1578,8 @@ pub fn report(
 
 /// Refresh `day`, then gather everything [`tidy::logic::tidy`] reads: blocks, breaks,
 /// away spans, one session row per Claude session, notes, branch notes (the derived
-/// text reports show, never a raw branch) and topic names. The [`tidy::service`]
+/// text reports show, never a raw branch), topic names and tentative meetings as
+/// gap-fill guesses. The [`tidy::service`]
 /// callback ([`tidy::service::Gather`]).
 pub fn tidy_input(ctx: &mut Ctx, day: Day) -> std::result::Result<tidy::TidyInput, tidy::Error> {
     refresh(ctx, &[day])?;
@@ -1614,6 +1615,10 @@ pub fn tidy_input(ctx: &mut Ctx, day: Day) -> std::result::Result<tidy::TidyInpu
         .into_iter()
         .map(|t| (t.id.0, tidy::UserText::topic(&t.name)))
         .collect();
+    let guesses = tentative_guesses(ctx, day)?
+        .into_iter()
+        .map(|(s, e, t)| (s, e, t.0))
+        .collect();
     Ok(tidy::TidyInput {
         day,
         blocks,
@@ -1623,8 +1628,7 @@ pub fn tidy_input(ctx: &mut Ctx, day: Day) -> std::result::Result<tidy::TidyInpu
         branch_notes,
         notes,
         names,
-        // Seam: plan 05 (calendar) fills tentative meetings here.
-        guesses: Vec::new(),
+        guesses,
         round_minutes: ctx.config.round_minutes,
         min_minutes: ctx.config.min_minutes,
     })
@@ -4284,6 +4288,38 @@ mod tidy_tests {
             Err(review::Error::UndoBlocked)
         ));
         assert!(tidy::service::is_locked(&ctx, day()).unwrap());
+    }
+
+    #[test]
+    fn tentative_meeting_in_gap_is_gap_guess() {
+        let mut ctx = ctx_at(T);
+        timer(&mut ctx, "a", 0, 30, T);
+        timer(&mut ctx, "a", 60, 90, T + 3 * DAY);
+        let c = ctx.db.conn();
+        c.execute_batch(
+            "INSERT INTO topics(name, created_at_ts) VALUES ('beta', 0);
+             INSERT INTO rules(kind, pattern, topic_id, created_at_ts, confirmed_at_ts)
+               VALUES ('calendar_title', 'review', 2, 0, 0);
+             INSERT INTO calendar_sources(kind, url, created_ms) VALUES ('file', '/x', 0);",
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO calendar_events(source_id, uid, start_ms, end_ms, title, tentative, day)
+             VALUES (1, 'u', ?1, ?2, 'review', 1, '2026-03-10')",
+            (T + 40 * MIN, T + 50 * MIN),
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO events(ts, utc_offset, duration_ms, source, kind, data_json, dedup)
+             VALUES (?1, 0, ?2, 'sensor:hyprland', 'afk', '{\"status\":\"afk\"}', ?1)",
+            (T + 30 * MIN, 30 * MIN),
+        )
+        .unwrap();
+        let input = gather(&mut ctx, day()).unwrap();
+        let t = tidy::logic::tidy(&input);
+        let g = t.rows.iter().position(|r| r.kind == RowKind::Gap).unwrap();
+        let before = g.checked_sub(1).map(|i| &t.rows[i]);
+        assert_eq!(tidy::logic::gap_guess(&input, &t.rows[g], before), Some(2));
     }
 
     #[test]
