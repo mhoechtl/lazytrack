@@ -11,7 +11,7 @@ use super::error::{Error, Result};
 use super::xdg_dir;
 
 /// Wait this long on a locked database before failing.
-const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
+pub const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 /// The hook gives up on a locked database quickly; the drain redacts later anyway.
 const READ_ONLY_BUSY_TIMEOUT: Duration = Duration::from_millis(50);
 

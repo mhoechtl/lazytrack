@@ -1,8 +1,10 @@
-//! The only code touching `days`.
+//! The only code touching `days`, and the one that rewrites sensor rows in `events` when
+//! their raw text expires.
 
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use super::model::{Error, Result};
+use crate::core::hash::event_dedup;
 use crate::core::time::Day;
 
 fn day_text(d: Day) -> String {
@@ -85,6 +87,66 @@ pub fn mark_expired(conn: &Connection, day: Day, now: jiff::Timestamp) -> Result
         (day_text(day), now.as_millisecond()),
     )?;
     Ok(())
+}
+
+/// Whether `day`'s raw text already expired.
+pub fn is_expired(conn: &Connection, day: Day) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM days WHERE day = ?1 AND expired_at_ts IS NOT NULL)",
+        [day_text(day)],
+        |r| r.get(0),
+    )?)
+}
+
+/// One sensor row not yet expired: `(id, ts, utc_offset, source, kind, data_json)`.
+pub type SensorRow = (i64, i64, i32, String, String, String);
+
+/// Sensor rows (`sensor:*`) in `[from, to)` UTC ms whose text has not expired.
+pub fn unexpired_sensor_rows(conn: &Connection, from: i64, to: i64) -> Result<Vec<SensorRow>> {
+    let mut st = conn.prepare(
+        "SELECT id, ts, utc_offset, source, kind, data_json FROM events
+         WHERE source LIKE 'sensor:%' AND ts >= ?1 AND ts < ?2 AND text_state <> 2
+         ORDER BY id",
+    )?;
+    let rows = st
+        .query_map(params![from, to], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// Store a row's expired `data_json` (`text_state = 2`) with its dedup rehashed, as
+/// `agent::store::rewrite_redacted` does. When an identical row already exists (the dedup
+/// index), this one is deleted instead: both said the same.
+pub fn rewrite_expired(
+    conn: &Connection,
+    id: i64,
+    source: &str,
+    kind: &str,
+    data: &str,
+) -> Result<()> {
+    let r = conn.execute(
+        "UPDATE events SET data_json = ?2, text_state = 2, dedup = ?3 WHERE id = ?1",
+        params![id, data, event_dedup(source, kind, data)],
+    );
+    match r {
+        Ok(_) => Ok(()),
+        Err(rusqlite::Error::SqliteFailure(e, _))
+            if e.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE =>
+        {
+            conn.execute("DELETE FROM events WHERE id = ?1", [id])?;
+            Ok(())
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 #[cfg(test)]

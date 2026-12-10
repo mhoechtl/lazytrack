@@ -177,6 +177,41 @@ pub fn session_rows(lanes: &[LaneRow], agent_only: &[AgentOnly]) -> Vec<SessionR
     rows
 }
 
+/// Whether `expired` holds for every tracking day from the first to the last of these
+/// `(start_ts, utc_offset)` turns. No turns, or one out of range: `false` (keep the text).
+pub fn all_days_expired(
+    starts: &[(i64, i32)],
+    cutoff: crate::core::time::Cutoff,
+    expired: &dyn Fn(crate::core::time::Day) -> bool,
+) -> bool {
+    let days: Option<Vec<crate::core::time::Day>> = starts
+        .iter()
+        .map(|&(ts, off)| crate::core::time::row_day(ts, off, cutoff))
+        .collect();
+    let Some(days) = days else {
+        return false;
+    };
+    let (Some(first), Some(last)) = (
+        days.iter().map(|d| d.0).min(),
+        days.iter().map(|d| d.0).max(),
+    ) else {
+        return false;
+    };
+    let mut d = first;
+    loop {
+        if !expired(crate::core::time::Day(d)) {
+            return false;
+        }
+        if d >= last {
+            return true;
+        }
+        match d.tomorrow() {
+            Ok(n) => d = n,
+            Err(_) => return false,
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {

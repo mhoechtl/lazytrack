@@ -32,6 +32,32 @@ pub fn day_of(ts: Instant, cutoff: Cutoff) -> Day {
     }
 }
 
+/// Largest distance of any UTC offset from UTC (+14:00), in ms.
+const MAX_OFFSET_MS: i64 = 14 * 3_600_000;
+
+/// UTC ms range `[from, to)` holding every instant that belongs to `day` under any
+/// UTC offset. Callers select rows in it and keep those [`row_day`] puts in `day`, so a
+/// row's day follows its own offset, not the current one.
+pub fn day_span_any_offset(day: Day, cutoff: Cutoff) -> Result<(i64, i64), jiff::Error> {
+    let utc = jiff::tz::Offset::UTC;
+    let start = utc.to_timestamp(day.0.to_datetime(cutoff.0))?;
+    let end = utc.to_timestamp(day.0.tomorrow()?.to_datetime(cutoff.0))?;
+    Ok((
+        start.as_millisecond() - MAX_OFFSET_MS,
+        end.as_millisecond() + MAX_OFFSET_MS,
+    ))
+}
+
+/// Tracking day of a stored `(ts ms, utc_offset s)` row; `None` when out of range.
+#[must_use]
+pub fn row_day(ts: i64, offset: i32, cutoff: Cutoff) -> Option<Day> {
+    let i = Instant {
+        utc: jiff::Timestamp::from_millisecond(ts).ok()?,
+        offset: jiff::tz::Offset::from_seconds(offset).ok()?,
+    };
+    Some(day_of(i, cutoff))
+}
+
 /// Source of "now". Logic takes a `Clock` instead of reading the wall clock.
 pub trait Clock {
     fn now(&self) -> Instant;

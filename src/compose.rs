@@ -653,6 +653,47 @@ pub fn refresh(ctx: &mut Ctx, days: &[Day]) -> std::result::Result<(), review::E
     Ok(())
 }
 
+/// Rows changed by expiring one day: sensor events, claude events, sessions, turns.
+pub type ExpiryStats = (usize, usize, usize, usize);
+
+/// Expire the raw text of one locked day in the caller's transaction: each feature
+/// strips its own rows, then the day is marked expired. A second run changes nothing.
+fn expire_day(
+    conn: &Connection,
+    day: Day,
+    cutoff: Cutoff,
+    now: jiff::Timestamp,
+) -> retention::Result<ExpiryStats> {
+    let sensors = retention::expire_events(conn, day, cutoff)?;
+    let events = claude::expire_events(conn, day, cutoff)?;
+    // A failed lookup counts as not expired: session text is kept, never lost early.
+    let expired = |d: Day| d == day || retention::is_expired(conn, d).unwrap_or(false);
+    let (sessions, turns) = agent::expire_text(conn, day, cutoff, &expired)?;
+    retention::mark_expired(conn, day, now)?;
+    Ok((sensors, events, sessions, turns))
+}
+
+/// Expire the raw text of every locked day whose lock is older than
+/// `raw_retention_days`, one transaction per day, then checkpoint the WAL so the text
+/// leaves the `-wal` file too. Returns how many days expired. Unlocked days never expire.
+pub fn expire_due(ctx: &mut Ctx) -> retention::Result<usize> {
+    let now = ctx.clock.now();
+    let cutoff = ctx.config.day_cutoff;
+    let due = retention::due_days(
+        ctx.db.conn(),
+        retention::retention_cutoff(now, ctx.config.raw_retention_days),
+    )?;
+    for &day in &due {
+        let tx = ctx.db.conn_mut().transaction()?;
+        expire_day(&tx, day, cutoff, now.utc)?;
+        tx.commit()?;
+    }
+    if !due.is_empty() {
+        retention::checkpoint(ctx.db.conn())?;
+    }
+    Ok(due.len())
+}
+
 /// Today and yesterday: the days a fresh ingest can touch.
 #[must_use]
 pub fn open_days(ctx: &Ctx) -> Vec<Day> {
@@ -2393,5 +2434,244 @@ mod tests {
             undo_answer(&mut ctx, None).unwrap(),
             Some(review::UndoNote::Undone)
         );
+    }
+
+    const DAY: i64 = 86_400_000;
+
+    fn ctx_at(ms: i64) -> Ctx {
+        Ctx {
+            db: open_in_memory().unwrap(),
+            clock: Box::new(FixedClock(at(ms))),
+            config: Config::default(),
+        }
+    }
+
+    fn sensor_event(c: &Connection, ts: i64, title: &str, ext: &str) {
+        c.execute(
+            "INSERT INTO events(ts, utc_offset, source, kind, data_json, dedup, ext_id) \
+             VALUES (?1, 0, 'sensor:hyprland', 'window', ?2, ?3, ?4)",
+            rusqlite::params![
+                ts,
+                format!(r#"{{"app":"x","title":"{title}","domain":"h.io"}}"#),
+                crate::core::hash::event_dedup("sensor:hyprland", "window", ext),
+                ext
+            ],
+        )
+        .unwrap();
+    }
+
+    fn claude_event(c: &Connection, ts: i64, session: &str) {
+        let data = format!(
+            r#"{{"session_id":"{session}","kind":"Stop","cwd":"/secret","title":"secret"}}"#
+        );
+        c.execute(
+            "INSERT INTO events(ts, utc_offset, source, kind, stream, data_json, dedup) \
+             VALUES (?1, 0, 'claude', 'Stop', ?2, ?3, ?4)",
+            rusqlite::params![
+                ts,
+                session,
+                data,
+                crate::core::hash::event_dedup("claude", "Stop", &data)
+            ],
+        )
+        .unwrap();
+    }
+
+    fn agent_session(c: &Connection, session: &str, turn_starts: &[i64]) {
+        c.execute(
+            "INSERT INTO agent_sessions(agent, session_id, cwd, branch, git_remote, \
+               started_at_ts, ended_at_ts, active_ms, title, topic_id) \
+             VALUES ('claude', ?1, '/secret', 'secret', 'git@secret', 0, 1, 1, 'secret', 7)",
+            [session],
+        )
+        .unwrap();
+        for &t in turn_starts {
+            c.execute(
+                "INSERT INTO agent_turns(agent, session_id, start_ts, end_ts, utc_offset, \
+                   source, branch) VALUES ('claude', ?1, ?2, ?3, 0, 'hook', 'secret')",
+                rusqlite::params![session, t, t + MIN],
+            )
+            .unwrap();
+        }
+    }
+
+    fn lock_day(c: &Connection, day: Day, at_ms: i64) {
+        c.execute("INSERT INTO batches(created_at_ts) VALUES (1)", [])
+            .unwrap();
+        let b = c.last_insert_rowid();
+        retention::lock(c, day, "{}", at(at_ms).utc, b).unwrap();
+    }
+
+    fn n_rows(c: &Connection, sql: &str) -> i64 {
+        c.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    fn expire(ctx: &mut Ctx, day: Day) -> ExpiryStats {
+        let cutoff = ctx.config.day_cutoff;
+        let tx = ctx.db.conn_mut().transaction().unwrap();
+        let st = expire_day(&tx, day, cutoff, at(T).utc).unwrap();
+        tx.commit().unwrap();
+        st
+    }
+
+    #[test]
+    fn expire_day_sets_text_state_2_and_nulls_session_text() {
+        let mut ctx = ctx_at(T);
+        let day = day_of(at(T), ctx.config.day_cutoff);
+        let c = ctx.db.conn();
+        sensor_event(c, T, "secret", "a-1");
+        claude_event(c, T, "s");
+        agent_session(c, "s", &[T]);
+        sensor_event(c, T + 2 * DAY, "outside", "a-2");
+        lock_day(c, day, T);
+        assert_eq!(expire(&mut ctx, day), (1, 1, 1, 1));
+        let c = ctx.db.conn();
+        assert_eq!(
+            n_rows(
+                c,
+                "SELECT count(*) FROM events WHERE ts = 1773136800000 AND text_state <> 2"
+            ),
+            0
+        );
+        assert_eq!(
+            n_rows(
+                c,
+                "SELECT count(*) FROM events WHERE data_json LIKE '%secret%'"
+            ),
+            0
+        );
+        assert_eq!(
+            n_rows(
+                c,
+                "SELECT count(*) FROM events WHERE text_state = 0 AND data_json LIKE '%outside%'"
+            ),
+            1,
+            "outside row untouched"
+        );
+        assert_eq!(
+            n_rows(
+                c,
+                "SELECT count(*) FROM agent_sessions WHERE title IS NULL AND cwd IS NULL \
+                      AND branch IS NULL AND git_remote IS NULL AND topic_id = 7"
+            ),
+            1
+        );
+        assert_eq!(
+            n_rows(
+                c,
+                "SELECT count(*) FROM agent_turns WHERE branch IS NOT NULL"
+            ),
+            0
+        );
+        assert_eq!(
+            n_rows(
+                c,
+                "SELECT count(*) FROM days WHERE expired_at_ts IS NOT NULL"
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn session_text_kept_until_all_touched_days_expired() {
+        let mut ctx = ctx_at(T);
+        let d = day_of(at(T), ctx.config.day_cutoff);
+        let d1 = day_of(at(T + DAY), ctx.config.day_cutoff);
+        let c = ctx.db.conn();
+        agent_session(c, "s", &[T, T + DAY]);
+        lock_day(c, d, T);
+        lock_day(c, d1, T);
+        let (_, _, sessions, turns) = expire(&mut ctx, d);
+        assert_eq!((sessions, turns), (0, 1));
+        let titled = "SELECT count(*) FROM agent_sessions WHERE title IS NOT NULL";
+        assert_eq!(n_rows(ctx.db.conn(), titled), 1, "D+1 not expired yet");
+        let (_, _, sessions, turns) = expire(&mut ctx, d1);
+        assert_eq!((sessions, turns), (1, 1));
+        assert_eq!(n_rows(ctx.db.conn(), titled), 0);
+    }
+
+    #[test]
+    fn expire_merges_duplicates_after_strip() {
+        let mut ctx = ctx_at(T);
+        let day = day_of(at(T), ctx.config.day_cutoff);
+        let c = ctx.db.conn();
+        sensor_event(c, T, "secret a", "a-1");
+        sensor_event(c, T, "secret b", "a-2");
+        lock_day(c, day, T);
+        assert_eq!(expire(&mut ctx, day).0, 2);
+        assert_eq!(n_rows(ctx.db.conn(), "SELECT count(*) FROM events"), 1);
+    }
+
+    #[test]
+    fn expire_twice_is_noop() {
+        let mut ctx = ctx_at(T);
+        let day = day_of(at(T), ctx.config.day_cutoff);
+        let c = ctx.db.conn();
+        sensor_event(c, T, "secret", "a-1");
+        claude_event(c, T, "s");
+        agent_session(c, "s", &[T]);
+        lock_day(c, day, T);
+        assert_ne!(expire(&mut ctx, day), (0, 0, 0, 0));
+        assert_eq!(expire(&mut ctx, day), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn expire_due_respects_lock_age() {
+        let mut ctx = ctx_at(T);
+        let cut = ctx.config.day_cutoff;
+        let old = day_of(at(T - 40 * DAY), cut);
+        let recent = day_of(at(T - 35 * DAY), cut);
+        let open = day_of(at(T - 45 * DAY), cut);
+        let c = ctx.db.conn();
+        for (ts, ext) in [
+            (T - 40 * DAY, "a-1"),
+            (T - 35 * DAY, "a-2"),
+            (T - 45 * DAY, "a-3"),
+        ] {
+            sensor_event(c, ts, "secret", ext);
+        }
+        lock_day(c, old, T - 31 * DAY);
+        lock_day(c, recent, T - 29 * DAY);
+        assert_eq!(expire_due(&mut ctx).unwrap(), 1);
+        let c = ctx.db.conn();
+        assert!(retention::is_expired(c, old).unwrap());
+        assert!(!retention::is_expired(c, recent).unwrap());
+        assert!(!retention::is_locked(c, open).unwrap());
+        assert_eq!(
+            n_rows(c, "SELECT count(*) FROM events WHERE text_state = 0"),
+            2
+        );
+        assert_eq!(expire_due(&mut ctx).unwrap(), 0, "nothing left due");
+    }
+
+    #[test]
+    fn checkpoint_busy_is_retried_then_left() {
+        let dir = std::env::temp_dir().join(format!("lt-ckpt-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("lazytrack.db");
+        let mut ctx = Ctx {
+            db: db::open(&path).unwrap(),
+            clock: Box::new(FixedClock(at(T))),
+            config: Config::default(),
+        };
+        let day = day_of(at(T - 40 * DAY), ctx.config.day_cutoff);
+        let c = ctx.db.conn();
+        sensor_event(c, T - 40 * DAY, "secret", "a-1");
+        lock_day(c, day, T - 31 * DAY);
+        let reader = Connection::open(&path).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        let _: i64 = reader
+            .query_row("SELECT count(*) FROM events", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            expire_due(&mut ctx).unwrap(),
+            1,
+            "busy checkpoint is no error"
+        );
+        reader.execute_batch("COMMIT").unwrap();
+        assert!(retention::is_expired(ctx.db.conn(), day).unwrap());
+        drop(reader);
+        drop(ctx);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
