@@ -1121,7 +1121,8 @@ fn draw(frame: &mut Frame, app: &App) {
     } else {
         view_hints
     };
-    let all: Vec<(&str, &str)> = view_hints.iter().chain(GLOBAL_HINTS).copied().collect();
+    // Globals first: on a narrow terminal the end of the line is cut, never `? help`.
+    let all: Vec<(&str, &str)> = GLOBAL_HINTS.iter().chain(view_hints).copied().collect();
     frame.render_widget(Paragraph::new(hint_line(&all)), hints);
     if app.help {
         draw_help(frame);
@@ -1134,6 +1135,8 @@ fn draw_help(frame: &mut Frame) {
         "S      stop",
         "b      break on / off",
         "n      add a note",
+        "h      context hint: topic + note (h again = end hint)",
+        "i      insert a past entry HH:MM-HH:MM topic",
         "j k    select row (↑ ↓ too); j at the end enters lane",
         "a r    in lane: pick topic, r = always this repo",
         "Enter  in lane: accept the suggested repo topic (and rule)",
@@ -1143,14 +1146,15 @@ fn draw_help(frame: &mut Frame) {
         "m      merge row with the next",
         "c      split row at HH:MM",
         "F2     in a picker: rename topic (taken name = merge, no undo)",
-        "u      undo last edit",
+        "u      undo last edit; on a locked day (Week, tidy): unlock it",
         "E      end running timer at last activity or HH:MM",
         "T      tidy: Today = nudged day or today; Week = selected",
-        "L      lock that day (approve; u unlocks); h l pick on Week",
+        "L      lock that day (approve, not after today); h l pick on Week",
         "t b l  in tidy, on a gap: topic (Enter empty = guess), break, leave",
         "d      in tidy: drop agent time inside idle",
         "w → W  on Sort: work (W = fallback); h ← hobby; b blocked",
-        "z u B  on Sort: later; undo last answer; Blocked list",
+        "z u B  on Sort: later; undo an answer of this visit; Blocked list",
+        "e x H  in Blocked: edit, unblock (y confirms), hide / unhide",
         "Tab    switch Sort / Today / Week (or 1, 2, 3)",
         "Esc    cancel input",
         "q      quit (timer keeps running)",
