@@ -14,10 +14,27 @@ pub enum RuleKind {
     GitRemote,
     /// Case-insensitive regex on the session title.
     TitleRegex,
+    /// Case-insensitive glob on the focused window's class.
+    App,
+    /// App glob in `pattern` plus a case-insensitive regex on the window title in
+    /// `title_regex`.
+    AppTitle,
+    /// Case-insensitive glob on the web-app domain the sensor parsed.
+    Domain,
+    /// Exact workspace name.
+    Workspace,
 }
 
 impl RuleKind {
-    pub const ALL: [Self; 3] = [Self::Cwd, Self::GitRemote, Self::TitleRegex];
+    pub const ALL: [Self; 7] = [
+        Self::Cwd,
+        Self::GitRemote,
+        Self::TitleRegex,
+        Self::App,
+        Self::AppTitle,
+        Self::Domain,
+        Self::Workspace,
+    ];
 
     #[must_use]
     pub fn as_str(self) -> &'static str {
@@ -25,7 +42,20 @@ impl RuleKind {
             Self::Cwd => "cwd",
             Self::GitRemote => "git_remote",
             Self::TitleRegex => "title_regex",
+            Self::App => "app",
+            Self::AppTitle => "app_title",
+            Self::Domain => "domain",
+            Self::Workspace => "workspace",
         }
+    }
+
+    /// Whether the rule matches focused windows rather than Claude sessions.
+    #[must_use]
+    pub fn is_window(self) -> bool {
+        matches!(
+            self,
+            Self::App | Self::AppTitle | Self::Domain | Self::Workspace
+        )
     }
 
     #[must_use]
@@ -34,7 +64,8 @@ impl RuleKind {
     }
 }
 
-/// One stored rule.
+/// One stored rule. Its flags mirror the `rules` columns one to one.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rule {
     pub id: i64,
@@ -50,6 +81,13 @@ pub struct Rule {
     /// Regex that pulls the note out of a branch name for sessions this rule placed,
     /// instead of [`DEFAULT_NOTE_REGEX`](super::logic::DEFAULT_NOTE_REGEX).
     pub note_regex: Option<String>,
+    /// A window hit of this rule ranks below a context hint (spec S3 rank 7). Privacy
+    /// flags apply regardless.
+    pub fallback: bool,
+    /// Left out of every view and of `rules edit`; still matches.
+    pub hidden: bool,
+    /// Title regex of an `app_title` rule; `None` for every other kind.
+    pub title_regex: Option<String>,
 }
 
 /// What a session offers for matching. Text never leaves this struct.
@@ -67,9 +105,27 @@ pub struct Hit {
     pub topic_id: i64,
 }
 
+/// What a focused window offers for matching. Empty or missing text never matches.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WindowSubject<'a> {
+    pub app: Option<&'a str>,
+    pub title: Option<&'a str>,
+    pub domain: Option<&'a str>,
+    pub workspace: Option<&'a str>,
+}
+
+/// A window rule that assigns a topic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowHit {
+    pub rule_id: i64,
+    pub topic_id: i64,
+    pub fallback: bool,
+}
+
 /// Rules compiled once, with the set of active topics.
 pub struct Matcher {
-    pub(super) rules: Vec<(Rule, Regex)>,
+    /// Each rule with its pattern regex and, for `app_title`, its title regex.
+    pub(super) rules: Vec<(Rule, Regex, Option<Regex>)>,
     pub(super) active: HashSet<i64>,
     /// Compiled `note_regex` of the rules that have a valid one.
     pub(super) notes: Vec<(i64, Regex)>,
@@ -92,6 +148,10 @@ pub struct RuleDoc {
     pub non_work: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note_regex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_regex: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fallback: bool,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]

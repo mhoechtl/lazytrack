@@ -6,7 +6,9 @@ use std::collections::{HashMap, HashSet};
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 
-use super::model::{Diff, Hit, Matcher, Rule, RuleDoc, RuleError, RuleKind, Subject};
+use super::model::{
+    Diff, Hit, Matcher, Rule, RuleDoc, RuleError, RuleKind, Subject, WindowHit, WindowSubject,
+};
 
 /// Upper bound on a compiled rule, so a pathological pattern cannot eat memory.
 const REGEX_SIZE_LIMIT: usize = 1 << 20;
@@ -103,24 +105,67 @@ pub fn normalize_remote(url: &str) -> String {
     }
 }
 
-/// Compile one pattern. `None` when it does not compile.
+/// Translate a window glob (app class, domain) into an anchored regex: `*` is any run
+/// of characters, `?` one character, no `~` expansion. `None` for an empty glob.
+#[must_use]
+pub fn window_glob_regex(glob: &str) -> Option<String> {
+    if glob.is_empty() {
+        return None;
+    }
+    let mut re = String::from("^");
+    for c in glob.chars() {
+        match c {
+            '*' => re.push_str(".*"),
+            '?' => re.push('.'),
+            c => re.push_str(&regex::escape(c.encode_utf8(&mut [0; 4]))),
+        }
+    }
+    re.push('$');
+    Some(re)
+}
+
+fn ci_regex(src: &str) -> Option<Regex> {
+    RegexBuilder::new(src)
+        .case_insensitive(true)
+        .size_limit(REGEX_SIZE_LIMIT)
+        .build()
+        .ok()
+}
+
+/// Compile one pattern. `None` when it does not compile. For `app_title` this is the
+/// app glob; the title regex compiles with [`compile_title`].
 #[must_use]
 pub fn compile(kind: RuleKind, pattern: &str, home: &str) -> Option<Regex> {
     let src = match kind {
         RuleKind::Cwd => glob_regex(pattern, home)?,
         RuleKind::GitRemote => glob_regex(&normalize_remote(pattern), "")?,
-        RuleKind::TitleRegex => {
-            return RegexBuilder::new(pattern)
-                .case_insensitive(true)
-                .size_limit(REGEX_SIZE_LIMIT)
-                .build()
-                .ok();
+        RuleKind::TitleRegex => return ci_regex(pattern),
+        RuleKind::App | RuleKind::AppTitle | RuleKind::Domain => {
+            return ci_regex(&window_glob_regex(pattern)?);
         }
+        RuleKind::Workspace if pattern.is_empty() => return None,
+        RuleKind::Workspace => format!("^{}$", regex::escape(pattern)),
     };
     RegexBuilder::new(&src)
         .size_limit(REGEX_SIZE_LIMIT)
         .build()
         .ok()
+}
+
+/// The case-insensitive title regex of an `app_title` rule.
+#[must_use]
+pub fn compile_title(pattern: &str) -> Option<Regex> {
+    ci_regex(pattern)
+}
+
+/// Rank of a window kind in spec S2 order: higher is more specific.
+fn window_rank(kind: RuleKind) -> u8 {
+    match kind {
+        RuleKind::AppTitle => 3,
+        RuleKind::Domain => 2,
+        RuleKind::App => 1,
+        _ => 0,
+    }
 }
 
 impl Matcher {
@@ -135,9 +180,14 @@ impl Matcher {
             .filter_map(|r| Some((r.id, note_regex(r.note_regex.as_deref()?)?)))
             .collect();
         for r in rules {
-            match compile(r.kind, &r.pattern, home) {
-                Some(re) => compiled.push((r, re)),
-                None => skipped += 1,
+            let title = match (r.kind, r.title_regex.as_deref()) {
+                (RuleKind::AppTitle, Some(t)) => compile_title(t).map(Some),
+                (RuleKind::AppTitle, None) => None,
+                _ => Some(None),
+            };
+            match (compile(r.kind, &r.pattern, home), title) {
+                (Some(re), Some(title)) => compiled.push((r, re, title)),
+                _ => skipped += 1,
             }
         }
         (
@@ -152,14 +202,76 @@ impl Matcher {
     }
 
     fn matching<'s>(&'s self, s: &'s Subject<'_>) -> impl Iterator<Item = &'s Rule> + 's {
-        self.rules.iter().filter_map(move |(r, re)| {
+        self.rules.iter().filter_map(move |(r, re, _)| {
             let text = match r.kind {
                 RuleKind::Cwd => Some(s.cwd).filter(|c| !c.is_empty()).map(str::to_owned),
                 RuleKind::GitRemote => s.git_remote.map(normalize_remote),
                 RuleKind::TitleRegex => s.title.map(str::to_owned),
+                RuleKind::App | RuleKind::AppTitle | RuleKind::Domain | RuleKind::Workspace => None,
             };
             text.is_some_and(|t| re.is_match(&t)).then_some(r)
         })
+    }
+
+    /// Rules matching a focused window: the window kinds, plus `title_regex` on the
+    /// window title when `with_title` (privacy only; it never assigns a window topic).
+    fn matching_window<'s>(
+        &'s self,
+        s: &'s WindowSubject<'_>,
+        with_title: bool,
+    ) -> impl Iterator<Item = &'s Rule> + 's {
+        let text = |t: Option<&'s str>| t.filter(|t| !t.is_empty());
+        self.rules.iter().filter_map(move |(r, re, title)| {
+            let hit = match r.kind {
+                RuleKind::App => text(s.app).is_some_and(|a| re.is_match(a)),
+                RuleKind::AppTitle => {
+                    text(s.app).is_some_and(|a| re.is_match(a))
+                        && text(s.title)
+                            .is_some_and(|t| title.as_ref().is_some_and(|tr| tr.is_match(t)))
+                }
+                RuleKind::Domain => text(s.domain).is_some_and(|d| re.is_match(d)),
+                RuleKind::Workspace => text(s.workspace).is_some_and(|w| re.is_match(w)),
+                RuleKind::TitleRegex => with_title && text(s.title).is_some_and(|t| re.is_match(t)),
+                RuleKind::Cwd | RuleKind::GitRemote => false,
+            };
+            hit.then_some(r)
+        })
+    }
+
+    /// The topic rule for a window (spec S2): `app_title` > `domain` > `app` >
+    /// `workspace`, then longer pattern, newer `confirmed_at`, higher id. A non-fallback
+    /// hit beats every fallback one. Rules without an active topic are skipped.
+    #[must_use]
+    pub fn resolve_window(&self, s: &WindowSubject<'_>) -> Option<WindowHit> {
+        self.matching_window(s, false)
+            .filter_map(|r| Some((r, r.topic_id.filter(|t| self.active.contains(t))?)))
+            .max_by_key(|(r, _)| {
+                let len = r.pattern.chars().count()
+                    + r.title_regex.as_deref().map_or(0, |t| t.chars().count());
+                (!r.fallback, window_rank(r.kind), len, r.confirmed_at, r.id)
+            })
+            .map(|(r, topic_id)| WindowHit {
+                rule_id: r.id,
+                topic_id,
+                fallback: r.fallback,
+            })
+    }
+
+    /// The redact rule for a window, lowest id. `workspace` is not a privacy kind;
+    /// `title_regex` rules apply to the window title.
+    #[must_use]
+    pub fn privacy_window(&self, s: &WindowSubject<'_>) -> Option<i64> {
+        self.matching_window(s, true)
+            .filter(|r| r.redact && r.kind != RuleKind::Workspace)
+            .map(|r| r.id)
+            .min()
+    }
+
+    /// Whether a Blocked or Hobby (`non_work`) rule hits this window: it masks the
+    /// foreground (spec S3).
+    #[must_use]
+    pub fn non_work_window(&self, s: &WindowSubject<'_>) -> bool {
+        self.matching_window(s, true).any(|r| r.non_work)
     }
 
     /// The topic rule for `s`: longest pattern, then most recently confirmed, then
@@ -202,8 +314,8 @@ impl Matcher {
     pub fn topic_of(&self, rule_id: i64) -> Option<i64> {
         self.rules
             .iter()
-            .find(|(r, _)| r.id == rule_id && r.redact)
-            .and_then(|(r, _)| r.topic_id)
+            .find(|(r, _, _)| r.id == rule_id && r.redact)
+            .and_then(|(r, _, _)| r.topic_id)
             .filter(|t| self.active.contains(t))
     }
 }
@@ -215,17 +327,22 @@ const HEADER: &str = "\
 # lazytrack rules. Save to apply, quit without saving to cancel.
 #
 # [[rule]]
-# kind = \"cwd\"          # cwd | git_remote | title_regex
+# kind = \"cwd\"          # cwd | git_remote | title_regex | app | app_title | domain | workspace
 # pattern = \"~/code/acme-*\"
 # topic = \"Acme\"        # an existing topic name; optional
 # redact = true         # keep duration, drop title and directory
 # non_work = true       # never exported
 # note_regex = \"(\\d+)\"  # branch note: first group or match; default a ticket key
+# fallback = true       # window rule: a context hint or neighbouring work wins
 #
 # cwd and git_remote take globs: * and ? stay inside one directory, ** crosses
 # directories, ~ is your home, and a match covers every subdirectory.
 # git_remote matches host/path, e.g. \"github.com/acme/*\", for SSH and HTTPS.
 # title_regex is a case-insensitive regex on the session title.
+# app matches the window class and domain the web-app domain, as case-insensitive
+# globs (* is anything, ? one character). app_title takes an app glob as pattern plus
+# title_regex = \"...\", a case-insensitive regex on the window title. workspace is an
+# exact workspace name. app_title beats domain beats app beats workspace.
 # Longer patterns win; delete a [[rule]] block to delete the rule.
 
 ";
@@ -333,7 +450,7 @@ pub fn parse_rules(
     })?;
     let mut errors = Vec::new();
     let mut seen_ids = HashSet::new();
-    let mut seen: HashMap<(RuleKind, String), usize> = HashMap::new();
+    let mut seen: HashMap<(RuleKind, String, Option<String>), usize> = HashMap::new();
     let mut out = Vec::with_capacity(file.rule.len());
     for (i, mut d) in file.rule.into_iter().enumerate() {
         let n = i + 1;
@@ -350,7 +467,8 @@ pub fn parse_rules(
         let Some(kind) = RuleKind::parse(&d.kind) else {
             errors.push(err(
                 n,
-                "kind must be cwd, git_remote or title_regex".to_owned(),
+                "kind must be cwd, git_remote, title_regex, app, app_title, domain or workspace"
+                    .to_owned(),
             ));
             continue;
         };
@@ -367,6 +485,24 @@ pub fn parse_rules(
             };
             errors.push(err(n, what.to_owned()));
         }
+        if let Some(t) = &d.title_regex
+            && t.trim().is_empty()
+        {
+            d.title_regex = None;
+        }
+        match (kind, &d.title_regex) {
+            (RuleKind::AppTitle, None) => {
+                errors.push(err(n, "app_title needs title_regex".to_owned()));
+            }
+            (RuleKind::AppTitle, Some(t)) if compile_title(t).is_none() => {
+                errors.push(err(n, "title_regex is not a valid regex".to_owned()));
+            }
+            (RuleKind::AppTitle, Some(_)) | (_, None) => {}
+            (_, Some(_)) => errors.push(err(n, "title_regex is only for app_title".to_owned())),
+        }
+        if d.fallback && !kind.is_window() {
+            errors.push(err(n, "fallback is only for window kinds".to_owned()));
+        }
         if let Some(re) = &d.note_regex {
             if re.trim().is_empty() {
                 d.note_regex = None;
@@ -374,10 +510,11 @@ pub fn parse_rules(
                 errors.push(err(n, "note_regex is not a valid regex".to_owned()));
             }
         }
-        match seen.get(&(kind, d.pattern.clone())) {
+        let key = (kind, d.pattern.clone(), d.title_regex.clone());
+        match seen.get(&key) {
             Some(first) => errors.push(err(n, format!("same kind and pattern as rule {first}"))),
             None => {
-                seen.insert((kind, d.pattern.clone()), n);
+                seen.insert(key, n);
             }
         }
         if let Some(name) = &d.topic
@@ -449,10 +586,12 @@ pub fn needs_scrub(old: &[RuleDoc], d: &Diff) -> bool {
     d.added.iter().any(|n| n.redact)
         || d.changed.iter().any(|n| {
             n.redact
-                && old
-                    .iter()
-                    .find(|o| o.id == n.id)
-                    .is_none_or(|o| !o.redact || o.kind != n.kind || o.pattern != n.pattern)
+                && old.iter().find(|o| o.id == n.id).is_none_or(|o| {
+                    !o.redact
+                        || o.kind != n.kind
+                        || o.pattern != n.pattern
+                        || o.title_regex != n.title_regex
+                })
         })
 }
 
@@ -473,6 +612,9 @@ mod tests {
             non_work: false,
             confirmed_at: 0,
             note_regex: None,
+            fallback: false,
+            hidden: false,
+            title_regex: None,
         }
     }
 
@@ -629,6 +771,8 @@ mod tests {
             redact: false,
             non_work: false,
             note_regex: None,
+            title_regex: None,
+            fallback: false,
         }
     }
 
@@ -758,5 +902,150 @@ mod tests {
         assert!(needs_scrub(&old, &d));
         let d = diff(&old, &[doc(Some(1), "cwd", "/a2")]);
         assert!(!needs_scrub(&old, &d));
+    }
+
+    fn wrule(id: i64, kind: RuleKind, pattern: &str, topic: i64) -> Rule {
+        rule(id, kind, pattern, Some(topic))
+    }
+
+    fn app_title(id: i64, app: &str, title: &str, topic: i64) -> Rule {
+        let mut r = wrule(id, RuleKind::AppTitle, app, topic);
+        r.title_regex = Some(title.to_owned());
+        r
+    }
+
+    fn win<'a>(app: &'a str, title: &'a str, domain: Option<&'a str>) -> WindowSubject<'a> {
+        WindowSubject {
+            app: Some(app),
+            title: Some(title),
+            domain,
+            workspace: Some("2"),
+        }
+    }
+
+    fn whit(m: &Matcher, s: &WindowSubject<'_>) -> Option<i64> {
+        m.resolve_window(s).map(|h| h.rule_id)
+    }
+
+    #[test]
+    fn window_priority_table() {
+        let s = win("firefox", "Linear - Issue", Some("x.linear.app"));
+        let ws = wrule(1, RuleKind::Workspace, "2", 1);
+        let app = wrule(2, RuleKind::App, "firefox", 1);
+        let dom = wrule(3, RuleKind::Domain, "*.linear.app", 1);
+        let at = app_title(4, "fire*", "linear", 1);
+        let long_app = wrule(5, RuleKind::App, "firefo*", 1);
+        let mut new_app = wrule(6, RuleKind::App, "firef?x", 1);
+        new_app.confirmed_at = 9;
+        let same_app = wrule(7, RuleKind::App, "f?refox", 1);
+        let rows: Vec<(Vec<Rule>, i64)> = vec![
+            (vec![ws.clone()], 1),
+            (vec![ws.clone(), app.clone()], 2),
+            (vec![ws.clone(), app.clone(), dom.clone()], 3),
+            (vec![ws.clone(), app.clone(), dom.clone(), at.clone()], 4),
+            (vec![at.clone(), dom.clone()], 4),
+            (vec![dom.clone(), app.clone()], 3),
+            (vec![wrule(8, RuleKind::App, "fi*", 1), long_app.clone()], 5),
+            (vec![long_app.clone(), new_app.clone()], 6),
+            (vec![new_app.clone(), same_app.clone()], 6),
+            (vec![app.clone(), same_app.clone()], 7),
+        ];
+        for (i, (rules, want)) in rows.into_iter().enumerate() {
+            let m = matcher(rules, &[1]);
+            assert_eq!(whit(&m, &s), Some(want), "row {i}");
+        }
+    }
+
+    #[test]
+    fn non_fallback_hit_preferred() {
+        let s = win("Slack", "general", None);
+        let mut fb = app_title(1, "slack", "gen", 1);
+        fb.fallback = true;
+        let ws = wrule(2, RuleKind::Workspace, "2", 2);
+        let m = matcher(vec![fb.clone(), ws], &[1, 2]);
+        let h = m.resolve_window(&s).unwrap();
+        assert_eq!((h.rule_id, h.topic_id, h.fallback), (2, 2, false));
+        let m = matcher(vec![fb], &[1]);
+        let h = m.resolve_window(&s).unwrap();
+        assert_eq!((h.rule_id, h.fallback), (1, true));
+    }
+
+    #[test]
+    fn empty_app_matches_nothing() {
+        let m = matcher(vec![wrule(1, RuleKind::App, "*", 1)], &[1]);
+        for app in [None, Some("")] {
+            let s = WindowSubject {
+                app,
+                title: Some("t"),
+                domain: None,
+                workspace: None,
+            };
+            assert_eq!(whit(&m, &s), None, "{app:?}");
+        }
+        assert_eq!(whit(&m, &win("Kitty", "t", None)), Some(1));
+        let ws = matcher(vec![wrule(1, RuleKind::Workspace, "2", 1)], &[1]);
+        let s = WindowSubject {
+            workspace: Some("22"),
+            ..win("a", "t", None)
+        };
+        assert_eq!(whit(&ws, &s), None, "workspace is exact");
+    }
+
+    #[test]
+    fn domain_rule_matches_subject_domain() {
+        let m = matcher(vec![wrule(1, RuleKind::Domain, "*.linear.app", 1)], &[1]);
+        assert_eq!(whit(&m, &win("webapp", "t", Some("x.linear.app"))), Some(1));
+        assert_eq!(whit(&m, &win("x.linear.app", "x.linear.app", None)), None);
+    }
+
+    #[test]
+    fn window_privacy_and_non_work() {
+        let mut red = wrule(5, RuleKind::App, "keepass*", 1);
+        red.redact = true;
+        let mut hobby = wrule(6, RuleKind::Domain, "youtube.com", 1);
+        hobby.non_work = true;
+        let mut ws = wrule(7, RuleKind::Workspace, "2", 1);
+        ws.redact = true;
+        let m = matcher(vec![red, hobby, ws], &[1]);
+        assert_eq!(m.privacy_window(&win("KeePassXC", "db", None)), Some(5));
+        assert_eq!(
+            m.privacy_window(&win("kitty", "db", None)),
+            None,
+            "workspace is not private"
+        );
+        assert!(m.non_work_window(&win("webapp", "v", Some("youtube.com"))));
+        assert!(!m.non_work_window(&win("kitty", "v", None)));
+    }
+
+    #[test]
+    fn rules_edit_roundtrip_window_kinds() {
+        let mut a = doc(Some(1), "app_title", "slack");
+        a.title_regex = Some("secret-(\\d+)".to_owned());
+        a.fallback = true;
+        let docs = vec![
+            a,
+            doc(Some(2), "app", "Kitty"),
+            doc(Some(3), "domain", "*.linear.app"),
+            doc(Some(4), "workspace", "2"),
+        ];
+        let back = parse_rules(&to_toml(&docs), &topics(), &[1, 2, 3, 4]).unwrap();
+        assert_eq!(back.len(), 4);
+        assert!(back.contains(&docs[0]));
+        let e = parse_rules(
+            "[[rule]]\nkind = \"app_title\"\npattern = \"zzapp\"",
+            &topics(),
+            &[],
+        )
+        .unwrap_err();
+        let msg = e[0].to_string();
+        assert!(msg.contains("title_regex"), "{msg}");
+        assert!(!msg.contains("zzapp"));
+        let e = parse_rules(
+            "[[rule]]\nkind = \"app_title\"\npattern = \"a\"\ntitle_regex = \"(zz\"",
+            &topics(),
+            &[],
+        )
+        .unwrap_err();
+        assert!(!e[0].to_string().contains("(zz"));
     }
 }

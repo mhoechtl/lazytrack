@@ -12,7 +12,7 @@ use crate::core::error::Result;
 use crate::core::time::{Cutoff, Day, Instant, day_of};
 use crate::features::agent::{self, Assignment, Rules, SessionFacts};
 use crate::features::claude;
-use crate::features::matching::{self, Matcher, Subject};
+use crate::features::matching::{self, Matcher, Subject, WindowSubject};
 use crate::features::sensors::{self, WindowFacts};
 use crate::features::spool::{self, SpoolLine};
 use crate::features::tracking::service::TodayRow;
@@ -128,9 +128,11 @@ pub const SENSORS: &[&str] = &["hyprland"];
 /// The matcher as the sensors' second redaction on ingest.
 pub fn sensor_redact(m: &Matcher) -> impl Fn(&WindowFacts<'_>) -> Option<i64> + '_ {
     move |f| {
-        m.privacy(&Subject {
+        m.privacy_window(&WindowSubject {
+            app: Some(f.app),
             title: Some(f.title),
-            ..Subject::default()
+            domain: f.domain,
+            workspace: None,
         })
     }
 }
@@ -140,7 +142,12 @@ pub fn sensor_redact(m: &Matcher) -> impl Fn(&WindowFacts<'_>) -> Option<i64> + 
 pub fn export_redact(conn: &Connection, dir: &Path) -> Result<bool> {
     let rules: Vec<sensorlog::RedactRule> = matching::service::window_redact_rules(conn)?
         .into_iter()
-        .map(|(id, kind, pattern)| sensorlog::RedactRule { id, kind, pattern })
+        .map(|(id, kind, pattern, title_regex)| sensorlog::RedactRule {
+            id,
+            kind,
+            pattern,
+            title_regex,
+        })
         .collect();
     let text = sensorlog::encode_redact(&rules);
     let path = dir.join(sensorlog::REDACT_FILE);

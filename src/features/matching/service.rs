@@ -32,22 +32,32 @@ pub fn load_redact(conn: &Connection, home: &str) -> Result<Matcher> {
     Ok(Matcher::new(store::redact_rules(conn)?, HashSet::new(), home).0)
 }
 
-/// Redact rules a sensor can apply to windows, as `(id, kind, pattern)`, oldest first.
-/// Exported to `sensors/redact.toml`; other kinds (cwd, remote) never reach a sensor.
-pub fn window_redact_rules(conn: &Connection) -> Result<Vec<(i64, String, String)>> {
-    let mut rules: Vec<(i64, String, String)> = store::redact_rules(conn)?
+/// `(id, kind, pattern, title_regex)` of one window redact rule.
+pub type WindowRedactRule = (i64, String, String, Option<String>);
+
+/// Redact rules a sensor can apply to windows, hidden ones included, as
+/// `(id, kind, pattern, title_regex)`, oldest first. Exported to `sensors/redact.toml`;
+/// other kinds (cwd, remote) never reach a sensor and `workspace` is not a privacy kind.
+pub fn window_redact_rules(conn: &Connection) -> Result<Vec<WindowRedactRule>> {
+    let mut rules: Vec<_> = store::redact_rules(conn)?
         .into_iter()
-        .filter(|r| r.kind == RuleKind::TitleRegex)
-        .map(|r| (r.id, r.kind.as_str().to_owned(), r.pattern))
+        .filter(|r| {
+            matches!(
+                r.kind,
+                RuleKind::TitleRegex | RuleKind::App | RuleKind::AppTitle | RuleKind::Domain
+            )
+        })
+        .map(|r| (r.id, r.kind.as_str().to_owned(), r.pattern, r.title_regex))
         .collect();
     rules.sort();
     Ok(rules)
 }
 
-/// Stored rules in file form, with topic names.
+/// Stored rules in file form, with topic names. Hidden rules never become docs, so an
+/// edit can neither show nor delete them.
 pub fn docs(conn: &Connection) -> Result<Vec<RuleDoc>> {
     let topics = topics(conn)?;
-    Ok(store::all(conn)?
+    Ok(store::shown(conn)?
         .into_iter()
         .map(|r| RuleDoc {
             id: Some(r.id),
@@ -62,6 +72,8 @@ pub fn docs(conn: &Connection) -> Result<Vec<RuleDoc>> {
             redact: r.redact,
             non_work: r.non_work,
             note_regex: r.note_regex,
+            title_regex: r.title_regex,
+            fallback: r.fallback,
         })
         .collect())
 }
@@ -148,6 +160,8 @@ pub fn apply(
             redact: d.redact,
             non_work: d.non_work,
             note_regex: d.note_regex.as_deref(),
+            fallback: d.fallback,
+            title_regex: d.title_regex.as_deref(),
         };
         match d.id {
             Some(id) => store::update(&tx, id, &f, now_ms)?,
@@ -260,5 +274,47 @@ mod tests {
         assert_eq!(again, ra);
         let r = &store::all(c).unwrap()[0];
         assert_eq!((r.topic_id, r.confirmed_at), (Some(1), 20));
+    }
+
+    #[test]
+    fn rules_edit_keeps_hidden_rules() {
+        let mut handle = db::open_in_memory().unwrap();
+        let c = handle.conn_mut();
+        c.execute(
+            "INSERT INTO topics(name, created_at_ts) VALUES ('Acme', 0)",
+            [],
+        )
+        .unwrap();
+        let shown = add_repo_rule(c, "/a", None, 1, 1).unwrap();
+        c.execute(
+            "INSERT INTO rules(kind, pattern, redact, non_work, hidden, created_at_ts, confirmed_at_ts)
+             VALUES ('domain', 'zzhidden.example', 1, 1, 1, 1, 1)",
+            [],
+        )
+        .unwrap();
+        let text = dump(c).unwrap();
+        assert!(
+            !text.contains("zzhidden"),
+            "hidden rule left out of the dump"
+        );
+        let edited = text.replace("pattern = \"/a\"", "pattern = \"/b\"");
+        let pl = plan(c, &edited).unwrap().unwrap();
+        assert_eq!(pl.diff.removed, [] as [i64; 0]);
+        apply(c, &pl, 9, true, |_, _| Ok(0)).unwrap();
+        let rules = store::all(c).unwrap();
+        assert_eq!(rules.len(), 2, "hidden rule kept");
+        assert!(
+            rules
+                .iter()
+                .any(|r| r.hidden && r.pattern == "zzhidden.example")
+        );
+        assert!(rules.iter().any(|r| r.id == shown && r.pattern == "/b"));
+        let empty = plan(c, "").unwrap().unwrap();
+        apply(c, &empty, 10, true, |_, _| Ok(0)).unwrap();
+        assert_eq!(
+            store::all(c).unwrap().len(),
+            1,
+            "deleting all shown keeps hidden"
+        );
     }
 }

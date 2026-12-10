@@ -5,7 +5,8 @@ use rusqlite::{Connection, Row, params};
 use super::model::{Rule, RuleKind};
 use crate::core::error::Result;
 
-const COLS: &str = "id, kind, pattern, topic_id, redact, non_work, confirmed_at_ts, note_regex";
+const COLS: &str = "id, kind, pattern, topic_id, redact, non_work, confirmed_at_ts, note_regex, \
+                    fallback, hidden, title_regex";
 
 fn rule_row(r: &Row<'_>) -> rusqlite::Result<Option<Rule>> {
     let kind: String = r.get(1)?;
@@ -21,6 +22,9 @@ fn rule_row(r: &Row<'_>) -> rusqlite::Result<Option<Rule>> {
         non_work: r.get(5)?,
         confirmed_at: r.get(6)?,
         note_regex: r.get(7)?,
+        fallback: r.get(8)?,
+        hidden: r.get(9)?,
+        title_regex: r.get(10)?,
     }))
 }
 
@@ -34,9 +38,14 @@ fn query(conn: &Connection, filter: &str) -> Result<Vec<Rule>> {
         .collect())
 }
 
-/// Every rule, oldest first.
+/// Every rule, hidden ones included, oldest first.
 pub fn all(conn: &Connection) -> Result<Vec<Rule>> {
     query(conn, "")
+}
+
+/// Rules a user sees and edits: every rule except hidden ones, oldest first.
+pub fn shown(conn: &Connection) -> Result<Vec<Rule>> {
+    query(conn, "WHERE hidden = 0")
 }
 
 /// Redact rules only; the hook needs nothing else.
@@ -52,13 +61,15 @@ pub struct Fields<'a> {
     pub redact: bool,
     pub non_work: bool,
     pub note_regex: Option<&'a str>,
+    pub fallback: bool,
+    pub title_regex: Option<&'a str>,
 }
 
 pub fn insert(conn: &Connection, f: &Fields<'_>, now_ms: i64) -> Result<i64> {
     conn.execute(
         "INSERT INTO rules(kind, pattern, topic_id, redact, non_work, created_at_ts, confirmed_at_ts,
-                           note_regex)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7)",
+                           note_regex, fallback, title_regex)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8, ?9)",
         params![
             f.kind.as_str(),
             f.pattern,
@@ -66,7 +77,9 @@ pub fn insert(conn: &Connection, f: &Fields<'_>, now_ms: i64) -> Result<i64> {
             f.redact,
             f.non_work,
             now_ms,
-            f.note_regex
+            f.note_regex,
+            f.fallback,
+            f.title_regex
         ],
     )?;
     Ok(conn.last_insert_rowid())
@@ -76,7 +89,7 @@ pub fn insert(conn: &Connection, f: &Fields<'_>, now_ms: i64) -> Result<i64> {
 pub fn update(conn: &Connection, id: i64, f: &Fields<'_>, now_ms: i64) -> Result<()> {
     conn.execute(
         "UPDATE rules SET kind = ?2, pattern = ?3, topic_id = ?4, redact = ?5, non_work = ?6,
-         confirmed_at_ts = ?7, note_regex = ?8 WHERE id = ?1",
+         confirmed_at_ts = ?7, note_regex = ?8, fallback = ?9, title_regex = ?10 WHERE id = ?1",
         params![
             id,
             f.kind.as_str(),
@@ -85,14 +98,16 @@ pub fn update(conn: &Connection, id: i64, f: &Fields<'_>, now_ms: i64) -> Result
             f.redact,
             f.non_work,
             now_ms,
-            f.note_regex
+            f.note_regex,
+            f.fallback,
+            f.title_regex
         ],
     )?;
     Ok(())
 }
 
 /// Move a rule's pattern out of the way so a swap of patterns in one edit does not
-/// hit the `(kind, pattern)` unique index mid-way.
+/// hit the `(kind, pattern, title_regex)` unique index mid-way.
 pub fn park(conn: &Connection, id: i64) -> Result<()> {
     conn.execute(
         "UPDATE rules SET pattern = char(0) || id WHERE id = ?1",
@@ -106,7 +121,8 @@ pub fn delete(conn: &Connection, id: i64) -> Result<()> {
     Ok(())
 }
 
-/// Create a topic rule, or point the existing `(kind, pattern)` rule at `topic_id`.
+/// Create a topic rule, or point the existing `(kind, pattern)` rule (no title regex)
+/// at `topic_id`.
 /// Either way it counts as confirmed now. Flags of an existing rule are kept.
 pub fn upsert_topic_rule(
     conn: &Connection,
@@ -118,7 +134,7 @@ pub fn upsert_topic_rule(
     Ok(conn.query_row(
         "INSERT INTO rules(kind, pattern, topic_id, created_at_ts, confirmed_at_ts)
          VALUES (?1, ?2, ?3, ?4, ?4)
-         ON CONFLICT(kind, pattern) DO UPDATE
+         ON CONFLICT(kind, pattern, coalesce(title_regex, '')) DO UPDATE
            SET topic_id = excluded.topic_id, confirmed_at_ts = excluded.confirmed_at_ts
          RETURNING id",
         params![kind.as_str(), pattern, topic_id, now_ms],
