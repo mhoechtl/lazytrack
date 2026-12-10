@@ -80,43 +80,12 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         config,
     };
     let home = rules::home();
-    let mut unknown_spool = 0;
-    if let Ok(dir) = spool::service::dir() {
-        let now = ctx.clock.now().utc;
-        match matching::service::load(ctx.db.conn(), &home) {
-            // Without rules a drain could store a private title: skip it this run.
-            Err(e) => eprintln!("lazytrack: rules unreadable, spool not drained: {e}"),
-            Ok((m, skipped)) => {
-                if skipped > 0 {
-                    eprintln!("lazytrack: skipped {skipped} rules that do not compile");
-                }
-                let r = rules::of(&m);
-                let scrub = rules::drain_scrub(&r);
-                match spool::service::drain(ctx.db.conn_mut(), rules::SOURCES, &dir, now, &scrub) {
-                    Ok(s) => unknown_spool = s.unknown,
-                    Err(e) => eprintln!("lazytrack: spool drain failed: {e}"),
-                }
-                match claude::service::ingest(ctx.db.conn_mut(), now, &r) {
-                    Ok(s) => {
-                        if s.corrupt > 0 {
-                            eprintln!("lazytrack: skipped {} bad claude events", s.corrupt);
-                        }
-                        let ms = now.as_millisecond();
-                        if let Err(e) =
-                            matching::service::record_hits(ctx.db.conn(), &s.hit_rules, ms)
-                        {
-                            eprintln!("lazytrack: rule hits not recorded: {e}");
-                        }
-                    }
-                    Err(e) => eprintln!("lazytrack: claude ingest failed: {e}"),
-                }
-                let days = rules::open_days(&ctx);
-                if let Err(e) = rules::refresh(&mut ctx, &days) {
-                    eprintln!("lazytrack: attribution rebuild failed: {e}");
-                }
-            }
-        }
+    let dirs = rules::Dirs::from_env();
+    let report = rules::ingest_all(&mut ctx, &dirs);
+    for p in &report.problems {
+        eprintln!("lazytrack: {p}");
     }
+    let unknown_spool = report.unknown_spool;
     let Some(command) = cli.command else {
         return lazytrack::tui::run(&mut ctx);
     };
@@ -154,7 +123,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         } => {
             let now = ctx.clock.now().utc;
             matching::cmd::edit(&mut ctx, &|conn, scrub| {
-                rules::after_rules_change(conn, &home, now, scrub)
+                rules::after_rules_change(conn, &home, now, scrub, dirs.sensors.as_deref())
             })?;
         }
         Command::Topic {

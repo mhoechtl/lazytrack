@@ -1,5 +1,7 @@
 //! Types of the sensor consumer.
 
+use crate::core::time::Instant;
+
 /// `events.source` of a sensor's rows is this plus the sensor name. Spool sources
 /// cannot contain `:`, so the two never collide.
 pub const SOURCE_PREFIX: &str = "sensor:";
@@ -26,6 +28,22 @@ pub struct WindowFacts<'a> {
 
 /// Rule id when the matching rules make this window private; supplied by `compose`.
 pub type Redact<'a> = &'a dyn Fn(&WindowFacts<'_>) -> Option<i64>;
+
+/// One stretch of one focused window. Raw text: never leaves matching/compose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FocusInterval {
+    pub start: Instant,
+    pub end: Instant,
+    /// Window class; `None` when redacted.
+    pub app: Option<String>,
+    /// `None` when redacted or expired.
+    pub title: Option<String>,
+    /// Web-app host from the sensor's `domain` key.
+    pub domain: Option<String>,
+    /// Hyprland workspace name.
+    pub workspace: Option<String>,
+    pub redact_rule_id: Option<i64>,
+}
 
 /// Per sensor: bytes not yet ingested, and whether reading is stopped at a line of a
 /// newer contract.

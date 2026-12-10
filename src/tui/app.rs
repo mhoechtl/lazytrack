@@ -205,7 +205,9 @@ fn lane_effect(ctx: &mut Ctx, effect: agent::view::Effect) -> Result<String, Str
                 now.as_millisecond(),
             )
             .map_err(|e| err(&e))?;
-            crate::compose::after_rules_change(&tx, &home, now, false).map_err(|e| err(&e))?;
+            let sensors = crate::sensorlog::sensors_dir().ok();
+            crate::compose::after_rules_change(&tx, &home, now, false, sensors.as_deref())
+                .map_err(|e| err(&e))?;
             tx.commit().map_err(|e| err(&e))?;
             Ok(format!("rule saved: this repo → {}", t.name))
         }

@@ -32,6 +32,18 @@ pub fn load_redact(conn: &Connection, home: &str) -> Result<Matcher> {
     Ok(Matcher::new(store::redact_rules(conn)?, HashSet::new(), home).0)
 }
 
+/// Redact rules a sensor can apply to windows, as `(id, kind, pattern)`, oldest first.
+/// Exported to `sensors/redact.toml`; other kinds (cwd, remote) never reach a sensor.
+pub fn window_redact_rules(conn: &Connection) -> Result<Vec<(i64, String, String)>> {
+    let mut rules: Vec<(i64, String, String)> = store::redact_rules(conn)?
+        .into_iter()
+        .filter(|r| r.kind == RuleKind::TitleRegex)
+        .map(|r| (r.id, r.kind.as_str().to_owned(), r.pattern))
+        .collect();
+    rules.sort();
+    Ok(rules)
+}
+
 /// Stored rules in file form, with topic names.
 pub fn docs(conn: &Connection) -> Result<Vec<RuleDoc>> {
     let topics = topics(conn)?;

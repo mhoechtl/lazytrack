@@ -187,6 +187,51 @@ pub fn set_offset(conn: &Connection, sensor: &str, file: &str, o: &Offset) -> Re
     Ok(())
 }
 
+/// One stored state or span overlapping a range.
+pub struct Row {
+    pub source: String,
+    pub ts: i64,
+    pub off: i32,
+    pub duration_ms: Option<i64>,
+    pub data_json: String,
+    pub redact_rule_id: Option<i64>,
+}
+
+/// Sensor rows of `kind` that may overlap `[from, to)`, oldest first. Open rows (no
+/// duration yet) are included whatever their start.
+pub fn rows_of_kind(conn: &Connection, kind: &str, from: i64, to: i64) -> Result<Vec<Row>> {
+    let mut stmt = conn.prepare(
+        "SELECT source, ts, utc_offset, duration_ms, data_json, redact_rule_id FROM events
+         WHERE source LIKE 'sensor:%' AND kind = ?1 AND ts < ?3
+           AND (duration_ms IS NULL OR ts + duration_ms > ?2)
+         ORDER BY ts, id",
+    )?;
+    let rows = stmt.query_map(params![kind, from, to], |r| {
+        Ok(Row {
+            source: r.get(0)?,
+            ts: r.get(1)?,
+            off: r.get(2)?,
+            duration_ms: r.get(3)?,
+            data_json: r.get(4)?,
+            redact_rule_id: r.get(5)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// End of the coverage row of `sensor` that holds `ts` (the newest starting at or
+/// before it).
+pub fn coverage_end(conn: &Connection, sensor: &str, ts: i64) -> Result<Option<i64>> {
+    Ok(conn
+        .query_row(
+            "SELECT end_ts FROM sensor_coverage WHERE sensor = ?1 AND start_ts <= ?2
+             ORDER BY start_ts DESC LIMIT 1",
+            params![sensor, ts],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
 /// Unredacted `window` rows of sensor sources: `(id, data_json)`.
 pub fn unredacted_windows(conn: &Connection) -> Result<Vec<(i64, String)>> {
     let mut stmt = conn.prepare(

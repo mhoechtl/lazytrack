@@ -9,9 +9,10 @@ use rusqlite::Connection;
 use serde_json::{Map, Value};
 
 use super::logic::{Close, Open, Pass};
-use super::model::{Backlog, IngestStats, Redact, SOURCE_PREFIX, WindowFacts};
+use super::model::{Backlog, FocusInterval, IngestStats, Redact, SOURCE_PREFIX, WindowFacts};
 use super::store::{self, NewRow, Offset};
 use crate::core::error::{Error, Result};
+use crate::core::time::Instant;
 use crate::sensorlog::{self, CONTRACT, DEFAULT_PULSE_S, DayFile, Line, Shape};
 
 /// Coverage rows ending this long before a chunk's first line are loaded too, so a
@@ -289,4 +290,97 @@ pub fn backlog(conn: &Connection, dir: &Path) -> Result<Vec<Backlog>> {
         out.push(b);
     }
     Ok(out)
+}
+
+fn instant(ms: i64, off: i32) -> Result<Instant> {
+    Ok(Instant {
+        utc: jiff::Timestamp::from_millisecond(ms)?,
+        offset: jiff::tz::Offset::from_seconds(off)?,
+    })
+}
+
+/// `[start, end)` of a stored row clipped to `[from, to)`: a closed row by its duration,
+/// an open state up to the end of its coverage. `None` when nothing is left.
+fn span_of(conn: &Connection, r: &store::Row, from: i64, to: i64) -> Result<Option<(i64, i64)>> {
+    let end = if let Some(d) = r.duration_ms {
+        r.ts + d
+    } else {
+        let sensor = r.source.strip_prefix(SOURCE_PREFIX).unwrap_or_default();
+        store::coverage_end(conn, sensor, r.ts)?.unwrap_or(r.ts)
+    };
+    let (s, e) = (r.ts.max(from), end.min(to));
+    Ok((s < e).then_some((s, e)))
+}
+
+/// Focused-window stretches in `[from_ms, to_ms)`, oldest first, clipped. A state with
+/// empty `app` and `title` (no window focused) is not a focus.
+pub fn focus_intervals(conn: &Connection, from_ms: i64, to_ms: i64) -> Result<Vec<FocusInterval>> {
+    let mut out = Vec::new();
+    for r in store::rows_of_kind(conn, "window", from_ms, to_ms)? {
+        let Some((s, e)) = span_of(conn, &r, from_ms, to_ms)? else {
+            continue;
+        };
+        let data: Map<String, Value> = serde_json::from_str(&r.data_json).unwrap_or_default();
+        let text = |k: &str| {
+            data.get(k)
+                .and_then(Value::as_str)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
+        };
+        let (app, title) = (text("app"), text("title"));
+        if r.redact_rule_id.is_none() && app.is_none() && title.is_none() {
+            continue;
+        }
+        out.push(FocusInterval {
+            start: instant(s, r.off)?,
+            end: instant(e, r.off)?,
+            app,
+            title,
+            domain: text("domain"),
+            workspace: text("workspace"),
+            redact_rule_id: r.redact_rule_id,
+        });
+    }
+    Ok(out)
+}
+
+/// Stretches in `[from_ms, to_ms)` when the user was away: `afk` states with
+/// `status = "afk"` and `sleep` spans, merged and clipped, oldest first.
+pub fn away_intervals(
+    conn: &Connection,
+    from_ms: i64,
+    to_ms: i64,
+) -> Result<Vec<(Instant, Instant)>> {
+    let mut spans: Vec<(i64, i64, i32)> = Vec::new();
+    for r in store::rows_of_kind(conn, "afk", from_ms, to_ms)? {
+        let data: Map<String, Value> = serde_json::from_str(&r.data_json).unwrap_or_default();
+        if data.get("status").and_then(Value::as_str) != Some("afk") {
+            continue;
+        }
+        if let Some((s, e)) = span_of(conn, &r, from_ms, to_ms)? {
+            spans.push((s, e, r.off));
+        }
+    }
+    for r in store::rows_of_kind(conn, "sleep", from_ms, to_ms)? {
+        if let Some((s, e)) = span_of(conn, &r, from_ms, to_ms)? {
+            spans.push((s, e, r.off));
+        }
+    }
+    spans.sort_unstable();
+    let mut merged: Vec<(i64, i64, i32, i32)> = Vec::new();
+    for (s, e, off) in spans {
+        match merged.last_mut() {
+            Some(last) if s <= last.1 => {
+                if e > last.1 {
+                    last.1 = e;
+                    last.3 = off;
+                }
+            }
+            _ => merged.push((s, e, off, off)),
+        }
+    }
+    merged
+        .into_iter()
+        .map(|(s, e, so, eo)| Ok((instant(s, so)?, instant(e, eo)?)))
+        .collect()
 }

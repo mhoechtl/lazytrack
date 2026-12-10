@@ -7,5 +7,7 @@ mod model;
 pub mod service;
 mod store;
 
-pub use model::{Backlog, IngestStats, Redact, SOURCE_PREFIX, WindowFacts};
-pub use service::{backlog, coverage, ingest, ingested_len, scrub};
+pub use model::{Backlog, FocusInterval, IngestStats, Redact, SOURCE_PREFIX, WindowFacts};
+pub use service::{
+    away_intervals, backlog, coverage, focus_intervals, ingest, ingested_len, scrub,
+};

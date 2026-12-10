@@ -510,3 +510,228 @@ fn ingested_len_reports_the_committed_offset() {
         Some(len)
     );
 }
+
+// --- Task 10: compose wiring and the interfaces attribution reads ---
+
+use lazytrack::compose;
+use lazytrack::core::config::Config;
+use lazytrack::core::ctx::Ctx;
+use lazytrack::core::time::{Day, FixedClock, Instant};
+
+fn instant(ms: i64) -> Instant {
+    Instant {
+        utc: at(ms),
+        offset: jiff::tz::Offset::UTC,
+    }
+}
+
+fn ms(i: Instant) -> i64 {
+    i.utc.as_millisecond()
+}
+
+#[test]
+fn focus_intervals_from_window_states() {
+    let root = fresh("focus");
+    let mut w = W::open(&root);
+    w.put(t0(), Shape::Point, "sensor", &json!({"event": "start"}));
+    w.put(
+        t0(),
+        Shape::State,
+        "window",
+        &json!({"app": "chrome-webapp", "title": "T", "domain": "h.io", "workspace": "2"}),
+    );
+    w.pulse(t0() + MIN);
+    w.window(t0() + 2 * MIN, "b");
+    w.put(
+        t0() + 3 * MIN,
+        Shape::State,
+        "window",
+        &json!({"app": "", "title": ""}),
+    );
+    w.pulse(t0() + 4 * MIN);
+    w.pulse(t0() + 5 * MIN);
+    w.window(t0() + 5 * MIN, "c");
+    w.pulse(t0() + 6 * MIN);
+    let mut db = db::open_in_memory().unwrap();
+    ingest(db.conn_mut(), &root, t0() + 6 * MIN);
+    let got = sensors::focus_intervals(db.conn(), t0() + 30_000, t0() + 10 * MIN).unwrap();
+    let spans: Vec<(i64, i64, Option<&str>)> = got
+        .iter()
+        .map(|f| (ms(f.start) - t0(), ms(f.end) - t0(), f.title.as_deref()))
+        .collect();
+    // Clipped at `from`; the empty window is no focus; the open one runs to coverage end.
+    assert_eq!(
+        spans,
+        [
+            (30_000, 2 * MIN, Some("T")),
+            (2 * MIN, 3 * MIN, Some("b")),
+            (5 * MIN, 6 * MIN, Some("c"))
+        ]
+    );
+    assert_eq!(got[0].domain.as_deref(), Some("h.io"));
+    assert_eq!(got[0].workspace.as_deref(), Some("2"));
+    assert_eq!(got[0].app.as_deref(), Some("chrome-webapp"));
+    assert_eq!(got[0].start.offset.seconds(), 3600);
+}
+
+#[test]
+fn redacted_focus_has_no_text() {
+    let root = fresh("focus-redacted");
+    let mut w = W::open(&root);
+    write_raw(&mut w, t0(), &json!({}), Some(5), None);
+    w.window(t0() + MIN, "next");
+    let mut db = db::open_in_memory().unwrap();
+    ingest(db.conn_mut(), &root, t0() + MIN);
+    let got = sensors::focus_intervals(db.conn(), t0(), t0() + MIN).unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!(
+        (got[0].app.as_deref(), got[0].title.as_deref()),
+        (None, None)
+    );
+    assert_eq!(got[0].redact_rule_id, Some(5));
+}
+
+#[test]
+fn away_merges_afk_and_sleep() {
+    let root = fresh("away");
+    let mut w = W::open(&root);
+    w.put(t0(), Shape::Point, "sensor", &json!({"event": "start"}));
+    w.put(t0(), Shape::State, "afk", &json!({"status": "afk"}));
+    for i in 1..=5 {
+        w.pulse(t0() + i * MIN);
+    }
+    // Suspended for 10 minutes: no pulses; the afk state ends at the last one.
+    w.put_at(
+        t0() + 5 * MIN,
+        Shape::Span,
+        "sleep",
+        &json!({}),
+        Some(10 * MIN),
+        at(t0() + 15 * MIN),
+    );
+    w.pulse(t0() + 15 * MIN);
+    w.put(
+        t0() + 15 * MIN,
+        Shape::State,
+        "afk",
+        &json!({"status": "not-afk"}),
+    );
+    for i in 16..=26 {
+        let status = match i {
+            20 => "afk",
+            25 => "not-afk",
+            _ => "",
+        };
+        if !status.is_empty() {
+            w.put(
+                t0() + i * MIN,
+                Shape::State,
+                "afk",
+                &json!({ "status": status }),
+            );
+        }
+        w.pulse(t0() + i * MIN);
+    }
+    let mut db = db::open_in_memory().unwrap();
+    ingest(db.conn_mut(), &root, t0() + 26 * MIN);
+    let got: Vec<(i64, i64)> = sensors::away_intervals(db.conn(), t0(), t0() + 60 * MIN)
+        .unwrap()
+        .into_iter()
+        .map(|(s, e)| (ms(s) - t0(), ms(e) - t0()))
+        .collect();
+    assert_eq!(got, [(0, 15 * MIN), (20 * MIN, 25 * MIN)]);
+}
+
+fn rule(c: &Connection, kind: &str, pattern: &str) -> i64 {
+    c.execute(
+        "INSERT INTO rules(kind, pattern, redact, created_at_ts, confirmed_at_ts) VALUES (?1, ?2, 1, 0, 0)",
+        [kind, pattern],
+    )
+    .unwrap();
+    c.last_insert_rowid()
+}
+
+#[test]
+fn export_redact_writes_only_window_kinds_and_is_stable() {
+    let root = fresh("export");
+    let db = db::open_in_memory().unwrap();
+    let id = rule(db.conn(), "title_regex", "bank");
+    rule(db.conn(), "cwd", "~/private");
+    assert!(compose::export_redact(db.conn(), &root).unwrap());
+    let text = std::fs::read_to_string(root.join(sensorlog::REDACT_FILE)).unwrap();
+    assert!(text.contains("bank") && !text.contains("private"), "{text}");
+    let r = sensorlog::Redactor::load(&root.join(sensorlog::REDACT_FILE));
+    let subject = sensorlog::WindowSubject {
+        app: "x",
+        title: "My Bank",
+        domain: None,
+    };
+    assert_eq!(r.check(&subject), Some(id));
+    assert!(
+        !compose::export_redact(db.conn(), &root).unwrap(),
+        "unchanged"
+    );
+    let mode = std::fs::metadata(root.join(sensorlog::REDACT_FILE))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+#[test]
+fn new_redact_rule_scrubs_sensor_events() {
+    let root = fresh("scrub");
+    let mut w = W::open(&root);
+    w.window(t0(), "online banking");
+    w.window(t0() + MIN, "editor");
+    let mut db = db::open_in_memory().unwrap();
+    ingest(db.conn_mut(), &root, t0() + MIN);
+    let c = db.conn();
+    rule(c, "title_regex", "bank");
+    compose::after_rules_change(c, "", at(t0()), true, Some(&root)).unwrap();
+    let rows: Vec<(String, i64)> = c
+        .prepare("SELECT data_json, text_state FROM events WHERE kind = 'window' ORDER BY ts")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(rows[0], ("{}".to_owned(), 1));
+    assert!(rows[1].0.contains("editor"));
+    assert!(root.join(sensorlog::REDACT_FILE).exists(), "exported");
+}
+
+#[test]
+fn ingest_rebuilds_touched_days() {
+    let root = fresh("touched");
+    let three_days_ago = ts("2026-12-07T09:00:00Z").as_millisecond();
+    let mut ctx = Ctx {
+        db: db::open_in_memory().unwrap(),
+        clock: Box::new(FixedClock(instant(three_days_ago))),
+        config: Config::default(),
+    };
+    lazytrack::features::tracking::service::start(&mut ctx, Some("acme")).unwrap();
+    ctx.clock = Box::new(FixedClock(instant(three_days_ago + 60 * MIN)));
+    lazytrack::features::tracking::service::stop(&mut ctx).unwrap();
+    ctx.clock = Box::new(FixedClock(instant(t0())));
+    let day = Day(jiff::civil::date(2026, 12, 7));
+    let blocks = |c: &Ctx| {
+        lazytrack::features::attribution::service::blocks(c.db.conn(), day, day)
+            .unwrap()
+            .len()
+    };
+    assert_eq!(blocks(&ctx), 0, "not built yet");
+    let mut w = W::open(&root);
+    w.window(three_days_ago + 10 * MIN, "a");
+    let dirs = compose::Dirs {
+        spool: None,
+        sensors: Some(root.clone()),
+    };
+    let report = compose::ingest_all(&mut ctx, &dirs);
+    assert_eq!(report.problems, Vec::<String>::new());
+    assert!(blocks(&ctx) > 0, "the touched day was rebuilt");
+    assert!(
+        root.join(sensorlog::REDACT_FILE).exists(),
+        "export runs before ingest"
+    );
+}
