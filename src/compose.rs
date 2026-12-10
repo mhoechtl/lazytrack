@@ -776,6 +776,7 @@ fn expire_day(
     let events = claude::expire_events(conn, day, cutoff)?;
     let expired = |d: Day| Ok(d == day || retention::is_expired(conn, d)?);
     let (sessions, turns) = agent::expire_text(conn, day, cutoff, &expired)?;
+    calendar::expire_titles(conn, day, cutoff)?;
     retention::mark_expired(conn, day, now)?;
     Ok((sensors, events, sessions, turns))
 }
@@ -843,10 +844,25 @@ fn prune_sensors(ctx: &Ctx, root: &Path) -> retention::Result<usize> {
     )
 }
 
-/// [`expire_locked`], then, when `sensors` (the sensors dir) is given, the sensor day
-/// file prune. Returns how many days expired.
+/// Delete the feed caches of calendar sources that have not synced for
+/// `raw_retention_days`; see [`calendar::drop_stale_caches`].
+fn drop_calendar_caches(ctx: &Ctx) -> retention::Result<usize> {
+    let now_ms = ctx.clock.now().utc.as_millisecond();
+    calendar::drop_stale_caches(ctx.db.conn(), ctx.config.raw_retention_days, now_ms).map_err(|e| {
+        match e {
+            calendar::Error::Core(c) => retention::Error::Core(c),
+            other => retention::Error::Core(crate::core::error::Error::Io(std::io::Error::other(
+                other.to_string(),
+            ))),
+        }
+    })
+}
+
+/// [`expire_locked`], the stale calendar cache drop, then, when `sensors` (the sensors
+/// dir) is given, the sensor day file prune. Returns how many days expired.
 pub fn expire_due(ctx: &mut Ctx, sensors: Option<&Path>) -> retention::Result<usize> {
     let n = expire_locked(ctx)?;
+    drop_calendar_caches(ctx)?;
     if let Some(root) = sensors {
         prune_sensors(ctx, root)?;
     }
@@ -858,7 +874,8 @@ pub fn expire_due(ctx: &mut Ctx, sensors: Option<&Path>) -> retention::Result<us
 const RETENTION_PROBLEM: &str = "retention could not run, will retry";
 
 /// Lazy retention, at most once per tracking day (marker `retention-run` in the state
-/// dir): [`expire_due`] for the locked days, then the sensor file prune. Called at the
+/// dir): [`expire_due`] for the locked days, the calendar cache drop, then the sensor
+/// file prune. Called at the
 /// start of every command that is not a hook, the sensor, an update or `status --line`.
 /// Never fatal: a failure returns one fixed line for stderr. A failed expiry is marked
 /// too (one line a day, retried the next tracking day); a failed prune after a committed expiry
@@ -878,7 +895,9 @@ fn run_daily(ctx: &mut Ctx, sensors: Option<&Path>, marker: &Path) -> Option<&'s
         let _ = health::service::once_per_day(marker, today);
         return Some(RETENTION_PROBLEM);
     }
+    let caches = drop_calendar_caches(ctx);
     let pruned = sensors.map_or(Ok(0), |root| prune_sensors(ctx, root));
+    let pruned = caches.and(pruned);
     // Best effort: a marker that cannot be written only means a second run today.
     let _ = health::service::once_per_day(marker, today);
     pruned.err().map(|_| RETENTION_PROBLEM)
@@ -1080,7 +1099,7 @@ fn skip(name: &str, state: &str) -> Check {
 
 /// Every health check for `lazytrack doctor`, from the inputs under `dirs`, the database
 /// and `<home>/.claude`. Counts, ages and states only: no title, path or prompt reaches a
-/// check. The `calendar` check is plan 05's.
+/// check.
 #[must_use]
 pub fn health(ctx: &Ctx, dirs: &Dirs, home: &Path) -> Vec<Check> {
     let conn = ctx.db.conn();
@@ -1155,6 +1174,11 @@ pub fn health(ctx: &Ctx, dirs: &Dirs, home: &Path) -> Vec<Check> {
     out.push(or_fail("unlocked", oldest_unlocked(ctx), |o| {
         hl::unlocked_check(o, today)
     }));
+    out.push(or_fail(
+        "calendar",
+        calendar::cache_ages(conn, now_ms),
+        |a| hl::calendar_check(&a),
+    ));
     out
 }
 
@@ -3776,6 +3800,52 @@ mod tests {
             2
         );
         assert_eq!(expire_due(&mut ctx, None).unwrap(), 0, "nothing left due");
+    }
+
+    #[test]
+    fn retention_nulls_calendar_titles_of_locked_days() {
+        let mut ctx = ctx_at(T);
+        let cut = ctx.config.day_cutoff;
+        let old = day_of(at(T - 40 * DAY), cut);
+        let open = day_of(at(T - 45 * DAY), cut);
+        let c = ctx.db.conn();
+        let id = calendar::insert_source(
+            c,
+            calendar::SourceKind::File,
+            &calendar::SecretUrl::new("/x.ics".into()),
+            0,
+        )
+        .unwrap();
+        // The row's own day decides, not its start: `old`'s row starts on `open`.
+        let ev = |uid: &str, d: Day, start_ms: i64| calendar::NewEvent {
+            uid: uid.into(),
+            recurrence_ms: None,
+            start_ms,
+            end_ms: start_ms + 1000,
+            title: Some("secret".into()),
+            tentative: false,
+            day: d,
+        };
+        calendar::replace_events(c, id, &[old], &[ev("a", old, T - 45 * DAY)]).unwrap();
+        calendar::replace_events(c, id, &[open], &[ev("b", open, T - 40 * DAY)]).unwrap();
+        lock_day(c, old, T - 31 * DAY);
+        assert_eq!(expire_due(&mut ctx, None).unwrap(), 1);
+        let c = ctx.db.conn();
+        assert_eq!(
+            n_rows(
+                c,
+                "SELECT count(*) FROM calendar_events WHERE title IS NULL"
+            ),
+            1
+        );
+        assert_eq!(
+            n_rows(
+                c,
+                "SELECT count(*) FROM calendar_events WHERE uid = 'b' AND title = 'secret'"
+            ),
+            1
+        );
+        assert_eq!(n_rows(c, "SELECT count(*) FROM calendar_events"), 2);
     }
 
     #[test]

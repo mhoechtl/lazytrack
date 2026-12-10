@@ -191,6 +191,29 @@ pub fn scrub_titles(
     Ok(hit.len())
 }
 
+/// Sets to NULL the stored titles of `day`, for raw retention. Membership is the row's
+/// own `day` (its tracking day, fixed at sync), so `_cutoff` is unused: it keeps the
+/// signature of the other features' expiry steps. Start, end and topic stay.
+pub fn expire_titles(
+    conn: &Connection,
+    day: Day,
+    _cutoff: crate::core::time::Cutoff,
+) -> crate::core::error::Result<usize> {
+    Ok(conn.execute(
+        "UPDATE calendar_events SET title = NULL WHERE day = ?1 AND title IS NOT NULL",
+        [day_text(day)],
+    )?)
+}
+
+/// Forgets the validators of a source, so its next fetch is a full GET.
+pub fn clear_validators(conn: &Connection, id: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE calendar_sources SET etag = NULL, last_modified = NULL WHERE id = ?1",
+        [id],
+    )?;
+    Ok(())
+}
+
 /// Events of every source overlapping `[from_ms, to_ms)`, earliest start first, then id.
 pub fn events_between(
     conn: &Connection,

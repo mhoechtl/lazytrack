@@ -132,6 +132,41 @@ pub fn remove(ctx: &Ctx, id: i64) -> Result<bool> {
     Ok(found)
 }
 
+const DAY_MS: i64 = 86_400_000;
+
+/// Deletes the cache of every source whose last successful sync is more than
+/// `raw_retention_days` before `now_ms` (or that never synced), and clears its
+/// validators so the next fetch asks for the whole feed. Returns how many caches went.
+/// An in-memory database has no cache dir: nothing to do.
+pub fn drop_stale_caches(conn: &Connection, raw_retention_days: u32, now_ms: i64) -> Result<usize> {
+    let Ok(dir) = data_dir(conn) else {
+        return Ok(0);
+    };
+    let keep_ms = i64::from(raw_retention_days) * DAY_MS;
+    let mut n = 0;
+    for s in store::sources(conn)? {
+        if s.last_ok_ms.is_some_and(|ok| now_ms - ok <= keep_ms) {
+            continue;
+        }
+        match std::fs::remove_file(fetch::cache_path(&dir.join("calendar"), s.id)) {
+            Ok(()) => n += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        store::clear_validators(conn, s.id)?;
+    }
+    Ok(n)
+}
+
+/// Each source's id and the age of its last successful sync in ms (`None`: never),
+/// for the doctor check. The cache is written by that sync, so this is its age too.
+pub fn cache_ages(conn: &Connection, now_ms: i64) -> Result<Vec<(String, Option<i64>)>> {
+    Ok(store::sources(conn)?
+        .into_iter()
+        .map(|s| (s.id.to_string(), s.last_ok_ms.map(|ok| now_ms - ok)))
+        .collect())
+}
+
 /// Syncs one source (`id`) or all: fetch, parse, replace the events of the open days
 /// in `window` (both ends included). Days where `frozen` holds are never touched.
 /// Titles `redact` hits are stored as NULL.
@@ -454,6 +489,41 @@ mod tests {
             utc: jiff::Timestamp::from_millisecond(ms).unwrap(),
             offset: jiff::tz::Offset::UTC,
         }
+    }
+
+    #[test]
+    fn stale_cache_deleted() {
+        let dir = std::env::temp_dir().join(format!("lt-cal-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("calendar")).unwrap();
+        let db = crate::core::db::open(&dir.join("lazytrack.db")).unwrap();
+        let c = db.conn();
+        let url = SecretUrl::new("https://example.invalid/x".into());
+        let day_ms = 86_400_000;
+        let now = 100 * day_ms;
+        let mut ids = Vec::new();
+        for last_ok in [now - 31 * day_ms, now - 29 * day_ms] {
+            let id = store::insert_source(c, SourceKind::Url, &url, 0).unwrap();
+            let st = FetchState {
+                etag: Some("e".into()),
+                last_modified: Some("m".into()),
+                last_attempt_ms: Some(last_ok),
+                last_ok_ms: Some(last_ok),
+                last_status: Some("ok".into()),
+            };
+            store::set_fetch_state(c, id, &st).unwrap();
+            std::fs::write(fetch::cache_path(&dir.join("calendar"), id), "x").unwrap();
+            ids.push(id);
+        }
+        assert_eq!(drop_stale_caches(c, 30, now).unwrap(), 1);
+        assert!(!fetch::cache_path(&dir.join("calendar"), ids[0]).exists());
+        assert!(fetch::cache_path(&dir.join("calendar"), ids[1]).exists());
+        let stale = store::source(c, ids[0]).unwrap().unwrap();
+        assert_eq!((stale.etag, stale.last_modified), (None, None));
+        let fresh = store::source(c, ids[1]).unwrap().unwrap();
+        assert_eq!(fresh.etag.as_deref(), Some("e"));
+        assert_eq!(drop_stale_caches(c, 30, now).unwrap(), 0, "already gone");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -16,9 +16,10 @@ pub use model::{
     SyncOutcome, SyncStatus,
 };
 pub use service::{
-    Redact, SYNC_EVERY, SYNC_LEASE, add, is_due, list, remove, spawn_sync_if_due, sync,
+    Redact, SYNC_EVERY, SYNC_LEASE, add, cache_ages, drop_stale_caches, is_due, list, remove,
+    spawn_sync_if_due, sync,
 };
 pub use store::{
-    delete_source, events_between, insert_source, replace_events, scrub_titles, set_fetch_state,
-    set_owner_email, source, sources,
+    delete_source, events_between, expire_titles, insert_source, replace_events, scrub_titles,
+    set_fetch_state, set_owner_email, source, sources,
 };

@@ -183,6 +183,35 @@ pub fn retention_check(waiting: usize) -> Check {
     )
 }
 
+/// Age in ms after which a calendar source counts as stale.
+const CALENDAR_STALE_MS: i64 = 24 * 3_600_000;
+
+/// `calendar`: per source id, the age in ms of its last successful sync (`None`: never).
+/// Warns when one is older than a day; skips without sources. Ids and ages only.
+#[must_use]
+pub fn calendar_check(ages: &[(String, Option<i64>)]) -> Check {
+    if ages.is_empty() {
+        return check("calendar", Level::Skip, "no sources");
+    }
+    let stale: Vec<String> = ages
+        .iter()
+        .filter(|(_, a)| a.is_none_or(|a| a > CALENDAR_STALE_MS))
+        .map(|(id, a)| match a {
+            Some(a) => format!("source {id} synced {} h ago", a / 3_600_000),
+            None => format!("source {id} never synced"),
+        })
+        .collect();
+    if stale.is_empty() {
+        let n = ages.len();
+        return check(
+            "calendar",
+            Level::Ok,
+            format!("{n} sources synced within 24 h"),
+        );
+    }
+    check("calendar", Level::Warn, stale.join(", "))
+}
+
 /// `unlocked`: oldest unlocked work day with tracked time, and how many there are.
 #[must_use]
 pub fn unlocked_check(oldest: Option<(Day, usize)>, today: Day) -> Check {
@@ -417,6 +446,19 @@ mod tests {
     fn retention_waiting_warns() {
         assert_eq!(retention_check(0).level, Level::Ok);
         assert_eq!(retention_check(2).level, Level::Warn);
+    }
+
+    #[test]
+    fn calendar_check_warns_after_24h_and_skips_without_sources() {
+        let h = 3_600_000;
+        assert_eq!(calendar_check(&[]).level, Level::Skip);
+        let fresh = [("1".to_owned(), Some(23 * h))];
+        assert_eq!(calendar_check(&fresh).level, Level::Ok);
+        let stale = [("1".to_owned(), Some(h)), ("2".to_owned(), Some(25 * h))];
+        let c = calendar_check(&stale);
+        assert_eq!(c.level, Level::Warn);
+        assert!(c.state.contains('2'));
+        assert_eq!(calendar_check(&[("3".to_owned(), None)]).level, Level::Warn);
     }
 
     fn c(name: &str, level: Level) -> Check {
