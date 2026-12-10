@@ -31,7 +31,7 @@ Raw activity text does not live forever. Expiry starts when you **lock** a day (
 - Claude sessions: title, directory, branch and git remote are cleared once **every** day the session's turns started on has expired; a turn's branch is cleared with its day.
 - Notes and topic names are yours, not raw activity: they stay, as do times, topics and the tidied copy of each locked day (kept forever, user text only).
 
-**Sensor day files:** ingest never deletes them, so a sensor works alone. After a day expires, its files are unlinked once ingest has fully read them (`prune_sensor_files` in [`src/features/retention/service.rs`](../src/features/retention/service.rs)). Today's file, `redact.toml` and `manifest.json` are never removed. Independently, the watcher deletes its own day files older than `raw_retention_days`, read or not, on start and once per UTC day (`RunOpts.keep_days` in [`src/watch/mod.rs`](../src/watch/mod.rs)); `lazytrack doctor` warns when unread files come within three days of that.
+**Sensor day files:** ingest never deletes them, so a sensor works alone. After a day expires, its files are unlinked once ingest has fully read them (`prune_sensor_files` in [`src/features/retention/service.rs`](../src/features/retention/service.rs)). Today's file, `redact.toml` and `manifest.json` are never removed. Independently, the watcher deletes its own day files older than `raw_retention_days`, read or not, on start and once per UTC day (`RunOpts.keep_days` in [`src/watch/mod.rs`](../src/watch/mod.rs)); `lazytrack doctor` warns when unread files come within `CAP_WARN_DAYS` of that (see [`src/features/health/logic.rs`](../src/features/health/logic.rs)).
 
 **Cannot be undone:** once a day's text has expired, unlocking it is refused.
 

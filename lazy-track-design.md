@@ -204,8 +204,8 @@ Window titles and Claude session titles are good matching input (`title_regex` a
 | Export to the tracker | Entries carry topic, time and the description shown on the confirm screen. Titles are evidence and are not a field of `Entry`. |
 | A future LLM feature | Its payload type has no title field; adding one is a code change, not a config slip. V1 has no LLM call at all. |
 | The hook leaking into Claude's context | `lazytrack event claude` writes to the spool and prints nothing (§5.2). |
-| A coding agent reading the database | Same-user file permissions cannot stop this. `lazytrack setup` offers to add a deny rule for `~/.local/share/lazytrack/**` to Claude Code's settings. |
-| Raw text kept forever | A locked day's titles, branches, cwd and git remotes expire after `raw_retention_days` ([`src/core/config.rs`](src/core/config.rs)); only app class, topics, times and notes stay. See [docs/privacy.md](docs/privacy.md) "Retention". |
+| A coding agent reading the database | Same-user file permissions cannot stop this. `lazytrack setup claude` adds, without asking, a deny rule for `~/.local/share/lazytrack/**` to Claude Code's settings. |
+| Raw text kept forever | A locked day's titles, branches, cwd and git remotes expire after `raw_retention_days` ([`src/core/config.rs`](src/core/config.rs)). What stays is listed in [docs/privacy.md](docs/privacy.md) "Retention". |
 | Tests and bug reports | Fixtures are synthetic. `lazytrack doctor` output contains counts, never titles. |
 
 ---
