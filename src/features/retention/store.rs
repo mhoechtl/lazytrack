@@ -4,7 +4,6 @@
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::model::{Error, Result};
-use crate::core::hash::event_dedup;
 use crate::core::time::Day;
 
 fn day_text(d: Day) -> String {
@@ -89,8 +88,9 @@ pub fn mark_expired(conn: &Connection, day: Day, now: jiff::Timestamp) -> Result
     Ok(())
 }
 
-/// Whether `day`'s raw text already expired.
-pub fn is_expired(conn: &Connection, day: Day) -> Result<bool> {
+/// Whether `day`'s raw text already expired. Only SQL can fail, so the error is core's,
+/// usable from any feature's callback.
+pub fn is_expired(conn: &Connection, day: Day) -> crate::core::error::Result<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM days WHERE day = ?1 AND expired_at_ts IS NOT NULL)",
         [day_text(day)],
@@ -123,30 +123,15 @@ pub fn unexpired_sensor_rows(conn: &Connection, from: i64, to: i64) -> Result<Ve
     Ok(rows)
 }
 
-/// Store a row's expired `data_json` (`text_state = 2`) with its dedup rehashed, as
-/// `agent::store::rewrite_redacted` does. When an identical row already exists (the dedup
-/// index), this one is deleted instead: both said the same.
-pub fn rewrite_expired(
-    conn: &Connection,
-    id: i64,
-    source: &str,
-    kind: &str,
-    data: &str,
-) -> Result<()> {
-    let r = conn.execute(
-        "UPDATE events SET data_json = ?2, text_state = 2, dedup = ?3 WHERE id = ?1",
-        params![id, data, event_dedup(source, kind, data)],
-    );
-    match r {
-        Ok(_) => Ok(()),
-        Err(rusqlite::Error::SqliteFailure(e, _))
-            if e.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE =>
-        {
-            conn.execute("DELETE FROM events WHERE id = ?1", [id])?;
-            Ok(())
-        }
-        Err(e) => Err(e.into()),
-    }
+/// Store a sensor row's expired `data_json` (`text_state = 2`). `dedup` stays: sensor
+/// rows hash their `ext_id`, not their text, so no row merges and a re-read line still
+/// finds its row instead of coming back with text.
+pub fn rewrite_expired(conn: &Connection, id: i64, data: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE events SET data_json = ?2, text_state = 2 WHERE id = ?1",
+        params![id, data],
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]

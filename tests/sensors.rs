@@ -803,3 +803,32 @@ fn concurrent_ingests_close_every_state_once() {
     want.push(None);
     assert_eq!(got, want);
 }
+
+/// Re-reading a sensor line after its day expired never brings its text back.
+#[test]
+fn reingest_after_expiry_adds_no_text() {
+    let root = fresh("reingest-expired");
+    let mut db = db::open(&root.join("lazytrack.db")).unwrap();
+    let mut w = W::open(&root);
+    w.window(t0(), "secret");
+    ingest(db.conn_mut(), &root, t0() + MIN);
+    let day = lazytrack::core::time::Day("2026-12-10".parse().unwrap());
+    let cutoff = lazytrack::core::time::DEFAULT_DAY_CUTOFF;
+    let n = lazytrack::features::retention::expire_events(db.conn(), day, cutoff).unwrap();
+    assert_eq!(n, 1);
+    db.conn().execute("DELETE FROM sensor_offsets", []).unwrap();
+    ingest(db.conn_mut(), &root, t0() + MIN);
+    let c = db.conn();
+    assert_eq!(
+        count(c, "SELECT count(*) FROM events WHERE kind = 'window'"),
+        1
+    );
+    assert_eq!(
+        count(
+            c,
+            "SELECT count(*) FROM events WHERE data_json LIKE '%secret%'"
+        ),
+        0
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}

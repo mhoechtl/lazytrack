@@ -984,7 +984,7 @@ mod tests {
         let day = t0_day();
         assert_eq!(expire_events(&c, day, cutoff).unwrap(), 2);
         let (sessions, turns) =
-            crate::features::agent::service::expire_text(&c, day, cutoff, &|_| true).unwrap();
+            crate::features::agent::service::expire_text(&c, day, cutoff, &|_| Ok(true)).unwrap();
         assert_eq!((sessions, turns), (1, 1));
         let before = snapshot(&c);
         assert_eq!(before.0[0].3, None, "turn branch expired");

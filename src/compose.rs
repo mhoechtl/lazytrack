@@ -666,8 +666,7 @@ fn expire_day(
 ) -> retention::Result<ExpiryStats> {
     let sensors = retention::expire_events(conn, day, cutoff)?;
     let events = claude::expire_events(conn, day, cutoff)?;
-    // A failed lookup counts as not expired: session text is kept, never lost early.
-    let expired = |d: Day| d == day || retention::is_expired(conn, d).unwrap_or(false);
+    let expired = |d: Day| Ok(d == day || retention::is_expired(conn, d)?);
     let (sessions, turns) = agent::expire_text(conn, day, cutoff, &expired)?;
     retention::mark_expired(conn, day, now)?;
     Ok((sensors, events, sessions, turns))
@@ -2590,6 +2589,7 @@ mod tests {
         assert_eq!(n_rows(ctx.db.conn(), titled), 0);
     }
 
+    /// Sensor rows keep their `ext_id` dedup: no merge, so no duration is lost.
     #[test]
     fn expire_merges_duplicates_after_strip() {
         let mut ctx = ctx_at(T);
@@ -2599,7 +2599,38 @@ mod tests {
         sensor_event(c, T, "secret b", "a-2");
         lock_day(c, day, T);
         assert_eq!(expire(&mut ctx, day).0, 2);
-        assert_eq!(n_rows(ctx.db.conn(), "SELECT count(*) FROM events"), 1);
+        let c = ctx.db.conn();
+        assert_eq!(n_rows(c, "SELECT count(*) FROM events"), 2, "both kept");
+        assert_eq!(
+            n_rows(
+                c,
+                "SELECT count(*) FROM events WHERE text_state = 2 AND data_json = '{\"app\":\"x\"}'"
+            ),
+            2
+        );
+    }
+
+    #[test]
+    fn session_text_expires_when_touched_days_expired_skipping_untouched() {
+        let mut ctx = ctx_at(T);
+        let cut = ctx.config.day_cutoff;
+        // T is Tuesday 2026-03-10; turns on Friday 03-06 and Monday 03-09.
+        let fri = day_of(at(T - 4 * DAY), cut);
+        let mon = day_of(at(T - DAY), cut);
+        let c = ctx.db.conn();
+        agent_session(c, "s", &[T - 4 * DAY, T - DAY]);
+        lock_day(c, fri, T);
+        lock_day(c, mon, T);
+        expire(&mut ctx, fri);
+        let (_, _, sessions, _) = expire(&mut ctx, mon);
+        assert_eq!(sessions, 1, "unlocked weekend has no turns: not counted");
+        assert_eq!(
+            n_rows(
+                ctx.db.conn(),
+                "SELECT count(*) FROM agent_sessions WHERE title IS NULL"
+            ),
+            1
+        );
     }
 
     #[test]

@@ -23,8 +23,8 @@ pub fn expire_events(conn: &Connection, day: Day, cutoff: Cutoff) -> Result<usiz
     let at: Vec<(i64, i32)> = rows.iter().map(|r| (r.1, r.2)).collect();
     let mine = logic::rows_of_day(&at, day, cutoff);
     for &i in &mine {
-        let (id, _, _, source, kind, data) = &rows[i];
-        store::rewrite_expired(conn, *id, source, kind, &logic::strip_sensor(data))?;
+        let (id, _, _, _, _, data) = &rows[i];
+        store::rewrite_expired(conn, *id, &logic::strip_sensor(data))?;
     }
     Ok(mine.len())
 }
