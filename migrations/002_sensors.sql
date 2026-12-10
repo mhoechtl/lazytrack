@@ -11,6 +11,7 @@ CREATE TABLE sensor_offsets (
   file        TEXT NOT NULL,     -- YYYY-MM-DD.jsonl inside sensors/<sensor>/
   inode       INTEGER NOT NULL,
   offset      INTEGER NOT NULL,  -- bytes consumed through the last newline
+  tail        INTEGER NOT NULL DEFAULT 0,  -- FNV-1a of the bytes before offset: an inode can be reused
   done        INTEGER NOT NULL DEFAULT 0 CHECK (done IN (0, 1)),         -- old day, fully read: never opened again
   unsupported INTEGER NOT NULL DEFAULT 0 CHECK (unsupported IN (0, 1)),  -- stopped at a newer-contract line
   PRIMARY KEY (sensor, file)

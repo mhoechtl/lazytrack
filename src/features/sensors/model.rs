@@ -18,6 +18,18 @@ pub struct IngestStats {
     pub touched_ts: Vec<(i64, i32)>,
 }
 
+impl IngestStats {
+    /// Add the counts of a committed sensor.
+    pub fn merge(&mut self, o: IngestStats) {
+        self.inserted += o.inserted;
+        self.updated += o.updated;
+        self.corrupt += o.corrupt;
+        self.unsupported += o.unsupported;
+        self.redacted += o.redacted;
+        self.touched_ts.extend(o.touched_ts);
+    }
+}
+
 /// The window facts a redact rule may look at.
 #[derive(Debug, Clone, Copy)]
 pub struct WindowFacts<'a> {

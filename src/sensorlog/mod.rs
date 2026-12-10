@@ -39,8 +39,9 @@
 //! # Reader
 //!
 //! A consumer stores `(inode, offset)` per file and commits it with the rows it
-//! produced; [`start_offset`] restarts at 0 for a new inode or a shorter file, and
-//! [`parse_chunk`] leaves a torn last line for the next pass and skips corrupt lines.
+//! produced; [`start_offset`] restarts at 0 for a new inode or a shorter file. A
+//! deleted file's inode may be reused, so a consumer also checks a few bytes before the
+//! offset still match what it read. [`parse_chunk`] leaves a torn last line for the next pass and skips corrupt lines.
 //!
 //! # `redact.toml`
 //!

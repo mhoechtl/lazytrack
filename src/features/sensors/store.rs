@@ -65,9 +65,11 @@ pub fn redact(conn: &Connection, source: &str, ext_id: &str, rule: i64) -> Resul
     Ok(n > 0)
 }
 
+/// Close an open state; a closed one keeps its duration.
 pub fn set_duration(conn: &Connection, source: &str, ext_id: &str, dur: i64) -> Result<()> {
     conn.execute(
-        "UPDATE events SET duration_ms = ?3 WHERE source = ?1 AND ext_id = ?2",
+        "UPDATE events SET duration_ms = ?3
+         WHERE source = ?1 AND ext_id = ?2 AND duration_ms IS NULL",
         params![source, ext_id, dur],
     )?;
     Ok(())
@@ -139,6 +141,8 @@ pub fn coverage_between(conn: &Connection, from: i64, to: i64) -> Result<Vec<(i6
 pub struct Offset {
     pub inode: u64,
     pub consumed: u64,
+    /// FNV-1a of the bytes just before `consumed`.
+    pub tail: i64,
     pub done: bool,
     pub unsupported: bool,
 }
@@ -154,15 +158,16 @@ fn to_i64(v: u64) -> i64 {
 pub fn offset(conn: &Connection, sensor: &str, file: &str) -> Result<Option<Offset>> {
     Ok(conn
         .query_row(
-            "SELECT inode, offset, done, unsupported FROM sensor_offsets
+            "SELECT inode, offset, tail, done, unsupported FROM sensor_offsets
              WHERE sensor = ?1 AND file = ?2",
             params![sensor, file],
             |r| {
                 Ok(Offset {
                     inode: to_u64(r.get(0)?),
                     consumed: to_u64(r.get(1)?),
-                    done: r.get::<_, i64>(2)? == 1,
-                    unsupported: r.get::<_, i64>(3)? == 1,
+                    tail: r.get(2)?,
+                    done: r.get::<_, i64>(3)? == 1,
+                    unsupported: r.get::<_, i64>(4)? == 1,
                 })
             },
         )
@@ -171,15 +176,17 @@ pub fn offset(conn: &Connection, sensor: &str, file: &str) -> Result<Option<Offs
 
 pub fn set_offset(conn: &Connection, sensor: &str, file: &str, o: &Offset) -> Result<()> {
     conn.execute(
-        "INSERT INTO sensor_offsets(sensor, file, inode, offset, done, unsupported)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        "INSERT INTO sensor_offsets(sensor, file, inode, offset, tail, done, unsupported)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT(sensor, file) DO UPDATE SET inode = excluded.inode,
-           offset = excluded.offset, done = excluded.done, unsupported = excluded.unsupported",
+           offset = excluded.offset, tail = excluded.tail, done = excluded.done,
+           unsupported = excluded.unsupported",
         params![
             sensor,
             file,
             to_i64(o.inode),
             to_i64(o.consumed),
+            o.tail,
             i64::from(o.done),
             i64::from(o.unsupported)
         ],
@@ -249,4 +256,35 @@ pub fn redact_id(conn: &Connection, id: i64, rule: i64) -> Result<()> {
         params![id, rule],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::core::db;
+
+    #[test]
+    fn set_duration_never_recloses() {
+        let db = db::open_in_memory().unwrap();
+        let c = db.conn();
+        let row = NewRow {
+            source: "sensor:x",
+            ext_id: "a-1",
+            kind: "window",
+            ts: 0,
+            off: 0,
+            duration_ms: None,
+            boot: "b",
+            data_json: "{}",
+            redact_rule: None,
+        };
+        insert(c, &row).unwrap();
+        set_duration(c, "sensor:x", "a-1", 5).unwrap();
+        set_duration(c, "sensor:x", "a-1", 9).unwrap();
+        let d: i64 = c
+            .query_row("SELECT duration_ms FROM events", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(d, 5);
+    }
 }

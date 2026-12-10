@@ -717,3 +717,89 @@ fn ingest_rebuilds_touched_days() {
         "export runs before ingest"
     );
 }
+
+/// One `window` line as raw JSONL, for files written by hand.
+fn raw_window(id: &str, ms: i64, title: &str) -> Vec<u8> {
+    sensorlog::encode(&Line {
+        v: 1,
+        id: id.to_owned(),
+        ts_ms: ms,
+        off_s: 0,
+        shape: Shape::State,
+        stream: "window".to_owned(),
+        dur_ms: None,
+        data: json!({"app": "kitty", "title": title})
+            .as_object()
+            .unwrap()
+            .clone(),
+        boot: "boot1".to_owned(),
+        redact_rule: None,
+    })
+}
+
+#[test]
+fn same_inode_new_content_rereads_from_start() {
+    let root = fresh("inode-reuse");
+    let mut w = W::open(&root);
+    w.window(t0(), "a");
+    let mut db = db::open_in_memory().unwrap();
+    ingest(db.conn_mut(), &root, t0() + MIN);
+    // The file is deleted and recreated; the filesystem hands out the same inode. Here:
+    // rewritten in place, longer than what was read before.
+    let f = w.file("2026-12-10");
+    let mut bytes = Vec::new();
+    for i in 0..5 {
+        bytes.extend(raw_window(&format!("new-{i}"), t0() + (i + 1) * 1000, "b"));
+    }
+    std::fs::write(&f, bytes).unwrap();
+    let s = ingest(db.conn_mut(), &root, t0() + MIN);
+    assert_eq!(s.inserted, 5);
+}
+
+#[test]
+fn concurrent_ingests_close_every_state_once() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicI64, Ordering};
+    let root = fresh("concurrent");
+    let path = root.join("db.sqlite");
+    drop(db::open(&path).unwrap());
+    let mut w = W::open(&root);
+    w.put(t0(), Shape::Point, "sensor", &json!({"event": "start"}));
+    let n = 300;
+    // Readers ingest just after the newest line, as a live process would; 0 = writer done.
+    let latest = Arc::new(AtomicI64::new(t0()));
+    let readers: Vec<_> = (0..2)
+        .map(|_| {
+            let (root, path, latest) = (root.clone(), path.clone(), latest.clone());
+            std::thread::spawn(move || {
+                let mut db = db::open(&path).unwrap();
+                loop {
+                    let now = latest.load(Ordering::Relaxed);
+                    if now == 0 {
+                        break;
+                    }
+                    sensors::ingest(db.conn_mut(), &root, SENSORS, at(now + 1000), NO_REDACT)
+                        .unwrap();
+                }
+            })
+        })
+        .collect();
+    for i in 0..n {
+        let ms = t0() + i * 1000;
+        if i % 10 == 0 {
+            w.pulse(ms);
+        }
+        w.window(ms, &format!("w{i}"));
+        latest.store(ms, Ordering::Relaxed);
+    }
+    latest.store(0, Ordering::Relaxed);
+    for r in readers {
+        r.join().unwrap();
+    }
+    let mut db = db::open(&path).unwrap();
+    ingest(db.conn_mut(), &root, t0() + n * 1000);
+    let got = durations(db.conn(), "window");
+    let mut want = vec![Some(1000); usize::try_from(n - 1).unwrap()];
+    want.push(None);
+    assert_eq!(got, want);
+}

@@ -5,13 +5,14 @@ use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, TransactionBehavior};
 use serde_json::{Map, Value};
 
 use super::logic::{Close, Open, Pass};
 use super::model::{Backlog, FocusInterval, IngestStats, Redact, SOURCE_PREFIX, WindowFacts};
 use super::store::{self, NewRow, Offset};
 use crate::core::error::{Error, Result};
+use crate::core::hash::fnv1a64;
 use crate::core::time::Instant;
 use crate::sensorlog::{self, CONTRACT, DEFAULT_PULSE_S, DayFile, Line, Shape};
 
@@ -36,8 +37,8 @@ fn facts(data: &Map<String, Value>) -> WindowFacts<'_> {
     }
 }
 
-/// Read every listed sensor's new lines into `events`, each file's rows and offset in
-/// one transaction. Fully read day files before today (UTC) are marked done and never
+/// Read every listed sensor's new lines into `events`, each sensor's rows and offsets
+/// in one transaction. Fully read day files before today (UTC) are marked done and never
 /// opened again. Sensors not in `sensors` are not read.
 pub fn ingest(
     conn: &mut Connection,
@@ -65,6 +66,9 @@ pub fn ingest(
     Ok(stats)
 }
 
+/// One sensor in one `IMMEDIATE` transaction: open states and offsets are read under
+/// the write lock, so two lazytrack processes ingesting at once cannot close a state
+/// from a stale view or insert the same line twice; the second waits for the first.
 fn ingest_sensor(
     conn: &mut Connection,
     sensor: &str,
@@ -75,28 +79,42 @@ fn ingest_sensor(
     stats: &mut IngestStats,
 ) -> Result<()> {
     let source = format!("{SOURCE_PREFIX}{sensor}");
-    let mut pass = Pass::new(pulse_s, store::open_states(conn, &source)?);
     let today = sensorlog::utc_date(now);
-    for file in sensorlog::list_day_files(sdir).map_err(log_err)? {
+    let files = sensorlog::list_day_files(sdir).map_err(log_err)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut pass = Pass::new(pulse_s, store::open_states(&tx, &source)?);
+    let mut file_stats = IngestStats::default();
+    for file in &files {
         ingest_file(
-            conn, sensor, &source, &file, today, &mut pass, redact, stats,
+            &tx,
+            sensor,
+            &source,
+            file,
+            today,
+            &mut pass,
+            redact,
+            &mut file_stats,
         )?;
     }
-    let tx = conn.transaction()?;
     let from = pass.oldest_open().unwrap_or(now.as_millisecond());
     pass.add_covs(store::coverage_rows(&tx, sensor, from)?);
     let closed = pass.finish(now.as_millisecond());
-    apply_closes(&tx, &source, &closed, stats)?;
+    apply_closes(&tx, &source, &closed, &mut file_stats)?;
     for c in pass.take_dirty() {
         store::save_coverage(&tx, sensor, &c)?;
     }
     tx.commit()?;
+    stats.merge(file_stats);
     Ok(())
 }
 
+/// Bytes before a stored offset that must still match for the file to be the one read
+/// before (the inode alone is not enough: a deleted file's inode is often reused).
+const TAIL_BYTES: u64 = 256;
+
 #[allow(clippy::too_many_arguments)]
 fn ingest_file(
-    conn: &mut Connection,
+    conn: &Connection,
     sensor: &str,
     source: &str,
     file: &DayFile,
@@ -116,41 +134,60 @@ fn ingest_file(
     };
     let meta = f.metadata()?;
     let inode = meta.ino();
-    let start = sensorlog::start_offset(stored.map(|o| (o.inode, o.consumed)), inode, meta.len());
-    f.seek(SeekFrom::Start(start))?;
-    let mut buf = Vec::new();
-    f.read_to_end(&mut buf)?;
-    let chunk = sensorlog::parse_chunk(&buf);
+    let tail = stored.as_ref().map_or(0, |o| o.tail);
+    let mut start =
+        sensorlog::start_offset(stored.map(|o| (o.inode, o.consumed)), inode, meta.len());
+    let mut back = start.min(TAIL_BYTES);
+    let mut buf = read_from(&mut f, start - back)?;
+    if start > 0 && fnv1a64(&buf[..to_usize(back)]) != tail {
+        (start, back) = (0, 0);
+        buf = read_from(&mut f, 0)?;
+    }
+    let body = &buf[to_usize(back)..];
+    let chunk = sensorlog::parse_chunk(body);
+    let end = to_usize(back) + chunk.consumed;
+    let new_tail = fnv1a64(&buf[end.saturating_sub(to_usize(TAIL_BYTES))..end]);
     let consumed = u64::try_from(chunk.consumed).unwrap_or(0);
-    let read = u64::try_from(buf.len()).unwrap_or(0);
+    let read = u64::try_from(body.len()).unwrap_or(0);
 
-    let tx = conn.transaction()?;
     let first = chunk.lines.iter().map(|l| l.ts_ms).min();
     let from = [first, pass.oldest_open()].into_iter().flatten().min();
     if let Some(from) = from {
         pass.add_covs(store::coverage_rows(
-            &tx,
+            conn,
             sensor,
             from - COVERAGE_LOOKBACK_MS,
         )?);
     }
     for line in &chunk.lines {
-        apply_line(&tx, source, line, pass, redact, stats)?;
+        apply_line(conn, source, line, pass, redact, stats)?;
     }
     for c in pass.take_dirty() {
-        store::save_coverage(&tx, sensor, &c)?;
+        store::save_coverage(conn, sensor, &c)?;
     }
     let offset = Offset {
         inode,
         consumed: start + consumed,
+        tail: new_tail,
         done: file.date < today && consumed == read && !chunk.unsupported,
         unsupported: chunk.unsupported,
     };
-    store::set_offset(&tx, sensor, &file.name, &offset)?;
-    tx.commit()?;
+    store::set_offset(conn, sensor, &file.name, &offset)?;
     stats.corrupt += chunk.corrupt;
     stats.unsupported += usize::from(chunk.unsupported);
     Ok(())
+}
+
+fn to_usize(v: u64) -> usize {
+    usize::try_from(v).unwrap_or(usize::MAX)
+}
+
+/// The rest of `f` from byte `pos`.
+fn read_from(f: &mut File, pos: u64) -> Result<Vec<u8>> {
+    f.seek(SeekFrom::Start(pos))?;
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf)?;
+    Ok(buf)
 }
 
 fn apply_line(
