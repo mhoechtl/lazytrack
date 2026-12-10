@@ -10,7 +10,7 @@ use crate::core::time::{Day, Instant};
 use crate::features::agent::SessionRow;
 use crate::features::attribution::Block;
 use crate::features::tracking::Note;
-use crate::features::{retention, review};
+use crate::features::{report, retention, review};
 
 /// Text a user typed: a topic name or a note. The field is private; the only
 /// constructors are [`UserText::topic`], [`UserText::note`] and
@@ -213,6 +213,8 @@ pub enum Error {
     UndoBlocked,
     /// A locked day's stored copy cannot be read back.
     Frozen,
+    /// The range argument is not a day.
+    Range(report::Error),
 }
 
 /// Said once after a lock, never asked.
@@ -230,6 +232,7 @@ impl fmt::Display for Error {
             Self::Locked => write!(f, "day is already locked"),
             Self::UndoBlocked => write!(f, "cannot unlock: raw text already expired"),
             Self::Frozen => write!(f, "locked day cannot be read"),
+            Self::Range(e) => e.fmt(f),
         }
     }
 }
@@ -246,6 +249,12 @@ impl std::error::Error for Error {}
 impl From<crate::core::error::Error> for Error {
     fn from(e: crate::core::error::Error) -> Self {
         Self::Core(e)
+    }
+}
+
+impl From<report::Error> for Error {
+    fn from(e: report::Error) -> Self {
+        Self::Range(e)
     }
 }
 

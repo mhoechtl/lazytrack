@@ -78,6 +78,21 @@ pub enum Command {
         #[arg(long, value_enum, default_value = "md")]
         format: FormatArg,
     },
+    /// Preview a tidied day (nothing is stored): today (default), yesterday, week or
+    /// YYYY-MM-DD. A locked day shows its frozen copy.
+    Tidy {
+        /// today, yesterday, week or a date like 2026-03-09.
+        range: Option<String>,
+        /// Print the tidied days as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Lock days as they are (gaps are left): today (default), yesterday, week or
+    /// YYYY-MM-DD. One line per day.
+    Lock {
+        /// today, yesterday, week or a date like 2026-03-09.
+        range: Option<String>,
+    },
     /// Rules that map sessions to topics and mark private work.
     Rules {
         #[command(subcommand)]

@@ -1,5 +1,6 @@
 //! Tidy: a deterministic, tidied copy of one day (plan 06): preview, gap fill, lock.
 
+pub mod cmd;
 pub mod logic;
 pub mod model;
 pub mod service;

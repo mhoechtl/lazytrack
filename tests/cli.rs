@@ -645,3 +645,155 @@ fn status_line_silent_on_locked_db() {
     drop(c);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Monday of this week and its offset, as `week` resolves them.
+fn this_monday() -> (jiff::civil::Date, jiff::tz::Offset) {
+    use jiff::ToSpan;
+    use lazytrack::core::time::{Clock, DEFAULT_DAY_CUTOFF, SystemClock, day_of};
+    let now = SystemClock.now();
+    let today = day_of(now, DEFAULT_DAY_CUTOFF).0;
+    let back = i64::from(today.weekday().to_monday_zero_offset());
+    (today.checked_sub(back.days()).unwrap(), now.offset)
+}
+
+/// Two 30 minute timer spans on this week's Monday with a 20 minute gap between.
+fn seed_gap_week(dir: &std::path::Path, db: &str) {
+    assert!(run(dir, &["--db", db, "start", "acme"]).status.success());
+    assert!(run(dir, &["--db", db, "stop"]).status.success());
+    let (monday, offset) = this_monday();
+    let ms = |h: i8, m: i8| {
+        offset
+            .to_timestamp(monday.at(h, m, 0, 0))
+            .unwrap()
+            .as_millisecond()
+    };
+    let conn = lazytrack::core::db::open(std::path::Path::new(db)).unwrap();
+    let topic: i64 = conn
+        .conn()
+        .query_row("SELECT id FROM topics LIMIT 1", [], |r| r.get(0))
+        .unwrap();
+    for (ts, kind, t) in [
+        (ms(10, 0), "start", Some(topic)),
+        (ms(10, 30), "stop", None),
+        (ms(10, 50), "start", Some(topic)),
+        (ms(11, 20), "stop", None),
+    ] {
+        conn.conn()
+            .execute(
+                "INSERT INTO manual_events(ts, utc_offset, kind, topic_id, created_at_ts) \
+                 VALUES (?1, ?2, ?3, ?4, ?1)",
+                (ts, offset.seconds(), kind, t),
+            )
+            .unwrap();
+    }
+}
+
+fn locked_count(db: &str) -> i64 {
+    let conn = lazytrack::core::db::open(std::path::Path::new(db)).unwrap();
+    conn.conn()
+        .query_row("SELECT count(*) FROM days", [], |r| r.get(0))
+        .unwrap()
+}
+
+#[test]
+fn tidy_json_has_no_raw_titles() {
+    let dir = fresh_dir("tidy-json");
+    let db = db_arg(&dir);
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::write(
+        repo.join(".git/HEAD"),
+        "ref: refs/heads/feat/ABC-123-secret-branch\n",
+    )
+    .unwrap();
+    let cwd = repo.to_str().unwrap();
+    let transcript = dir.join("t.jsonl");
+    let turn_ts = jiff::Timestamp::now() - std::time::Duration::from_secs(60);
+    std::fs::write(
+        &transcript,
+        format!(
+            "{{\"type\":\"ai-title\",\"aiTitle\":\"SECRET-TITLE\"}}\n\
+             {{\"type\":\"system\",\"subtype\":\"turn_duration\",\"durationMs\":240000,\"timestamp\":\"{turn_ts}\"}}\n"
+        ),
+    )
+    .unwrap();
+    let t = transcript.to_str().unwrap();
+    for kind in ["UserPromptSubmit", "Stop"] {
+        let out = run_with_stdin(
+            &dir,
+            &["--db", &db, "event", "claude"],
+            &format!(
+                r#"{{"session_id":"s1","cwd":"{cwd}","hook_event_name":"{kind}","transcript_path":"{t}"}}"#
+            ),
+        );
+        assert!(out.status.success());
+    }
+    let out = run(&dir, &["--db", &db, "tidy", "--json"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert!(parsed.is_array(), "{text}");
+    assert!(!text.contains("SECRET-TITLE") && !text.contains("secret-branch"));
+    // Only the derived branch note (D38) shows, never the branch.
+    assert!(text.contains("ABC-123"), "{text}");
+    let table = run(&dir, &["--db", &db, "tidy"]);
+    let table = String::from_utf8_lossy(&table.stdout);
+    assert!(!table.contains("SECRET-TITLE") && !table.contains("secret-branch"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn tidy_does_not_lock() {
+    let dir = fresh_dir("tidy-nolock");
+    let db = db_arg(&dir);
+    seed_gap_week(&dir, &db);
+    let out = run(&dir, &["--db", &db, "tidy", "week"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("acme") && text.contains("gap"), "{text}");
+    assert_eq!(locked_count(&db), 0);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn lock_week_locks_days_with_gaps_as_leave() {
+    let dir = fresh_dir("lock-week");
+    let db = db_arg(&dir);
+    seed_gap_week(&dir, &db);
+    let out = run(&dir, &["--db", &db, "lock", "week"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(!text.is_empty());
+    for line in text.lines() {
+        assert!(line.contains("locked"), "{line}");
+        assert!(!line.contains("already"), "{line}");
+    }
+    assert_eq!(
+        locked_count(&db),
+        i64::try_from(text.lines().count()).unwrap()
+    );
+    // The frozen day keeps its gap.
+    let json = run(&dir, &["--db", &db, "tidy", "--json", "week"]);
+    assert!(String::from_utf8_lossy(&json.stdout).contains("\"Gap\""));
+    // Locking again is not a failure.
+    let again = run(&dir, &["--db", &db, "lock", "week"]);
+    assert!(again.status.success());
+    let again = String::from_utf8_lossy(&again.stdout);
+    assert!(
+        again.lines().all(|l| l.contains("already locked")),
+        "{again}"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
