@@ -458,8 +458,14 @@ fn remove_deletes_cache() {
     .outcome
     .source_id;
     assert!(env.cache(id).exists());
+    // Leftovers of a fetch cut short by a process exit.
+    let tmp = env.cache(id).with_extension("tmp");
+    let headers = env.cache(id).with_extension("headers");
+    std::fs::write(&tmp, "x").unwrap();
+    std::fs::write(&headers, "x").unwrap();
     assert!(calendar::remove(&env.ctx, id).unwrap());
     assert!(!env.cache(id).exists());
+    assert!(!tmp.exists() && !headers.exists());
     assert_eq!(env.events(), []);
     assert!(!calendar::remove(&env.ctx, id).unwrap());
 }
