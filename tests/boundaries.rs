@@ -128,6 +128,11 @@ fn user_text_constructed_only_in_model() {
 #[test]
 fn only_ics_rs_names_calcard() {
     let allowed = src("features/calendar/ics.rs");
+    let ics = std::fs::read_to_string(&allowed).unwrap();
+    assert!(
+        ics.contains("calcard_next"),
+        "ics.rs no longer names calcard_next"
+    );
     let files: Vec<_> = rs_files(Path::new(SRC))
         .into_iter()
         .filter(|(p, _)| *p != allowed)
