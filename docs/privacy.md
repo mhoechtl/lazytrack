@@ -28,7 +28,7 @@ Raw activity text does not live forever. Expiry starts when you **lock** a day (
 
 - Window events: all `data_json` keys except `SENSOR_KEEP` ([`src/features/retention/logic.rs`](../src/features/retention/logic.rs)); title, web-app host and workspace are gone. The row keeps its `ext_id` dedup, so a re-read of the sensor log does not bring a row back.
 - Claude events: everything outside `REDACTED_KEEP` ([`src/features/claude/logic.rs`](../src/features/claude/logic.rs)), the same keys a private session keeps, so a rebuild gives identical turns.
-- Claude sessions: title, directory, branch and git remote are cleared once **every** day the session's turns started on has expired; a turn's branch is cleared with its day.
+- Claude sessions: title, directory, branch and git remote are cleared once **every** day the session touched (its turn starts and its events) has expired; a turn's branch is cleared with its day.
 - Notes and topic names are yours, not raw activity: they stay, as do times, topics and the tidied copy of each locked day (kept forever, user text only).
 
 **Sensor day files:** ingest never deletes them, so a sensor works alone. After a day expires, its files are unlinked once ingest has fully read them (`prune_sensor_files` in [`src/features/retention/service.rs`](../src/features/retention/service.rs)). Today's file, `redact.toml` and `manifest.json` are never removed. Independently, the watcher deletes its own day files older than `raw_retention_days`, read or not, on start and once per UTC day (`RunOpts.keep_days` in [`src/watch/mod.rs`](../src/watch/mod.rs)); `lazytrack doctor` warns when unread files come within `CAP_WARN_DAYS` of that (see [`src/features/health/logic.rs`](../src/features/health/logic.rs)).
