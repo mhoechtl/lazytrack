@@ -124,3 +124,14 @@ fn user_text_constructed_only_in_model() {
         "UserText constructors called outside tidy/ and compose.rs: {bad:?}"
     );
 }
+
+#[test]
+fn only_ics_rs_names_calcard() {
+    let allowed = src("features/calendar/ics.rs");
+    let files: Vec<_> = rs_files(Path::new(SRC))
+        .into_iter()
+        .filter(|(p, _)| *p != allowed)
+        .collect();
+    let bad = offenders(&files, |l| l.contains("calcard"));
+    assert!(bad.is_empty(), "calcard named outside ics.rs: {bad:?}");
+}
