@@ -1,9 +1,13 @@
 //! Pure retention rules: what an expired sensor row keeps, when a lock is old enough,
 //! and which rows belong to a day.
 
+use std::collections::BTreeSet;
+
+use jiff::civil::Date;
 use serde_json::{Map, Value};
 
-use crate::core::time::{Cutoff, Day, Instant, row_day};
+use crate::core::time::{Cutoff, Day, Instant, day_of, row_day};
+use crate::sensorlog::DayFile;
 
 /// Keys an expired sensor row keeps. Everything else (`title`, `domain`, `workspace`,
 /// unknown keys) is dropped.
@@ -41,6 +45,57 @@ pub fn rows_of_day(rows: &[(i64, i32)], day: Day, cutoff: Cutoff) -> Vec<usize> 
         .collect()
 }
 
+/// Westmost and eastmost real UTC offsets, in seconds.
+const MIN_OFFSET_S: i32 = -12 * 3600;
+const MAX_OFFSET_S: i32 = 14 * 3600;
+
+/// Every tracking day a UTC date can touch under any real offset (a line's `ts` may
+/// differ from the write date, and the offset is the row's own, not today's).
+fn touched_days(date: Date, cutoff: Cutoff) -> Vec<Day> {
+    let utc = jiff::tz::Offset::UTC;
+    let at = |d: Date, off_s: i32| {
+        let start = utc
+            .to_timestamp(d.to_datetime(jiff::civil::time(0, 0, 0, 0)))
+            .ok()?;
+        let offset = jiff::tz::Offset::from_seconds(off_s).ok()?;
+        Some(day_of(Instant { utc: start, offset }, cutoff))
+    };
+    let (Some(first), Some(end)) = (
+        at(date, MIN_OFFSET_S),
+        date.tomorrow().ok().and_then(|n| at(n, MAX_OFFSET_S)),
+    ) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut d = first.0;
+    while d <= end.0 {
+        out.push(Day(d));
+        match d.tomorrow() {
+            Ok(n) => d = n,
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+/// Whether a sensor day file can be unlinked after DB expiry: fully ingested
+/// (`ingested` is the committed offset, equal to the length), every tracking day it can
+/// touch expired, and strictly before `today_utc` (today's file is never touched).
+#[must_use]
+pub fn deletable(
+    file: &DayFile,
+    ingested: Option<u64>,
+    expired: &BTreeSet<Day>,
+    cutoff: Cutoff,
+    today_utc: Date,
+) -> bool {
+    if file.date >= today_utc || ingested.is_none_or(|n| n < file.len) {
+        return false;
+    }
+    let days = touched_days(file.date, cutoff);
+    !days.is_empty() && days.iter().all(|d| expired.contains(d))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -72,6 +127,40 @@ mod tests {
             .as_millisecond();
         let rows = [(early, 7200), (late, 7200), (late, 3600)];
         assert_eq!(rows_of_day(&rows, d, DEFAULT_DAY_CUTOFF), vec![0, 2]);
+    }
+
+    fn file(date: &str, len: u64) -> DayFile {
+        DayFile {
+            name: format!("{date}.jsonl"),
+            date: date.parse().unwrap(),
+            path: std::path::PathBuf::new(),
+            len,
+        }
+    }
+
+    fn days(list: &[&str]) -> BTreeSet<Day> {
+        list.iter().map(|s| Day(s.parse().unwrap())).collect()
+    }
+
+    #[test]
+    fn deletable_needs_full_ingest_and_both_days_expired() {
+        let today: Date = "2026-12-10".parse().unwrap();
+        let f = file("2026-11-01", 100);
+        let all = days(&["2026-10-31", "2026-11-01", "2026-11-02"]);
+        let c = DEFAULT_DAY_CUTOFF;
+        assert!(deletable(&f, Some(100), &all, c, today));
+        assert!(deletable(&f, Some(120), &all, c, today), "offset past len");
+        assert!(!deletable(&f, Some(99), &all, c, today), "partial ingest");
+        assert!(!deletable(&f, None, &all, c, today), "never ingested");
+        let one_short = days(&["2026-10-31", "2026-11-01"]);
+        assert!(
+            !deletable(&f, Some(100), &one_short, c, today),
+            "day unexpired"
+        );
+        assert!(!deletable(&f, Some(100), &BTreeSet::new(), c, today));
+        let t = file("2026-12-10", 100);
+        let everything = days(&["2026-12-09", "2026-12-10", "2026-12-11"]);
+        assert!(!deletable(&t, Some(100), &everything, c, today), "today");
     }
 
     #[test]

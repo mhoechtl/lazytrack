@@ -11,10 +11,11 @@ use lazytrack::features::{claude, matching, report, review, setup, spool, tracki
 
 fn main() -> std::process::ExitCode {
     let cli = Cli::parse();
-    // The sensor never opens the database or reads the config: a broken one of either
-    // must not stop recording. It prints its own lines and picks its exit code.
+    // The sensor never opens the database: a broken one must not stop recording. It
+    // reads only `raw_retention_days` from the config, and a broken config falls back to
+    // the default. It prints its own lines and picks its exit code.
     if let Some(Command::Watch) = &cli.command {
-        return lazytrack::watch::cmd::watch();
+        return lazytrack::watch::cmd::watch(watch_keep_days());
     }
     match run(cli) {
         Ok(()) => std::process::ExitCode::SUCCESS,
@@ -24,6 +25,17 @@ fn main() -> std::process::ExitCode {
             std::process::ExitCode::FAILURE
         }
     }
+}
+
+/// `raw_retention_days` for the watcher's file cap. A config that does not load gives the
+/// default and one stderr line; never the file's content or the parser's message.
+fn watch_keep_days() -> u32 {
+    let loaded = config::default_path().and_then(|p| config::load(&p));
+    if let Ok(c) = loaded {
+        return c.raw_retention_days;
+    }
+    eprintln!("lazytrack watch: config not readable, using the default retention");
+    config::Config::default().raw_retention_days
 }
 
 fn event(db: Option<&std::path::Path>, source: &str) {

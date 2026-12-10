@@ -1,6 +1,8 @@
 //! The only code touching `days`, and the one that rewrites sensor rows in `events` when
 //! their raw text expires.
 
+use std::collections::BTreeSet;
+
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::model::{Error, Result};
@@ -96,6 +98,19 @@ pub fn is_expired(conn: &Connection, day: Day) -> crate::core::error::Result<boo
         [day_text(day)],
         |r| r.get(0),
     )?)
+}
+
+/// Every tracking day whose raw text has expired.
+pub fn expired_days(conn: &Connection) -> crate::core::error::Result<BTreeSet<Day>> {
+    let mut stmt = conn.prepare("SELECT day FROM days WHERE expired_at_ts IS NOT NULL")?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    let mut out = BTreeSet::new();
+    for r in rows {
+        if let Ok(d) = r?.parse() {
+            out.insert(Day(d));
+        }
+    }
+    Ok(out)
 }
 
 /// One sensor row not yet expired: `(id, ts, utc_offset, source, kind, data_json)`.

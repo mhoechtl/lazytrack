@@ -10,7 +10,7 @@ pub struct Instant {
 }
 
 /// A tracking day (local date after applying the day cutoff).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Day(pub jiff::civil::Date);
 
 /// Local wall-clock time at which one tracking day ends and the next begins.

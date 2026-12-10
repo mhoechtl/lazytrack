@@ -172,6 +172,30 @@ fn fully_read_old_file_never_reopened() {
 }
 
 #[test]
+fn ingest_never_deletes_day_files() {
+    let root = fresh("keepfiles");
+    let mut w = W::open(&root);
+    let d1 = ts("2026-12-09T09:00:00Z");
+    let d2 = ts("2026-12-10T09:00:00Z");
+    w.put_at(
+        d1.as_millisecond(),
+        Shape::State,
+        "window",
+        &json!({"app": "a"}),
+        None,
+        d1,
+    );
+    w.window(d2.as_millisecond(), "b");
+    let mut db = db::open_in_memory().unwrap();
+    let later = ts("2026-12-12T09:00:00Z").as_millisecond();
+    ingest(db.conn_mut(), &root, later);
+    ingest(db.conn_mut(), &root, later);
+    for date in ["2026-12-09", "2026-12-10"] {
+        assert!(w.file(date).exists(), "{date} kept");
+    }
+}
+
+#[test]
 fn today_file_is_not_done() {
     let root = fresh("today");
     let mut w = W::open(&root);

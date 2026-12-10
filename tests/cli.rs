@@ -423,3 +423,70 @@ fn topic_rename_and_merge_on_yes() {
     assert!(r.contains(",acme corp,") && !r.contains(",b,"), "{r}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Run `lazytrack watch` against temp dirs only (no Hyprland socket there) until the old
+/// day file `date` is gone or a few seconds pass; returns whether it was removed and
+/// the stderr.
+fn watch_prunes(name: &str, config: Option<&str>, date: &str) -> (bool, String) {
+    use std::process::Stdio;
+    let dir = fresh_dir(name);
+    let runtime = dir.join("run");
+    let sensor = dir.join("data/lazytrack/sensors/hyprland");
+    std::fs::create_dir_all(&runtime).unwrap();
+    std::fs::create_dir_all(&sensor).unwrap();
+    if let Some(text) = config {
+        let cfg = dir.join("config/lazytrack");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(cfg.join("config.toml"), text).unwrap();
+    }
+    let file = sensor.join(format!("{date}.jsonl"));
+    std::fs::write(&file, b"x\n").unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lazytrack"))
+        .arg("watch")
+        .env("HOME", &dir)
+        .env("XDG_DATA_HOME", dir.join("data"))
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("XDG_STATE_HOME", dir.join("state"))
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env_remove("WAYLAND_DISPLAY")
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut gone = false;
+    for _ in 0..60 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if !file.exists() {
+            gone = true;
+            break;
+        }
+    }
+    child.kill().unwrap();
+    let out = child.wait_with_output().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    (gone, String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+#[test]
+fn watch_starts_with_broken_config() {
+    // Default retention (30 days) applies: a 2020 file goes. The broken config text
+    // never reaches stderr, which holds the config line and the idle notice only.
+    let (gone, err) = watch_prunes("watchbad", Some("secret-text = [\n"), "2020-01-01");
+    assert!(gone, "default cap pruned the old file; stderr: {err}");
+    assert_eq!(err.matches("config not readable").count(), 1, "{err}");
+    assert!(!err.contains("secret-text"), "{err}");
+    assert!(
+        err.lines().all(|l| l.starts_with("lazytrack watch:")),
+        "{err}"
+    );
+}
+
+#[test]
+fn watch_passes_configured_retention() {
+    let old = jiff::Timestamp::now()
+        .checked_sub(jiff::SignedDuration::from_hours(100 * 24))
+        .unwrap();
+    let date = jiff::tz::Offset::UTC.to_datetime(old).date().to_string();
+    let (gone, err) = watch_prunes("watchcfg", Some("raw_retention_days = 3650\n"), &date);
+    assert!(!gone, "100-day-old file kept under a 3650-day cap; {err}");
+    assert!(!err.contains("config not readable"), "{err}");
+}

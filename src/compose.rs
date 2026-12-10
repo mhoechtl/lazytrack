@@ -674,8 +674,10 @@ fn expire_day(
 
 /// Expire the raw text of every locked day whose lock is older than
 /// `raw_retention_days`, one transaction per day, then checkpoint the WAL so the text
-/// leaves the `-wal` file too. Returns how many days expired. Unlocked days never expire.
-pub fn expire_due(ctx: &mut Ctx) -> retention::Result<usize> {
+/// leaves the `-wal` file too. Then, when `sensors` (the sensors dir) is given, unlinks
+/// the sensor day files that are fully ingested and touch only expired days. Returns how
+/// many days expired. Unlocked days never expire.
+pub fn expire_due(ctx: &mut Ctx, sensors: Option<&Path>) -> retention::Result<usize> {
     let now = ctx.clock.now();
     let cutoff = ctx.config.day_cutoff;
     let due = retention::due_days(
@@ -689,6 +691,9 @@ pub fn expire_due(ctx: &mut Ctx) -> retention::Result<usize> {
     }
     if !due.is_empty() {
         retention::checkpoint(ctx.db.conn())?;
+    }
+    if let Some(root) = sensors {
+        retention::prune_sensor_files(ctx.db.conn(), root, sensorlog::utc_date(now.utc), cutoff)?;
     }
     Ok(due.len())
 }
@@ -2663,7 +2668,7 @@ mod tests {
         }
         lock_day(c, old, T - 31 * DAY);
         lock_day(c, recent, T - 29 * DAY);
-        assert_eq!(expire_due(&mut ctx).unwrap(), 1);
+        assert_eq!(expire_due(&mut ctx, None).unwrap(), 1);
         let c = ctx.db.conn();
         assert!(retention::is_expired(c, old).unwrap());
         assert!(!retention::is_expired(c, recent).unwrap());
@@ -2672,7 +2677,71 @@ mod tests {
             n_rows(c, "SELECT count(*) FROM events WHERE text_state = 0"),
             2
         );
-        assert_eq!(expire_due(&mut ctx).unwrap(), 0, "nothing left due");
+        assert_eq!(expire_due(&mut ctx, None).unwrap(), 0, "nothing left due");
+    }
+
+    /// A sensor day file of one window line at `ts`, ingested into `ctx`.
+    fn sensor_file(ctx: &mut Ctx, root: &Path, date: &str, ts: i64) {
+        let dir = root.join("hyprland");
+        std::fs::create_dir_all(&dir).unwrap();
+        let line = sensorlog::Line {
+            v: 1,
+            id: format!("id-{date}"),
+            ts_ms: ts,
+            off_s: 0,
+            shape: sensorlog::Shape::State,
+            stream: "window".to_owned(),
+            dur_ms: None,
+            data: serde_json::Map::new(),
+            boot: "b".to_owned(),
+            redact_rule: None,
+        };
+        std::fs::write(dir.join(format!("{date}.jsonl")), sensorlog::encode(&line)).unwrap();
+        sensors::ingest(ctx.db.conn_mut(), root, &["hyprland"], at(T).utc, &|_| None).unwrap();
+    }
+
+    fn files(root: &Path) -> Vec<String> {
+        sensorlog::list_day_files(&root.join("hyprland"))
+            .unwrap()
+            .into_iter()
+            .map(|f| f.name)
+            .collect()
+    }
+
+    #[test]
+    fn prune_skips_today() {
+        let root = std::env::temp_dir().join(format!("lt-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut ctx = ctx_at(T);
+        sensor_file(&mut ctx, &root, "2026-01-20", T - 49 * DAY);
+        sensor_file(&mut ctx, &root, "2026-03-09", T - DAY);
+        sensor_file(&mut ctx, &root, "2026-03-10", T);
+        let cut = ctx.config.day_cutoff;
+        // Every day the files can touch is locked long enough ago to expire.
+        for off in -50..=1 {
+            let day = day_of(at(T + off * DAY), cut);
+            if !retention::is_locked(ctx.db.conn(), day).unwrap() {
+                lock_day(ctx.db.conn(), day, T - 31 * DAY);
+            }
+        }
+        std::fs::write(root.join("redact.toml"), b"x").unwrap();
+        std::fs::write(root.join("hyprland/manifest.json"), b"{}").unwrap();
+        expire_due(&mut ctx, Some(&root)).unwrap();
+        assert_eq!(files(&root), ["2026-03-10.jsonl"]);
+        assert!(root.join("redact.toml").exists());
+        assert!(root.join("hyprland/manifest.json").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn prune_keeps_files_of_unexpired_days() {
+        let root = std::env::temp_dir().join(format!("lt-prune2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut ctx = ctx_at(T);
+        sensor_file(&mut ctx, &root, "2026-02-01", T - 37 * DAY);
+        expire_due(&mut ctx, Some(&root)).unwrap();
+        assert_eq!(files(&root), ["2026-02-01.jsonl"], "nothing locked");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -2695,7 +2764,7 @@ mod tests {
             .query_row("SELECT count(*) FROM events", [], |r| r.get(0))
             .unwrap();
         assert_eq!(
-            expire_due(&mut ctx).unwrap(),
+            expire_due(&mut ctx, None).unwrap(),
             1,
             "busy checkpoint is no error"
         );

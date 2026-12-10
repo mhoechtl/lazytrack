@@ -14,7 +14,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use lazytrack::sensorlog::{self, Line, Parsed, RedactRule, Shape};
-use lazytrack::watch::{self, Sources};
+use lazytrack::watch::{self, RunOpts, Sources};
 
 fn fresh_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("lt-watch-it-{name}-{}", std::process::id()));
@@ -180,7 +180,7 @@ fn start(runtime: &Path, rules: &[RedactRule]) -> Running {
         stop: rx,
         notice: record_notice,
     };
-    let handle = thread::spawn(move || watch::run(src));
+    let handle = thread::spawn(move || watch::run(src, RunOpts { keep_days: 30 }));
     Running {
         sensors,
         stop,
