@@ -107,3 +107,62 @@ fn skips_without_claude_and_without_dir_and_never_prints_file_text() {
         "{secret-token"
     );
 }
+
+#[test]
+fn writes_through_a_symlink_and_keeps_the_first_backup() {
+    let dir = scratch("link");
+    std::fs::create_dir_all(dir.join(".claude")).unwrap();
+    let real = dir.join("dotfiles.json");
+    std::fs::write(&real, r#"{"model":"x"}"#).unwrap();
+    let link = dir.join(".claude/settings.json");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+
+    assert!(run(&dir, false, &[]).status.success());
+    assert!(link.is_symlink());
+    assert!(std::fs::read_to_string(&real).unwrap().contains(ENTRY));
+    assert!(run(&dir, false, &["--remove"]).status.success());
+    let bak = std::fs::read_to_string(dir.join(".claude/settings.json.lazytrack.bak")).unwrap();
+    assert_eq!(bak, r#"{"model":"x"}"#);
+}
+
+#[test]
+fn data_dir_outside_home_uses_double_slash() {
+    let dir = scratch("abs");
+    std::fs::create_dir_all(dir.join(".claude")).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_lazytrack"))
+        .args([
+            "--db",
+            dir.join("t.db").to_str().unwrap(),
+            "setup",
+            "claude",
+        ])
+        .env_clear()
+        .env("HOME", dir.join("home"))
+        .env("PATH", "/usr/bin:/bin")
+        .env("XDG_DATA_HOME", "/srv/lt-data")
+        .env("XDG_STATE_HOME", dir.join("state"))
+        .env("LAZYTRACK_NO_UPDATE_CHECK", "1")
+        .output()
+        .unwrap();
+    // HOME has no ~/.claude here, so only the entry form is checked via the state line.
+    assert!(out.status.success(), "{out:?}");
+    std::fs::create_dir_all(dir.join("home/.claude")).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_lazytrack"))
+        .args([
+            "--db",
+            dir.join("t.db").to_str().unwrap(),
+            "setup",
+            "claude",
+        ])
+        .env_clear()
+        .env("HOME", dir.join("home"))
+        .env("PATH", "/usr/bin:/bin")
+        .env("XDG_DATA_HOME", "/srv/lt-data")
+        .env("XDG_STATE_HOME", dir.join("state"))
+        .env("LAZYTRACK_NO_UPDATE_CHECK", "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let text = std::fs::read_to_string(dir.join("home/.claude/settings.json")).unwrap();
+    assert!(text.contains("Read(//srv/lt-data/lazytrack/**)"), "{text}");
+}

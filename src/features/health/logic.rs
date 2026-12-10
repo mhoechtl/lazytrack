@@ -125,9 +125,11 @@ pub fn db_check(mode: u32, journal: &str, version: u32, expected: u32) -> Check 
     check("database", Level::Fail, bad.join("; "))
 }
 
-/// Forms a deny entry for `dir` may take: absolute, or with `~` for `home`.
+/// Forms a deny entry for `dir` may take. Claude Code paths: `//abs` is absolute and
+/// `~/x` is under home; a single leading `/` is relative to the settings file, so
+/// `/abs` does not count.
 fn deny_targets(dir: &Path, home: &Path) -> Vec<String> {
-    let mut forms = vec![dir.display().to_string()];
+    let mut forms = vec![format!("/{}", dir.display())];
     if let Ok(rest) = dir.strip_prefix(home) {
         forms.push(format!("~/{}", rest.display()));
     }
@@ -371,9 +373,11 @@ mod tests {
         let dir = Path::new("/home/u/.local/share/lazytrack");
         let home = Path::new("/home/u");
         let tilde = r#"{"permissions":{"deny":["Read(~/.local/share/lazytrack/**)"]}}"#;
-        let abs = r#"{"permissions":{"deny":["Read(/home/u/.local/share/lazytrack/**)"]}}"#;
+        let abs = r#"{"permissions":{"deny":["Read(//home/u/.local/share/lazytrack/**)"]}}"#;
+        let single = r#"{"permissions":{"deny":["Read(/home/u/.local/share/lazytrack/**)"]}}"#;
         assert_eq!(deny_check(Some(tilde), dir, home).level, Level::Ok);
         assert_eq!(deny_check(Some(abs), dir, home).level, Level::Ok);
+        assert_eq!(deny_check(Some(single), dir, home).level, Level::Warn);
         assert_eq!(deny_check(Some("{}"), dir, home).level, Level::Warn);
         let other = r#"{"permissions":{"deny":["Read(~/.ssh/**)"]}}"#;
         assert_eq!(deny_check(Some(other), dir, home).level, Level::Warn);

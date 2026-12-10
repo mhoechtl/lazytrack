@@ -34,6 +34,9 @@ pub fn claude(remove: bool) -> Result<()> {
             "claude: plugin install failed, run `claude plugin marketplace add mhoechtl/lazytrack` and `claude plugin install lazytrack@lazytrack` yourself"
         ),
         PluginState::Removed => println!("claude: plugin lazytrack uninstalled"),
+        PluginState::RemoveFailed => println!(
+            "claude: plugin uninstall failed, run `claude plugin uninstall lazytrack@lazytrack` yourself"
+        ),
     }
     match out.deny {
         DenyState::NoClaudeDir => println!("claude: skipped deny rule, ~/.claude is missing"),

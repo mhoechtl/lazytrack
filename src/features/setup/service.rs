@@ -44,7 +44,7 @@ const TEMPLATE_BIN: &str = "%h/.local/bin/lazytrack";
 /// specifiers (`%`) are escaped; a path with spaces or quotes is quoted.
 #[must_use]
 pub fn render_unit(template: &str, exe: &Path) -> String {
-    let raw = exe.to_string_lossy().replace('%', "%%");
+    let raw = exe.to_string_lossy().replace('%', "%%").replace('$', "$$");
     let path = if raw.contains(|c: char| c.is_whitespace() || c == '"' || c == '\\') {
         format!("\"{}\"", raw.replace('\\', "\\\\").replace('"', "\\\""))
     } else {
@@ -145,6 +145,8 @@ pub enum PluginState {
     /// A `claude plugin` command failed; the user can run the README's commands.
     Failed,
     Removed,
+    /// `claude plugin uninstall` failed.
+    RemoveFailed,
 }
 
 /// What `setup claude` did with the deny rule in `~/.claude/settings.json`.
@@ -158,8 +160,9 @@ pub enum DenyState {
         settings: PathBuf,
         backup: PathBuf,
     },
-    /// Settings were not touched: no file to edit on `--remove`, or it is not a JSON
-    /// object we can edit. The message is a fixed state, never file text.
+    /// Settings were not touched: there is no file to edit on `--remove`. (A file that
+    /// is not an editable JSON object is an error instead.) The message is a fixed
+    /// state, never file text.
     Unchanged(&'static str),
 }
 
@@ -174,13 +177,14 @@ pub struct ClaudeOutcome {
 const MARKETPLACE: &str = "mhoechtl/lazytrack";
 const PLUGIN: &str = "lazytrack@lazytrack";
 
-/// `Read(<dir>/**)` for Claude's `permissions.deny`, in `~` form when `dir` is under
-/// `home` (what the README and `lazytrack doctor` use).
+/// `Read(<dir>/**)` for Claude's `permissions.deny`: `~/x` form when `dir` is under
+/// `home`, else `//abs` (a single leading `/` would be relative to the settings file).
 #[must_use]
 pub fn deny_entry(data_dir: &Path, home: &Path) -> String {
     match data_dir.strip_prefix(home) {
         Ok(rest) => format!("Read(~/{}/**)", rest.display()),
-        Err(_) => format!("Read({}/**)", data_dir.display()),
+        // Claude Code: `//abs` is absolute; a single `/` is relative to the settings file.
+        Err(_) => format!("Read(/{}/**)", data_dir.display()),
     }
 }
 
@@ -279,7 +283,9 @@ fn claude_cli(args: &[&str]) -> bool {
 }
 
 /// Install the plugin and deny reading the data dir (or, with `remove`, undo both).
-/// Idempotent. Each part skips itself when its tool is absent: no `claude` on `PATH`
+/// `settings.json` is rewritten with its keys sorted (`serde_json` without
+/// `preserve_order`, which would change key order of stored data); the first
+/// `settings.json.lazytrack.bak` keeps the original. Idempotent. Each part skips itself when its tool is absent: no `claude` on `PATH`
 /// means no plugin step; no `~/.claude` means no settings edit. A malformed
 /// `settings.json` is an error and is left untouched.
 pub fn claude(remove: bool) -> Result<ClaudeOutcome> {
@@ -293,8 +299,11 @@ pub fn claude(remove: bool) -> Result<ClaudeOutcome> {
     let plugin = if !on_path("claude") {
         PluginState::NoClaude
     } else if remove {
-        claude_cli(&["plugin", "uninstall", PLUGIN]);
-        PluginState::Removed
+        if claude_cli(&["plugin", "uninstall", PLUGIN]) {
+            PluginState::Removed
+        } else {
+            PluginState::RemoveFailed
+        }
     } else if claude_cli(&["plugin", "marketplace", "add", MARKETPLACE])
         && claude_cli(&["plugin", "install", PLUGIN])
     {
@@ -327,11 +336,16 @@ fn edit_settings(settings: &Path, entry: &str, remove: bool) -> Result<DenyState
     let Some(next) = next else {
         return Ok(DenyState::AlreadyDone);
     };
+    // Through a symlink (dotfiles repos): edit the target, keep the link.
+    let target = fs::canonicalize(settings).unwrap_or_else(|_| settings.to_path_buf());
     let backup = settings.with_extension("json.lazytrack.bak");
     if let Some(old) = &existing {
-        write_private(&backup, old)?;
+        // Only the first one: it holds the user's original.
+        if !backup.exists() {
+            write_private(&backup, old)?;
+        }
     }
-    write_atomic(settings, &next, existing.is_some())?;
+    write_atomic(&target, &next, existing.is_some())?;
     Ok(DenyState::Changed {
         settings: settings.to_path_buf(),
         backup,
@@ -426,7 +440,16 @@ mod tests {
             deny_entry(Path::new("/home/u/.local/share/lazytrack"), home),
             E
         );
-        assert_eq!(deny_entry(Path::new("/srv/lt"), home), "Read(/srv/lt/**)");
+        assert_eq!(deny_entry(Path::new("/srv/lt"), home), "Read(//srv/lt/**)");
+    }
+
+    #[test]
+    fn render_unit_escapes_dollar() {
+        let out = render_unit(UNIT, Path::new("/h/$USER/lazytrack"));
+        assert!(
+            out.contains("ExecStart=/h/$$USER/lazytrack watch\n"),
+            "{out}"
+        );
     }
 
     #[test]
