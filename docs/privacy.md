@@ -2,7 +2,7 @@
 
 lazytrack runs on your machine only. It calls no LLM. Its only network call is the update check below, which sends nothing about you or your work. Everything it records stays in local files you can read and delete.
 
-This page covers what v0.2.0 builds. Field lists live in the code; each section links to the code that decides them.
+This page covers what the current version builds. Field lists live in the code; each section links to the code that decides them.
 
 ## Where the files are
 
@@ -12,6 +12,8 @@ This page covers what v0.2.0 builds. Field lists live in the code; each section 
 | Spool (hook events waiting to be stored) | `$XDG_DATA_HOME/lazytrack/spool/` | `dir` in [`src/features/spool/service.rs`](../src/features/spool/service.rs) |
 | Hook markers | `$XDG_STATE_HOME/lazytrack/`, usually `~/.local/state/lazytrack/` | [`claude-plugin/bin/lazytrack-hook`](../claude-plugin/bin/lazytrack-hook), `hook_state_dir` in [`src/features/claude/service.rs`](../src/features/claude/service.rs) |
 | Update check cache | `$XDG_CACHE_HOME/lazytrack/`, usually `~/.cache/lazytrack/` | `cache_dir` in [`src/features/update/service.rs`](../src/features/update/service.rs) |
+| Sensor logs (window watcher) and the redact rules exported for it | `$XDG_DATA_HOME/lazytrack/sensors/` | `sensors_dir` in [`src/sensorlog/paths.rs`](../src/sensorlog/paths.rs) |
+| Watcher systemd unit | `$XDG_CONFIG_HOME/systemd/user/lazytrack-watch.service` | [`src/features/setup/service.rs`](../src/features/setup/service.rs) |
 | Config (rules you write) | `$XDG_CONFIG_HOME/lazytrack/config.toml` | `default_path` in [`src/core/config.rs`](../src/core/config.rs) |
 
 The spool is independent of `--db`: hook events always go to the default spool, and whichever database the next `lazytrack` run opens drains it.
@@ -78,6 +80,28 @@ The plugin's hook wrapper ([`claude-plugin/bin/lazytrack-hook`](../claude-plugin
 - Stored remotes from earlier builds: `sqlite3 ~/.local/share/lazytrack/lazytrack.db "UPDATE agent_sessions SET git_remote = NULL WHERE git_remote LIKE '%://%@%';"`
 - Everything: delete the database file, the spool dir and the markers dir, and uninstall the plugin in Claude Code.
 
+## Window watcher (Hyprland)
+
+`lazytrack watch` runs in the background as a systemd user unit, installed by `lazytrack setup watcher` ([`src/watch/`](../src/watch/)). It never opens the database and never uses the network.
+
+**Reads**
+
+- From Hyprland's event socket and one "focused window" request per (re)connect: the focused window's class, title and workspace name ([`src/watch/hypr.rs`](../src/watch/hypr.rs)). For a web app (class `<browser>-<host>__<path>-<Profile>` of any Chromium-family browser) only the host is kept, or nothing when the host is unusual; the path and profile are dropped by the parser (`normalize_class`).
+- From the compositor: whether you have been idle for the idle threshold (`IDLE_MS` in [`src/watch/idle.rs`](../src/watch/idle.rs)), never what you typed.
+- Suspend is inferred from the clocks ([`src/watch/clock.rs`](../src/watch/clock.rs)); the kernel boot id tells reboots apart.
+
+**Stores**
+
+- One line per focus change (after it held `MIN_DWELL_MS`, [`src/watch/focus.rs`](../src/watch/focus.rs)), idle change, suspend and a liveness pulse a minute, in a file per day under the sensor logs dir. Titles longer than `TITLE_MAX_BYTES` are cut ([`src/sensorlog/line.rs`](../src/sensorlog/line.rs)).
+- Every `lazytrack` run, and the open TUI each minute, copies new lines into `events` (`ingest` in [`src/features/sensors/service.rs`](../src/features/sensors/service.rs)).
+
+**Private windows (redact rules):** `title_regex` redact rules are exported to `sensors/redact.toml` (`export_redact` in [`src/compose.rs`](../src/compose.rs)). The watcher checks every window against it before writing; a match writes the line with no class, title or workspace. If the file is missing or unreadable, every window is written that way until it is fixed. Ingest applies the rules again, and a new redact rule also rewrites matching window rows already in the database (`scrub` in [`src/features/sensors/service.rs`](../src/features/sensors/service.rs)). The sensor log files themselves are not rewritten.
+
+**Delete**
+
+- Stop recording: `lazytrack setup watcher --remove`.
+- Recorded windows not yet or already ingested: `rm -r ~/.local/share/lazytrack/sensors/hyprland/`, and the rows with `sqlite3 ~/.local/share/lazytrack/lazytrack.db "DELETE FROM events WHERE source LIKE 'sensor:%';"`.
+
 ## `/track` in Claude Code
 
 `/track start|stop|status|break|note` ([`claude-plugin/commands/track.md`](../claude-plugin/commands/track.md)) runs [`claude-plugin/bin/lazytrack-track`](../claude-plugin/bin/lazytrack-track), which calls `lazytrack`. Your arguments never pass through a shell.
@@ -88,7 +112,6 @@ The plugin's hook wrapper ([`claude-plugin/bin/lazytrack-hook`](../claude-plugin
 
 ## Not built in this version
 
-- Window watcher: not built in this version; nothing reads window titles or URLs.
 - Toggl sync: not built in this version; nothing is sent to Toggl.
 - Usage counters: not built in this version; nothing counts or sends usage.
 

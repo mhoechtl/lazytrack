@@ -40,11 +40,18 @@ pub struct Migration {
 
 /// Every migration, oldest first. Files live in `migrations/`. Later migrations are
 /// additive and numbered from 2; `001_initial` is never edited once released.
-pub const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "initial",
-    sql: include_str!("../../migrations/001_initial.sql"),
-}];
+pub const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "initial",
+        sql: include_str!("../../migrations/001_initial.sql"),
+    },
+    Migration {
+        version: 2,
+        name: "sensors",
+        sql: include_str!("../../migrations/002_sensors.sql"),
+    },
+];
 
 /// Default database location under `XDG_DATA_HOME`, falling back to `$HOME/.local/share`.
 pub fn default_path() -> Result<PathBuf> {
@@ -347,7 +354,10 @@ mod tests {
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap();
-        assert_eq!(rows, vec![(1, "initial".to_owned())]);
+        assert_eq!(
+            rows,
+            vec![(1, "initial".to_owned()), (2, "sensors".to_owned())]
+        );
         for t in [
             "events",
             "batches",
@@ -363,6 +373,8 @@ mod tests {
             "agent_ingest",
             "allocations",
             "blocks",
+            "sensor_offsets",
+            "sensor_coverage",
             "schema_migrations",
         ] {
             let strict: i64 = c
@@ -570,6 +582,12 @@ mod tests {
         ("allocations", "evidence", Class::Struct),
         ("blocks", "day", Class::Struct),
         ("schema_migrations", "name", Class::Struct),
+        // Sensor line ids, names and boot ids: no raw activity.
+        ("events", "ext_id", Class::Struct),
+        ("sensor_offsets", "sensor", Class::Struct),
+        ("sensor_offsets", "file", Class::Struct),
+        ("sensor_coverage", "sensor", Class::Struct),
+        ("sensor_coverage", "boot_id", Class::Struct),
     ];
 
     #[test]

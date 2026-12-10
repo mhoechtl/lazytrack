@@ -1,16 +1,22 @@
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
 use clap::Parser;
-use lazytrack::cli::{Cli, Command, FormatArg, RulesCommand, TopicCommand};
+use lazytrack::cli::{Cli, Command, FormatArg, RulesCommand, SetupWhat, TopicCommand};
 use lazytrack::compose as rules;
 use lazytrack::core::config;
 use lazytrack::core::ctx::Ctx;
 use lazytrack::core::db;
 use lazytrack::core::time::SystemClock;
-use lazytrack::features::{claude, matching, report, review, spool, tracking, update};
+use lazytrack::features::{claude, matching, report, review, setup, spool, tracking, update};
 
 fn main() -> std::process::ExitCode {
-    match run() {
+    let cli = Cli::parse();
+    // The sensor never opens the database or reads the config: a broken one of either
+    // must not stop recording. It prints its own lines and picks its exit code.
+    if let Some(Command::Watch) = &cli.command {
+        return lazytrack::watch::cmd::watch();
+    }
+    match run(cli) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
             // One line, prefixed once; e.g. a refused pre-release database.
@@ -56,8 +62,7 @@ fn status(ctx: &Ctx, unknown_spool: usize) -> Result<(), Box<dyn std::error::Err
     Ok(())
 }
 
-fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let cli = Cli::parse();
+fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     // Hooks call this; it must not depend on config, and only reads the DB.
     if let Some(Command::Event { source, .. }) = &cli.command {
         event(cli.db.as_deref(), source);
@@ -75,43 +80,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         config,
     };
     let home = rules::home();
-    let mut unknown_spool = 0;
-    if let Ok(dir) = spool::service::dir() {
-        let now = ctx.clock.now().utc;
-        match matching::service::load(ctx.db.conn(), &home) {
-            // Without rules a drain could store a private title: skip it this run.
-            Err(e) => eprintln!("lazytrack: rules unreadable, spool not drained: {e}"),
-            Ok((m, skipped)) => {
-                if skipped > 0 {
-                    eprintln!("lazytrack: skipped {skipped} rules that do not compile");
-                }
-                let r = rules::of(&m);
-                let scrub = rules::drain_scrub(&r);
-                match spool::service::drain(ctx.db.conn_mut(), rules::SOURCES, &dir, now, &scrub) {
-                    Ok(s) => unknown_spool = s.unknown,
-                    Err(e) => eprintln!("lazytrack: spool drain failed: {e}"),
-                }
-                match claude::service::ingest(ctx.db.conn_mut(), now, &r) {
-                    Ok(s) => {
-                        if s.corrupt > 0 {
-                            eprintln!("lazytrack: skipped {} bad claude events", s.corrupt);
-                        }
-                        let ms = now.as_millisecond();
-                        if let Err(e) =
-                            matching::service::record_hits(ctx.db.conn(), &s.hit_rules, ms)
-                        {
-                            eprintln!("lazytrack: rule hits not recorded: {e}");
-                        }
-                    }
-                    Err(e) => eprintln!("lazytrack: claude ingest failed: {e}"),
-                }
-                let days = rules::open_days(&ctx);
-                if let Err(e) = rules::refresh(&mut ctx, &days) {
-                    eprintln!("lazytrack: attribution rebuild failed: {e}");
-                }
-            }
-        }
+    let dirs = rules::Dirs::from_env();
+    let report = rules::ingest_all(&mut ctx, &dirs);
+    for p in &report.problems {
+        eprintln!("lazytrack: {p}");
     }
+    let unknown_spool = report.unknown_spool;
     let Some(command) = cli.command else {
         return lazytrack::tui::run(&mut ctx);
     };
@@ -149,13 +123,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         } => {
             let now = ctx.clock.now().utc;
             matching::cmd::edit(&mut ctx, &|conn, scrub| {
-                rules::after_rules_change(conn, &home, now, scrub)
+                rules::after_rules_change(conn, &home, now, scrub, dirs.sensors.as_deref())
             })?;
         }
         Command::Topic {
             command: TopicCommand::Rename { old, new },
         } => tracking::cmd::rename(&mut ctx, &old, &new, &rules::merge_topic)?,
-        Command::Event { .. } | Command::Update => {}
+        Command::Setup {
+            what: SetupWhat::Watcher { remove },
+        } => setup::cmd::watcher(remove)?,
+        Command::Event { .. } | Command::Update | Command::Watch => {}
     }
     Ok(())
 }

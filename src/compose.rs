@@ -2,7 +2,7 @@
 //! rules handed to `claude` as closures, and attribution inputs gathered from
 //! `review` and `claude` (attribution sits upstream of `review`).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
 
@@ -13,10 +13,12 @@ use crate::core::time::{Cutoff, Day, Instant, day_of};
 use crate::features::agent::{self, Assignment, Rules, SessionFacts};
 use crate::features::claude;
 use crate::features::matching::{self, Matcher, Subject};
+use crate::features::sensors::{self, WindowFacts};
 use crate::features::spool::{self, SpoolLine};
 use crate::features::tracking::service::TodayRow;
 use crate::features::tracking::{Note, Slot};
 use crate::features::{attribution, report, review};
+use crate::sensorlog;
 
 /// `$HOME`, or empty (then `~` rules match nothing).
 #[must_use]
@@ -94,22 +96,181 @@ pub fn hook_redact(cli_db: Option<&Path>, cwd: &str) -> Option<i64> {
 }
 
 /// After rules change (inside their transaction): scrub past events when a redact rule
-/// was added, then rebuild every session's topic. Returns sessions redacted.
+/// was added, then rebuild every session's topic, and re-export the sensors' redact
+/// rules into `sensors` (`None`: no data dir, nothing exported). Returns sessions
+/// redacted.
 pub fn after_rules_change(
     conn: &Connection,
     home: &str,
     now: jiff::Timestamp,
     scrub: bool,
+    sensors: Option<&Path>,
 ) -> Result<usize> {
     let (m, _) = matching::service::load(conn, home)?;
     let r = of(&m);
     let n = if scrub {
+        sensors::scrub(conn, &sensor_redact(&m))?;
         claude::service::scrub(conn, &r)?
     } else {
         0
     };
     claude::service::reassign_all(conn, now, &r)?;
+    if let Some(dir) = sensors {
+        export_redact(conn, dir)?;
+    }
     Ok(n)
+}
+
+/// Sensor dirs ingest reads. A new sensor is a code change here, never a runtime
+/// setting; other dirs under `sensors/` are not read.
+pub const SENSORS: &[&str] = &["hyprland"];
+
+/// The matcher as the sensors' second redaction on ingest.
+pub fn sensor_redact(m: &Matcher) -> impl Fn(&WindowFacts<'_>) -> Option<i64> + '_ {
+    move |f| {
+        m.privacy(&Subject {
+            title: Some(f.title),
+            ..Subject::default()
+        })
+    }
+}
+
+/// Write `<dir>/redact.toml` from the window redact rules when its content would
+/// change. Returns whether it was written.
+pub fn export_redact(conn: &Connection, dir: &Path) -> Result<bool> {
+    let rules: Vec<sensorlog::RedactRule> = matching::service::window_redact_rules(conn)?
+        .into_iter()
+        .map(|(id, kind, pattern)| sensorlog::RedactRule { id, kind, pattern })
+        .collect();
+    let text = sensorlog::encode_redact(&rules);
+    let path = dir.join(sensorlog::REDACT_FILE);
+    if std::fs::read_to_string(&path).is_ok_and(|old| old == text) {
+        return Ok(false);
+    }
+    let io = |e: sensorlog::Error| match e {
+        sensorlog::Error::Io(e) => crate::core::error::Error::Io(e),
+        other => crate::core::error::Error::Io(std::io::Error::other(other.to_string())),
+    };
+    sensorlog::create_private_dir(dir).map_err(io)?;
+    sensorlog::write_atomic(&path, text.as_bytes()).map_err(io)?;
+    Ok(true)
+}
+
+/// Tracking days of `(ts, utc_offset)` pairs, sorted, once each.
+#[must_use]
+pub fn touched_days(ctx: &Ctx, ts: &[(i64, i32)]) -> Vec<Day> {
+    let mut days: Vec<Day> = ts
+        .iter()
+        .filter_map(|&(ms, off)| {
+            Some(Instant {
+                utc: jiff::Timestamp::from_millisecond(ms).ok()?,
+                offset: jiff::tz::Offset::from_seconds(off).ok()?,
+            })
+        })
+        .map(|i| day_of(i, ctx.config.day_cutoff))
+        .collect();
+    days.sort_by_key(|d| d.0);
+    days.dedup();
+    days
+}
+
+/// Where the background inputs live; `None` skips that input.
+pub struct Dirs {
+    pub spool: Option<PathBuf>,
+    pub sensors: Option<PathBuf>,
+}
+
+impl Dirs {
+    /// The XDG data dirs; unset when there is no home.
+    #[must_use]
+    pub fn from_env() -> Dirs {
+        Dirs {
+            spool: spool::service::dir().ok(),
+            sensors: sensorlog::sensors_dir().ok(),
+        }
+    }
+}
+
+/// What an ingest run wants the user to know: one line each, never raw activity.
+#[derive(Debug, Default)]
+pub struct Report {
+    /// Spool files of unknown sources (not stored).
+    pub unknown_spool: usize,
+    pub problems: Vec<String>,
+}
+
+/// Bring every background input into the DB, then rebuild the open days and every day
+/// the sensors touched: drain the spool, ingest Claude events, export the sensors'
+/// redact rules, ingest sensor logs. Shared by the CLI start and the TUI tick. Without
+/// readable rules nothing is ingested (it could store a private title).
+pub fn ingest_all(ctx: &mut Ctx, dirs: &Dirs) -> Report {
+    let mut report = Report::default();
+    let now = ctx.clock.now().utc;
+    let (m, skipped) = match matching::service::load(ctx.db.conn(), &home()) {
+        Ok(x) => x,
+        Err(e) => {
+            report
+                .problems
+                .push(format!("rules unreadable, nothing ingested: {e}"));
+            return report;
+        }
+    };
+    if skipped > 0 {
+        report
+            .problems
+            .push(format!("skipped {skipped} rules that do not compile"));
+    }
+    let r = of(&m);
+    if let Some(dir) = &dirs.spool {
+        let scrub = drain_scrub(&r);
+        match spool::service::drain(ctx.db.conn_mut(), SOURCES, dir, now, &scrub) {
+            Ok(s) => report.unknown_spool = s.unknown,
+            Err(e) => report.problems.push(format!("spool drain failed: {e}")),
+        }
+    }
+    match claude::service::ingest(ctx.db.conn_mut(), now, &r) {
+        Ok(s) => {
+            if s.corrupt > 0 {
+                report
+                    .problems
+                    .push(format!("skipped {} bad claude events", s.corrupt));
+            }
+            let ms = now.as_millisecond();
+            if let Err(e) = matching::service::record_hits(ctx.db.conn(), &s.hit_rules, ms) {
+                report.problems.push(format!("rule hits not recorded: {e}"));
+            }
+        }
+        Err(e) => report.problems.push(format!("claude ingest failed: {e}")),
+    }
+    let mut days = open_days(ctx);
+    if let Some(dir) = &dirs.sensors {
+        // Before ingest, so a running sensor gets new rules as early as possible.
+        if let Err(e) = export_redact(ctx.db.conn(), dir) {
+            report
+                .problems
+                .push(format!("sensor redact rules not exported: {e}"));
+        }
+        let redact = sensor_redact(&m);
+        match sensors::ingest(ctx.db.conn_mut(), dir, SENSORS, now, &redact) {
+            Ok(s) => {
+                if s.corrupt > 0 {
+                    report
+                        .problems
+                        .push(format!("skipped {} bad sensor lines", s.corrupt));
+                }
+                days.extend(touched_days(ctx, &s.touched_ts));
+            }
+            Err(e) => report.problems.push(format!("sensor ingest failed: {e}")),
+        }
+    }
+    days.sort_by_key(|d| d.0);
+    days.dedup();
+    if let Err(e) = refresh(ctx, &days) {
+        report
+            .problems
+            .push(format!("attribution rebuild failed: {e}"));
+    }
+    report
 }
 
 /// Topic merge step for `tracking::service::rename`: move every reference of `from`
