@@ -978,6 +978,26 @@ pub fn calendar_sync_if_due(
     )
 }
 
+/// How long a command that refreshes attribution (`report`, `tidy`, `lock`, `status`)
+/// waits for the background calendar sync, so it sees fresh meetings and the sync is
+/// not cut short by the process exiting. About one curl connect plus a small feed.
+pub const CALENDAR_JOIN: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Wait at most `bound` for `handle`. True when the thread finished (and was joined);
+/// a thread still running is left alone.
+#[must_use = "false: the sync still runs"]
+pub fn join_within<T>(handle: std::thread::JoinHandle<T>, bound: std::time::Duration) -> bool {
+    let end = std::time::Instant::now() + bound;
+    while !handle.is_finished() {
+        if std::time::Instant::now() >= end {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    drop(handle.join());
+    true
+}
+
 /// `calendar add`: store the source and sync it once in the foreground.
 pub fn calendar_add(ctx: &mut Ctx, input: &str) -> calendar::Result<calendar::Added> {
     let (window, frozen) = calendar_plan(ctx)?;
@@ -3347,6 +3367,17 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn join_within_waits_only_up_to_the_bound() {
+        use std::time::Duration;
+        let quick = std::thread::spawn(|| std::thread::sleep(Duration::from_millis(30)));
+        assert!(join_within(quick, Duration::from_secs(5)));
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let slow = std::thread::spawn(move || rx.recv().is_ok());
+        assert!(!join_within(slow, Duration::from_millis(50)));
+        drop(tx);
     }
 
     #[test]

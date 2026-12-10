@@ -145,11 +145,18 @@ fn report_cmd(
 }
 
 /// The background calendar sync of the startup block (see
-/// [`Command::syncs_calendar_in_background`]). A CLI run does not wait for it; a sync
-/// cut short by the process exiting is retried once its lease runs out.
+/// [`Command::syncs_calendar_in_background`]). Commands that refresh attribution wait
+/// up to [`rules::CALENDAR_JOIN`] for it; others do not, and a sync cut short by the
+/// process exiting is retried once its lease runs out.
 fn calendar_in_background(ctx: &Ctx, command: Option<&Command>) {
-    if command.is_some_and(Command::syncs_calendar_in_background) {
-        drop(rules::calendar_sync_if_due(ctx));
+    let Some(command) = command.filter(|c| c.syncs_calendar_in_background()) else {
+        return;
+    };
+    let Some(handle) = rules::calendar_sync_if_due(ctx) else {
+        return;
+    };
+    if command.waits_for_calendar() {
+        let _finished = rules::join_within(handle, rules::CALENDAR_JOIN);
     }
 }
 
