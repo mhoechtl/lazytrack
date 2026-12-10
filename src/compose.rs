@@ -675,10 +675,8 @@ fn expire_day(
 
 /// Expire the raw text of every locked day whose lock is older than
 /// `raw_retention_days`, one transaction per day, then checkpoint the WAL so the text
-/// leaves the `-wal` file too. Then, when `sensors` (the sensors dir) is given, unlinks
-/// the sensor day files that are fully ingested and touch only expired days. Returns how
-/// many days expired. Unlocked days never expire.
-pub fn expire_due(ctx: &mut Ctx, sensors: Option<&Path>) -> retention::Result<usize> {
+/// leaves the `-wal` file too. Returns how many days expired. Unlocked days never expire.
+fn expire_locked(ctx: &mut Ctx) -> retention::Result<usize> {
     let now = ctx.clock.now();
     let cutoff = ctx.config.day_cutoff;
     let due = retention::due_days(
@@ -693,10 +691,56 @@ pub fn expire_due(ctx: &mut Ctx, sensors: Option<&Path>) -> retention::Result<us
     if !due.is_empty() {
         retention::checkpoint(ctx.db.conn())?;
     }
-    if let Some(root) = sensors {
-        retention::prune_sensor_files(ctx.db.conn(), root, sensorlog::utc_date(now.utc), cutoff)?;
-    }
     Ok(due.len())
+}
+
+/// Unlink the sensor day files that are fully ingested and touch only expired days.
+fn prune_sensors(ctx: &Ctx, root: &Path) -> retention::Result<usize> {
+    retention::prune_sensor_files(
+        ctx.db.conn(),
+        root,
+        sensorlog::utc_date(ctx.clock.now().utc),
+        ctx.config.day_cutoff,
+    )
+}
+
+/// [`expire_locked`], then, when `sensors` (the sensors dir) is given, the sensor day
+/// file prune. Returns how many days expired.
+pub fn expire_due(ctx: &mut Ctx, sensors: Option<&Path>) -> retention::Result<usize> {
+    let n = expire_locked(ctx)?;
+    if let Some(root) = sensors {
+        prune_sensors(ctx, root)?;
+    }
+    Ok(n)
+}
+
+/// What the daily run tells the user when it fails: fixed text, never the error (it may
+/// carry a path or raw text).
+const RETENTION_PROBLEM: &str = "retention could not run, will retry";
+
+/// Lazy retention, at most once per tracking day (marker `retention-run` in the state
+/// dir): [`expire_due`] for the locked days, then the sensor file prune. Called at the
+/// start of every command that is not a hook, the sensor, an update or `status --line`.
+/// Never fatal: a failure returns one fixed line for stderr. A failed expiry leaves the
+/// marker unset so the next command retries; a failed prune after a committed expiry
+/// still counts as done (the next day's run prunes again).
+pub fn daily(ctx: &mut Ctx, dirs: &Dirs) -> Option<&'static str> {
+    let marker = health::service::marker_path(health::service::RETENTION_MARKER).ok()?;
+    run_daily(ctx, dirs.sensors.as_deref(), &marker)
+}
+
+fn run_daily(ctx: &mut Ctx, sensors: Option<&Path>, marker: &Path) -> Option<&'static str> {
+    let today = day_of(ctx.clock.now(), ctx.config.day_cutoff);
+    if health::service::done_today(marker, today) {
+        return None;
+    }
+    if expire_locked(ctx).is_err() {
+        return Some(RETENTION_PROBLEM);
+    }
+    let pruned = sensors.map_or(Ok(0), |root| prune_sensors(ctx, root));
+    // Best effort: a marker that cannot be written only means a second run today.
+    let _ = health::service::once_per_day(marker, today);
+    pruned.err().map(|_| RETENTION_PROBLEM)
 }
 
 /// Oldest unlocked work day with tracked time, and how many such days there are: days
@@ -711,6 +755,37 @@ pub fn oldest_unlocked(ctx: &Ctx) -> Result<Option<(Day, usize)>> {
         }
     }
     Ok(days.first().map(|&d| (d, days.len())))
+}
+
+/// The Today banner for plan 04's unlocked-day nudge; `None` when there is none or it
+/// cannot be read (a banner never blocks the view).
+#[must_use]
+pub fn nudge_banner(ctx: &Ctx) -> Option<String> {
+    let today = day_of(ctx.clock.now(), ctx.config.day_cutoff);
+    let oldest = oldest_unlocked(ctx).ok()?;
+    hl::Nudge::of(oldest, today).map(|n| n.banner())
+}
+
+/// The one line of `lazytrack status --line` (empty when there is nothing to say), from
+/// the open, read-only `ctx`. A part that cannot be read is left out.
+#[must_use]
+pub fn status_line(ctx: &Ctx, dirs: &Dirs, home: &Path) -> String {
+    let today = day_of(ctx.clock.now(), ctx.config.day_cutoff);
+    let nudge = oldest_unlocked(ctx)
+        .ok()
+        .and_then(|o| hl::Nudge::of(o, today))
+        .map(|n| n.line());
+    let tracked = today.0.yesterday().ok().and_then(|y| {
+        let r = report::service::report(ctx, report::Range::Day(Day(y)), &[]).ok()?;
+        let secs = r.first()?.tracked_seconds;
+        let text = (secs > 0).then(|| report::logic::hm(secs));
+        hl::summary(Day(y), &ctx.config.off_days, text.as_deref())
+    });
+    hl::pick_line(
+        &health(ctx, dirs, home),
+        nudge.as_deref(),
+        tracked.as_deref(),
+    )
 }
 
 fn retention_err(e: retention::Error) -> crate::core::error::Error {
@@ -2968,6 +3043,42 @@ mod tests {
         lock_day(c, Day("2026-03-04".parse().unwrap()), T);
         let (day, n) = oldest_unlocked(&ctx).unwrap().unwrap();
         assert_eq!((day.0.to_string(), n), ("2026-03-03".to_owned(), 2));
+    }
+
+    #[test]
+    fn nudge_ignores_off_days() {
+        let ctx = ctx_at(T);
+        let c = ctx.db.conn();
+        // 2026-01-31 is a Saturday: old but an off day. 02-27 is a Friday, 11 days old.
+        alloc(c, "2026-01-31");
+        alloc(c, "2026-02-27");
+        assert_eq!(nudge_banner(&ctx), None);
+        alloc(c, "2026-01-30");
+        let banner = nudge_banner(&ctx).unwrap();
+        assert!(
+            banner.starts_with("2 days not locked (oldest 2026-01-30)"),
+            "{banner}"
+        );
+    }
+
+    #[test]
+    fn daily_runs_once_per_tracking_day() {
+        let dir = std::env::temp_dir().join(format!("lt-daily-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let marker = dir.join("retention-run");
+        let mut ctx = ctx_at(T);
+        let cut = ctx.config.day_cutoff;
+        let (a, b) = (day_of(at(T - 40 * DAY), cut), day_of(at(T - 41 * DAY), cut));
+        lock_day(ctx.db.conn(), a, T - 31 * DAY);
+        assert_eq!(run_daily(&mut ctx, None, &marker), None);
+        assert!(retention::is_expired(ctx.db.conn(), a).unwrap());
+        lock_day(ctx.db.conn(), b, T - 31 * DAY);
+        assert_eq!(run_daily(&mut ctx, None, &marker), None);
+        assert!(
+            !retention::is_expired(ctx.db.conn(), b).unwrap(),
+            "marker holds"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

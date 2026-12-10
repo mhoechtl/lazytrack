@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use jiff::civil::Date;
+use jiff::civil::{Date, Weekday};
 use serde_json::Value;
 
 use super::model::{Check, Level};
@@ -231,10 +231,79 @@ pub fn days_between(from: Date, to: Date) -> i64 {
     i64::from(from.until(to).map_or(0, |s| s.get_days()))
 }
 
+/// The strong "old days are still unlocked" nudge, present only past
+/// [`UNLOCKED_NUDGE_DAYS`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Nudge {
+    pub count: usize,
+    pub oldest: Day,
+    pub age_days: i64,
+}
+
+impl Nudge {
+    /// `oldest` is [`compose::oldest_unlocked`](crate::compose::oldest_unlocked)'s answer.
+    #[must_use]
+    pub fn of(oldest: Option<(Day, usize)>, today: Day) -> Option<Nudge> {
+        let (day, count) = oldest?;
+        let age_days = days_between(day.0, today.0);
+        (age_days > UNLOCKED_NUDGE_DAYS).then_some(Nudge {
+            count,
+            oldest: day,
+            age_days,
+        })
+    }
+
+    /// The `status --line` text.
+    #[must_use]
+    pub fn line(&self) -> String {
+        format!(
+            "lazytrack: {} days not locked, oldest {} days, run lazytrack tidy",
+            self.count, self.age_days
+        )
+    }
+
+    /// The Today banner text; `T` opens tidy for the oldest day.
+    #[must_use]
+    pub fn banner(&self) -> String {
+        format!(
+            "{} days not locked (oldest {}) \u{2014} T",
+            self.count, self.oldest.0
+        )
+    }
+}
+
+/// `lazytrack: yesterday 7h12 tracked`, or `None` when `yesterday` is an off day or
+/// nothing was tracked. `tracked` is the formatted time.
+#[must_use]
+pub fn summary(yesterday: Day, off_days: &[Weekday], tracked: Option<&str>) -> Option<String> {
+    if off_days.contains(&yesterday.0.weekday()) {
+        return None;
+    }
+    tracked.map(|t| format!("lazytrack: yesterday {t} tracked"))
+}
+
+/// The one `status --line` line, first match wins: a failing check, the unlocked nudge,
+/// a warning check, the summary. Empty when none applies.
+#[must_use]
+pub fn pick_line(checks: &[Check], nudge: Option<&str>, summary: Option<&str>) -> String {
+    let of = |level: Level| {
+        checks
+            .iter()
+            .find(|c| c.level == level)
+            .map(|c| format!("lazytrack: {} {}, run lazytrack doctor", c.name, c.state))
+    };
+    of(Level::Fail)
+        .or_else(|| nudge.map(str::to_owned))
+        .or_else(|| of(Level::Warn))
+        .or_else(|| summary.map(str::to_owned))
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use jiff::ToSpan;
 
     const NOW: i64 = 10_000_000_000;
 
@@ -329,5 +398,68 @@ mod tests {
     fn retention_waiting_warns() {
         assert_eq!(retention_check(0).level, Level::Ok);
         assert_eq!(retention_check(2).level, Level::Warn);
+    }
+
+    fn c(name: &str, level: Level) -> Check {
+        check(name, level, "state")
+    }
+
+    fn nudge(age: i64) -> Option<Nudge> {
+        Nudge::of(
+            Some((day("2026-01-01"), 3)),
+            Day(day("2026-01-01").0 + age.days()),
+        )
+    }
+
+    #[test]
+    fn pick_line_prefers_worst_check() {
+        let checks = [c("a", Level::Warn), c("b", Level::Fail), c("c", Level::Ok)];
+        assert_eq!(
+            pick_line(&checks, Some("nudge"), Some("sum")),
+            "lazytrack: b state, run lazytrack doctor"
+        );
+    }
+
+    #[test]
+    fn pick_line_nudge_beats_warn_not_fail() {
+        let warn = [c("a", Level::Warn)];
+        assert_eq!(pick_line(&warn, Some("nudge"), Some("sum")), "nudge");
+        let fail = [c("a", Level::Fail)];
+        assert!(pick_line(&fail, Some("nudge"), None).contains("a state"));
+        assert!(pick_line(&warn, None, Some("sum")).contains("a state"));
+    }
+
+    #[test]
+    fn pick_line_summary_when_all_ok() {
+        let ok = [c("a", Level::Ok), c("b", Level::Skip)];
+        assert_eq!(pick_line(&ok, None, Some("sum")), "sum");
+        assert_eq!(pick_line(&ok, None, None), "");
+    }
+
+    #[test]
+    fn summary_skipped_for_off_day() {
+        let sat = day("2026-03-07");
+        let mon = day("2026-03-09");
+        let off = [Weekday::Saturday, Weekday::Sunday];
+        assert_eq!(summary(sat, &off, Some("7h12")), None);
+        assert_eq!(
+            summary(mon, &off, Some("7h12")).as_deref(),
+            Some("lazytrack: yesterday 7h12 tracked")
+        );
+        assert_eq!(summary(mon, &off, None), None);
+    }
+
+    #[test]
+    fn nudge_only_past_the_threshold() {
+        assert_eq!(nudge(UNLOCKED_NUDGE_DAYS), None);
+        let n = nudge(UNLOCKED_NUDGE_DAYS + 4).unwrap();
+        assert_eq!(
+            n.line(),
+            "lazytrack: 3 days not locked, oldest 34 days, run lazytrack tidy"
+        );
+        assert_eq!(
+            n.banner(),
+            "3 days not locked (oldest 2026-01-01) \u{2014} T"
+        );
     }
 }

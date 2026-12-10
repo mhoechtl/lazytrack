@@ -32,7 +32,12 @@ pub enum Command {
     /// Stop the running timer.
     Stop,
     /// Show the running topic and elapsed time.
-    Status,
+    Status {
+        /// For a shell prompt: at most one line, at most once a day, only on a terminal,
+        /// and only when something needs attention. Silent on any error.
+        #[arg(long)]
+        line: bool,
+    },
     /// Start or end a break. The running topic resumes when it ends.
     Break {
         /// Record a finished break of this length, e.g. 30m or 1h15m.

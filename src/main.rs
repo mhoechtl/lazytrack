@@ -6,7 +6,7 @@ use lazytrack::compose as rules;
 use lazytrack::core::config;
 use lazytrack::core::ctx::Ctx;
 use lazytrack::core::db;
-use lazytrack::core::time::SystemClock;
+use lazytrack::core::time::{SystemClock, day_of};
 use lazytrack::features::{
     claude, health, matching, report, review, setup, spool, tracking, update,
 };
@@ -18,6 +18,11 @@ fn main() -> std::process::ExitCode {
     // the default. It prints its own lines and picks its exit code.
     if let Some(Command::Watch) = &cli.command {
         return lazytrack::watch::cmd::watch(watch_keep_days());
+    }
+    // Wired into a shell prompt: no config, DB or other error may ever show.
+    if let Some(Command::Status { line: true }) = &cli.command {
+        status_line(cli.db.as_deref());
+        return std::process::ExitCode::SUCCESS;
     }
     match run(cli) {
         Ok(false) => std::process::ExitCode::SUCCESS,
@@ -39,6 +44,34 @@ fn watch_keep_days() -> u32 {
     }
     eprintln!("lazytrack watch: config not readable, using the default retention");
     config::Config::default().raw_retention_days
+}
+
+/// `status --line`: reads only, prints at most one line, never an error. The terminal
+/// check comes first so a script or pipe costs nothing and leaves no marker.
+fn status_line(db_path: Option<&std::path::Path>) {
+    use std::io::{IsTerminal, Write};
+    if !std::io::stdout().is_terminal() {
+        return;
+    }
+    let _: Option<()> = (|| {
+        let marker = health::service::marker_path(health::service::STATUS_LINE_MARKER).ok()?;
+        let config = config::load(&config::default_path().ok()?).ok()?;
+        let ctx = Ctx {
+            db: db::open_read_only(&db::resolve_path(db_path).ok()?).ok()?,
+            clock: Box::new(SystemClock),
+            config,
+        };
+        let today = day_of(ctx.clock.now(), ctx.config.day_cutoff);
+        if health::service::done_today(&marker, today) {
+            return None;
+        }
+        let home = rules::home();
+        let line = rules::status_line(&ctx, &rules::Dirs::from_env(), std::path::Path::new(&home));
+        if line.is_empty() || !health::service::once_per_day(&marker, today).ok()? {
+            return None;
+        }
+        writeln!(std::io::stdout(), "{line}").ok()
+    })();
 }
 
 fn event(db: Option<&std::path::Path>, source: &str) {
@@ -108,6 +141,10 @@ fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
         eprintln!("lazytrack: {p}");
     }
     let unknown_spool = report.unknown_spool;
+    // After ingest, so sensor files read in this run can be pruned in it.
+    if let Some(problem) = rules::daily(&mut ctx, &dirs) {
+        eprintln!("lazytrack: {problem}");
+    }
     let Some(command) = cli.command else {
         lazytrack::tui::run(&mut ctx)?;
         return Ok(false);
@@ -124,7 +161,7 @@ fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             )?;
         }
         Command::Stop => tracking::cmd::stop(review::service::stop(&mut ctx)?),
-        Command::Status => status(&ctx, unknown_spool)?,
+        Command::Status { .. } => status(&ctx, unknown_spool)?,
         Command::Break { length, at } => {
             tracking::cmd::take_break(&mut ctx, at.as_deref(), length.as_deref())?;
         }

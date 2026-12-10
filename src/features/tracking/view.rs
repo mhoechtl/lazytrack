@@ -177,6 +177,8 @@ pub struct State {
     pub selected: Option<usize>,
     /// Sort cards waiting and their total seconds (spec S6), for the banner.
     pub to_sort: (usize, i64),
+    /// One line above the timeline, set by the caller; none when there is nothing to say.
+    pub banner: Option<String>,
 }
 
 pub enum Msg {
@@ -257,6 +259,7 @@ impl State {
             message: None,
             selected: None,
             to_sort: (0, 0),
+            banner: None,
         }
     }
 
@@ -781,8 +784,7 @@ fn hhmm(at: Instant) -> String {
 /// Today's one-line sort banner `N to sort · 1h20 · 1` (the trailing `1` is the key
 /// of the Sort tab); `None` when no card waits.
 ///
-/// Seam: plan 04's unlocked-days nudge shares this line and wins over the banner when
-/// both apply; it is not on this branch.
+/// The unlocked-days nudge (`State::banner`) shares this line and wins when both apply.
 #[must_use]
 pub fn sort_banner(cards: usize, seconds: i64) -> Option<String> {
     if cards == 0 {
@@ -921,16 +923,24 @@ fn centred(area: Rect, w: u16, h: u16) -> Rect {
 }
 
 pub fn draw(state: &State, frame: &mut Frame, area: Rect) {
-    let banner = sort_banner(state.to_sort.0, state.to_sort.1);
+    // One banner line: the caller's (unlocked-day nudge) wins over the sort banner.
+    let sort = sort_banner(state.to_sort.0, state.to_sort.1);
+    let shown = state.banner.is_some() || sort.is_some();
     let [head, banner_area, body, foot] = Layout::vertical([
         Constraint::Length(1),
-        Constraint::Length(u16::from(banner.is_some())),
+        Constraint::Length(u16::from(shown)),
         Constraint::Min(0),
         Constraint::Length(1),
     ])
     .areas(area);
     frame.render_widget(Paragraph::new(header(state.today.as_ref())), head);
-    if let Some(b) = banner {
+    if let Some(b) = &state.banner {
+        let line = Line::styled(
+            fit(b, usize::from(banner_area.width)),
+            Style::default().add_modifier(Modifier::BOLD),
+        );
+        frame.render_widget(Paragraph::new(line), banner_area);
+    } else if let Some(b) = sort {
         frame.render_widget(
             Paragraph::new(Line::styled(
                 b,
@@ -1407,6 +1417,25 @@ mod tests {
             .collect::<String>()
             .trim_end()
             .to_owned()
+    }
+
+    #[test]
+    fn banner_shows_unlocked_nudge() {
+        let mut s = loaded(1, None, None);
+        s.banner = Some("3 days not locked (oldest 2026-01-01) \u{2014} T".to_owned());
+        s.to_sort = (2, 600);
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 4)).unwrap();
+        term.draw(|f| draw(&s, f, f.area())).unwrap();
+        let buf = term.backend().buffer().clone();
+        let row = |y| {
+            (0..60)
+                .filter_map(|x| buf.cell((x, y)).map(|c| c.symbol().to_owned()))
+                .collect::<String>()
+                .trim_end()
+                .to_owned()
+        };
+        assert_eq!(row(1), "3 days not locked (oldest 2026-01-01) \u{2014} T");
+        assert_eq!(row(2), "00:00-00:00  break  0m", "one banner line, nudge wins");
     }
 
     /// Ticket 27: zero, one, several notes; a narrow row cuts wide-char notes by display
