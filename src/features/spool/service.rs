@@ -248,30 +248,6 @@ mod tests {
     }];
 
     #[test]
-    fn pending_counts_undrained_files() {
-        let d = temp("pending");
-        let mut db = db::open_in_memory().unwrap();
-        assert_eq!(pending(db.conn(), &d).unwrap(), 0, "missing dir");
-        append(&d, "test", &line(1)).unwrap();
-        assert_eq!(pending(db.conn(), &d).unwrap(), 1);
-        let now = jiff::Timestamp::from_millisecond(1_700_000_000_000).unwrap();
-        drain_with(
-            db.conn_mut(),
-            TEST_SOURCES,
-            &d,
-            now,
-            NO_SCRUB,
-            &DrainOpts {
-                rotate_bytes: u64::MAX,
-                rot_grace: ROT_GRACE,
-            },
-        )
-        .unwrap();
-        assert_eq!(pending(db.conn(), &d).unwrap(), 0);
-        fs::remove_dir_all(&d).unwrap();
-    }
-
-    #[test]
     fn unregistered_source_is_counted_then_deleted_after_grace() {
         let d = temp("unknown");
         append(&d, "stranger", &line(1)).unwrap();

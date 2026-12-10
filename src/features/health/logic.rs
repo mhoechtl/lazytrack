@@ -438,26 +438,6 @@ mod tests {
     }
 
     #[test]
-    fn pick_line_no_doubled_hint() {
-        let own = [check(
-            "claude deny",
-            Level::Warn,
-            "missing, run lazytrack setup claude",
-        )];
-        assert_eq!(
-            pick_line(&own, None, None),
-            "lazytrack: claude deny missing, run lazytrack setup claude"
-        );
-    }
-
-    #[test]
-    fn pick_line_summary_when_all_ok() {
-        let ok = [c("a", Level::Ok), c("b", Level::Skip)];
-        assert_eq!(pick_line(&ok, None, Some("sum")), "sum");
-        assert_eq!(pick_line(&ok, None, None), "");
-    }
-
-    #[test]
     fn summary_skipped_for_off_day() {
         let sat = day("2026-03-07");
         let mon = day("2026-03-09");

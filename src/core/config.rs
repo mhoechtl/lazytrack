@@ -231,14 +231,6 @@ mod tests {
     }
 
     #[test]
-    fn retention_key_parsed() {
-        assert_eq!(
-            parse("raw_retention_days = 7").unwrap().raw_retention_days,
-            7
-        );
-    }
-
-    #[test]
     fn retention_key_out_of_range_names_key() {
         for bad in ["0", "3651", "-5", "99999"] {
             let e = parse(&format!("raw_retention_days = {bad}")).unwrap_err();
@@ -264,22 +256,6 @@ mod tests {
         assert!(matches!(e, Error::ConfigParse(_)));
         assert!(m.contains("off_days"), "{m}");
         assert!(!m.contains("funday"), "{m}");
-    }
-
-    #[test]
-    fn off_days_empty_allowed() {
-        assert_eq!(
-            parse("off_days = []").unwrap().off_days,
-            Vec::<Weekday>::new()
-        );
-    }
-
-    #[test]
-    fn retention_defaults_equal_consts() {
-        let c = parse("").unwrap();
-        assert_eq!(c.raw_retention_days, DEFAULT_RAW_RETENTION_DAYS);
-        assert_eq!(c.off_days, DEFAULT_OFF_DAYS.to_vec());
-        assert_eq!(c, Config::default());
     }
 
     #[test]

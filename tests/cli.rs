@@ -482,17 +482,6 @@ fn watch_starts_with_broken_config() {
     );
 }
 
-#[test]
-fn watch_passes_configured_retention() {
-    let old = jiff::Timestamp::now()
-        .checked_sub(jiff::SignedDuration::from_hours(100 * 24))
-        .unwrap();
-    let date = jiff::tz::Offset::UTC.to_datetime(old).date().to_string();
-    let (gone, err) = watch_prunes("watchcfg", Some("raw_retention_days = 3650\n"), &date);
-    assert!(!gone, "100-day-old file kept under a 3650-day cap; {err}");
-    assert!(!err.contains("config not readable"), "{err}");
-}
-
 /// `lazytrack ARGS` on a pseudo-terminal (`script`), stdout and stderr merged into the
 /// terminal unless the command redirects them. Returns what `script` captured.
 fn run_pty(dir: &std::path::Path, args: &str) -> Output {

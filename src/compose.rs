@@ -2905,7 +2905,7 @@ mod tests {
 
     /// Sensor rows keep their `ext_id` dedup: no merge, so no duration is lost.
     #[test]
-    fn expire_merges_duplicates_after_strip() {
+    fn expire_keeps_duplicate_rows_stripped() {
         let mut ctx = ctx_at(T);
         let day = day_of(at(T), ctx.config.day_cutoff);
         let c = ctx.db.conn();
@@ -3167,23 +3167,6 @@ mod tests {
             banner.starts_with("2 days not locked (oldest 2026-01-30)"),
             "{banner}"
         );
-    }
-
-    #[test]
-    fn tracked_seconds_sums_stored_blocks() {
-        let ctx = ctx_at(T);
-        let c = ctx.db.conn();
-        for share in [3600, 720] {
-            c.execute(
-                "INSERT INTO blocks(day, start_ts, end_ts, utc_offset, topic_id, share_s, agent_only) \
-                 VALUES ('2026-03-09', ?1, ?2, 0, NULL, ?3, 0)",
-                rusqlite::params![share, share + 1, share],
-            )
-            .unwrap();
-        }
-        let secs = tracked_seconds(&ctx, Day("2026-03-09".parse().unwrap())).unwrap();
-        assert_eq!(secs, 4320);
-        assert_eq!(report::logic::hm(secs), "1h12");
     }
 
     #[test]

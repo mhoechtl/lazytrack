@@ -1420,7 +1420,7 @@ mod tests {
     }
 
     #[test]
-    fn banner_shows_unlocked_nudge() {
+    fn nudge_banner_wins_over_sort_banner() {
         let mut s = loaded(1, None, None);
         s.banner = Some("3 days not locked (oldest 2026-01-01) \u{2014} T".to_owned());
         s.to_sort = (2, 600);
