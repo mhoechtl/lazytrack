@@ -6,7 +6,8 @@ use std::collections::BTreeMap;
 use jiff::ToSpan;
 
 use super::model::{
-    AgentTurn, Allocation, Block, Interval, OverrideAction, RangeOverride, TopicKey, Weights,
+    AgentTurn, Allocation, Block, FgCandidate, FgEvidence, FgSource, Interval, OverrideAction,
+    RangeOverride, TopicKey, Weights,
 };
 use crate::core::time::{Cutoff, Instant, day_of};
 
@@ -57,14 +58,14 @@ struct Claim {
 
 /// Merge foreground and background into claimants; same topic keeps the higher weight.
 fn claimants(
-    fg: Option<(i64, &str)>,
+    fg: Option<(TopicKey, &str)>,
     bg: BTreeMap<TopicKey, Vec<String>>,
     w: Weights,
 ) -> BTreeMap<TopicKey, Claim> {
     let mut claims: BTreeMap<TopicKey, Claim> = BTreeMap::new();
     if let Some((t, ev)) = fg {
         claims.insert(
-            Some(t),
+            t,
             Claim {
                 weight: u64::from(w.foreground),
                 evidence: vec![ev.to_owned()],
@@ -85,7 +86,7 @@ fn claimants(
 /// Integer shares of a `len`-second slice; `None` when nobody claims it.
 fn split(
     claims: &BTreeMap<TopicKey, Claim>,
-    fg: Option<i64>,
+    fg: Option<TopicKey>,
     len: i64,
 ) -> Option<BTreeMap<TopicKey, u64>> {
     let total: u64 = claims.values().map(|c| c.weight).sum();
@@ -99,7 +100,7 @@ fn split(
         .collect();
     let mut left = len - shares.values().sum::<u64>();
     if let Some(t) = fg {
-        if let Some(s) = shares.get_mut(&Some(t)) {
+        if let Some(s) = shares.get_mut(&t) {
             *s += left;
         }
     } else {
@@ -121,8 +122,8 @@ fn split(
 /// Split the day into allocations.
 ///
 /// Every boundary (floored to the second) of every input, plus each day cutoff,
-/// cuts a slice. Per slice the foreground claimant is the timer topic unless a
-/// break covers it; background claimants are the topics of covering turns (same
+/// cuts a slice. Per slice the foreground claimant is the first covering `fg`
+/// interval (topic `None`: unsorted focus) unless a break covers it; background claimants are the topics of covering turns (same
 /// topic merges). Overrides apply last, oldest first. Shares are
 /// `floor(len * w / W)`; leftover seconds go to the foreground topic, or with no
 /// foreground one each in ascending topic order (unsorted last).
@@ -155,18 +156,18 @@ pub fn allocate(
     }
     let mut ordered: Vec<&RangeOverride> = overrides.iter().collect();
     ordered.sort_by_key(|o| o.order);
-    let covers = |s: Instant, e: Instant, a: i64, b: i64| sec(s) <= a && b <= sec(e);
     let pts: Vec<(i64, jiff::tz::Offset)> = points.into_iter().collect();
     let mut out = Vec::new();
     for pair in pts.windows(2) {
         let [(a, off), (b, _)] = pair else { continue };
         let (a, b) = (*a, *b);
         let on_break = breaks.iter().any(|(s, e)| covers(*s, *e, a, b));
-        let mut fg_topic = fg
+        let fg_label = fg
             .iter()
             .find(|i| covers(i.start, i.end, a, b))
             .filter(|_| !on_break)
-            .map(|i| (i.topic, "timer"));
+            .map(|i| (i.topic, i.evidence.label()));
+        let mut fg_topic = fg_label.as_ref().map(|(t, l)| (*t, l.as_str()));
         let mut bg: BTreeMap<TopicKey, Vec<String>> = BTreeMap::new();
         for t in turns.iter().filter(|t| covers(t.start, t.end, a, b)) {
             let ids = bg.entry(t.topic).or_default();
@@ -178,10 +179,10 @@ pub fn allocate(
         for o in ordered.iter().filter(|o| covers(o.start, o.end, a, b)) {
             match o.action {
                 OverrideAction::Topic(t) => {
-                    fg_topic = Some((t, "override"));
+                    fg_topic = Some((Some(t), "override"));
                     bg.clear();
                 }
-                OverrideAction::Timer(t) => fg_topic = Some((t, "override")),
+                OverrideAction::Timer(t) => fg_topic = Some((Some(t), "override")),
                 OverrideAction::Delete => {
                     fg_topic = None;
                     bg.clear();
@@ -214,6 +215,189 @@ pub fn allocate(
         }
     }
     out
+}
+
+/// Longest unsorted run (seconds) a sandwich absorbs (spec S4). Ticket 14's 40 s
+/// Slack glance between two Acme windows fits.
+pub const SANDWICH_MAX_S: i64 = 120;
+
+/// Elementary slice points (whole seconds) of every span, with the offset first seen.
+fn slice_points(
+    spans: impl IntoIterator<Item = (Instant, Instant)>,
+) -> Vec<(i64, jiff::tz::Offset)> {
+    let mut points: BTreeMap<i64, jiff::tz::Offset> = BTreeMap::new();
+    for (s, e) in spans {
+        if sec(s) < sec(e) {
+            points.entry(sec(s)).or_insert(s.offset);
+            points.entry(sec(e)).or_insert(e.offset);
+        }
+    }
+    points.into_iter().collect()
+}
+
+fn covers(s: Instant, e: Instant, a: i64, b: i64) -> bool {
+    sec(s) <= a && b <= sec(e)
+}
+
+/// Automatic foreground (spec S3 ranks 4..=10) as intervals for `allocate`.
+///
+/// Per elementary slice: nothing where a timer or break span covers it; under an
+/// away or non-work mask only a firm meeting claims; a tentative meeting claims
+/// only slices with no other candidate and no mask. Otherwise the lowest
+/// [`FgSource::rank`] wins, ties to the earliest start, then the lowest id.
+/// Touching slices with the same winner merge.
+#[must_use]
+pub fn layer_foreground(
+    timer_and_breaks: &[(Instant, Instant)],
+    candidates: &[FgCandidate],
+    away: &[(Instant, Instant)],
+    non_work: &[(Instant, Instant)],
+) -> Vec<Interval> {
+    let pts = slice_points(
+        candidates
+            .iter()
+            .map(|c| (c.start, c.end))
+            .chain(timer_and_breaks.iter().copied())
+            .chain(away.iter().copied())
+            .chain(non_work.iter().copied()),
+    );
+    let hit = |spans: &[(Instant, Instant)], a, b| spans.iter().any(|(s, e)| covers(*s, *e, a, b));
+    let mut out: Vec<(Interval, usize)> = Vec::new();
+    for pair in pts.windows(2) {
+        let [(a, off), (b, _)] = pair else { continue };
+        let (a, b) = (*a, *b);
+        if hit(timer_and_breaks, a, b) {
+            continue;
+        }
+        let masked = hit(away, a, b) || hit(non_work, a, b);
+        let here: Vec<(usize, &FgCandidate)> = candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| covers(c.start, c.end, a, b))
+            .collect();
+        let only_tentative = here
+            .iter()
+            .all(|(_, c)| matches!(c.source, FgSource::TentativeMeeting(_)));
+        let winner = here
+            .iter()
+            .filter(|(_, c)| match c.source {
+                FgSource::Meeting(_) => true,
+                FgSource::TentativeMeeting(_) => !masked && only_tentative,
+                _ => !masked,
+            })
+            .min_by_key(|(_, c)| (c.source.rank(), c.start.utc, c.source.id()));
+        let Some((idx, c)) = winner else { continue };
+        if let Some((last, last_idx)) = out.last_mut()
+            && *last_idx == *idx
+            && sec(last.end) == a
+        {
+            last.end = at(b, *off);
+            continue;
+        }
+        out.push((
+            Interval {
+                start: at(a, *off),
+                end: at(b, *off),
+                topic: c.topic,
+                evidence: FgEvidence::Auto(c.source),
+            },
+            *idx,
+        ));
+    }
+    out.into_iter().map(|(v, _)| v).collect()
+}
+
+/// Away spans at least `min` long: the ones that cut the timer (spec S3).
+#[must_use]
+pub fn long_away(
+    away: &[(Instant, Instant)],
+    min: jiff::SignedDuration,
+) -> Vec<(Instant, Instant)> {
+    away.iter()
+        .copied()
+        .filter(|(s, e)| s.utc.duration_until(e.utc) >= min)
+        .collect()
+}
+
+/// Timer intervals with every long-away span cut out. A mask, never a break, so a
+/// firm meeting inside the span still claims.
+#[must_use]
+pub fn mask_timer(timer: &[Interval], long_away: &[(Instant, Instant)]) -> Vec<Interval> {
+    let mut out = Vec::new();
+    for t in timer {
+        let mut parts = vec![*t];
+        for (ms, me) in long_away {
+            parts = parts
+                .into_iter()
+                .flat_map(|p| {
+                    let mut kept = Vec::new();
+                    if p.end.utc <= ms.utc || me.utc <= p.start.utc {
+                        kept.push(p);
+                        return kept;
+                    }
+                    if p.start.utc < ms.utc {
+                        kept.push(Interval { end: *ms, ..p });
+                    }
+                    if me.utc < p.end.utc {
+                        kept.push(Interval { start: *me, ..p });
+                    }
+                    kept
+                })
+                .collect();
+        }
+        out.extend(parts);
+    }
+    out
+}
+
+/// Spec S4: a run of touching `Unsorted` candidates, at most `max_secs` long in
+/// total, whose touching neighbours on both sides carry the same topic, becomes a
+/// `Sandwich` on that topic. Returns all candidates sorted by start.
+#[must_use]
+pub fn sandwich(c: &[FgCandidate], max_secs: i64) -> Vec<FgCandidate> {
+    let mut all = c.to_vec();
+    all.sort_by_key(|x| (x.start.utc, x.end.utc));
+    let unsorted = |x: &FgCandidate| x.source == FgSource::Unsorted;
+    let side = |x: &FgCandidate| {
+        x.topic
+            .filter(|_| !unsorted(x) && !matches!(x.source, FgSource::TentativeMeeting(_)))
+    };
+    let mut pos = 0;
+    while pos < all.len() {
+        if !unsorted(&all[pos]) {
+            pos += 1;
+            continue;
+        }
+        let first = pos;
+        while pos + 1 < all.len()
+            && unsorted(&all[pos + 1])
+            && sec(all[pos].end) == sec(all[pos + 1].start)
+        {
+            pos += 1;
+        }
+        let last = pos;
+        pos += 1;
+        let len: i64 = all[first..=last]
+            .iter()
+            .map(|x| sec(x.end) - sec(x.start))
+            .sum();
+        if len > max_secs || first == 0 || last + 1 >= all.len() {
+            continue;
+        }
+        let (left, right) = (&all[first - 1], &all[last + 1]);
+        let touching =
+            sec(left.end) == sec(all[first].start) && sec(all[last].end) == sec(right.start);
+        if let (Some(lt), Some(rt)) = (side(left), side(right))
+            && touching
+            && lt == rt
+        {
+            for x in &mut all[first..=last] {
+                x.topic = Some(lt);
+                x.source = FgSource::Sandwich;
+            }
+        }
+    }
+    all
 }
 
 /// Merge touching allocations of one topic and kind within one day.
@@ -292,8 +476,36 @@ mod tests {
         Interval {
             start: i(s),
             end: i(e),
-            topic,
+            topic: Some(topic),
+            evidence: FgEvidence::Timer,
         }
+    }
+
+    fn cand(topic: TopicKey, source: FgSource, s: i64, e: i64) -> FgCandidate {
+        FgCandidate {
+            start: i(s),
+            end: i(e),
+            topic,
+            source,
+        }
+    }
+
+    fn span(s: i64, e: i64) -> (Instant, Instant) {
+        (i(s), i(e))
+    }
+
+    /// `(start, end, topic, evidence)` relative to `T`.
+    fn shape(v: &[Interval]) -> Vec<(i64, i64, TopicKey, String)> {
+        v.iter()
+            .map(|x| {
+                (
+                    sec(x.start) - T,
+                    sec(x.end) - T,
+                    x.topic,
+                    x.evidence.label(),
+                )
+            })
+            .collect()
     }
 
     fn turn(topic: TopicKey, s: i64, e: i64, id: &str) -> AgentTurn {
@@ -438,7 +650,8 @@ mod tests {
         let iv = Interval {
             start: i(T),
             end: half,
-            topic: A,
+            topic: Some(A),
+            evidence: FgEvidence::Timer,
         };
         assert_eq!(
             run(&[iv, fg(B, T, T)], &[], &[turn(Some(A), T, T, "s")], &[]),
@@ -616,7 +829,7 @@ mod tests {
     }
 
     #[test]
-    fn property_shares_cover_claimed_time_exactly() {
+    fn unsorted_focus_sums_to_wall_clock() {
         let window = 4 * H;
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
         for case in 0..500 {
@@ -624,7 +837,12 @@ mod tests {
             let fgs: Vec<Interval> = (0..count(&mut rng))
                 .map(|_| {
                     let (s, e) = rng.span(window);
-                    fg(1 + rng.below(3), s, e)
+                    let mut v = fg(1 + rng.below(3), s, e);
+                    if rng.below(3) == 0 {
+                        v.topic = None;
+                        v.evidence = FgEvidence::Auto(FgSource::Unsorted);
+                    }
+                    v
                 })
                 .collect();
             let brks: Vec<(Instant, Instant)> = (0..count(&mut rng))
@@ -690,6 +908,200 @@ mod tests {
             let total: i64 = got.iter().map(|a| a.share_seconds).sum();
             assert_eq!(total, i64::try_from(claimed).unwrap(), "case {case}");
         }
+    }
+
+    #[test]
+    fn precedence_table() {
+        use FgSource::*;
+        let rows = [
+            (Rule(1), Hint(2), "rule:1"),
+            (Hint(2), Fallback(3), "hint:2"),
+            (Fallback(3), Sandwich, "fallback:3"),
+            (Sandwich, Unsorted, "sandwich"),
+            (Meeting(4), Rule(1), "meeting:4"),
+            (Unsorted, TentativeMeeting(5), "focus"),
+            (Meeting(4), TentativeMeeting(5), "meeting:4"),
+            (Rule(1), Fallback(3), "rule:1"),
+        ];
+        for (x, y, want) in rows {
+            for (p, q) in [(x, y), (y, x)] {
+                let c = [cand(Some(A), p, T, T + MIN), cand(Some(B), q, T, T + MIN)];
+                let got = layer_foreground(&[], &c, &[], &[]);
+                assert_eq!(got.len(), 1, "{want}");
+                assert_eq!(got[0].evidence.label(), want);
+            }
+        }
+        // Same rank: earliest start, then lowest id.
+        let c = [
+            cand(Some(B), Rule(9), T + 10, T + MIN),
+            cand(Some(A), Rule(1), T, T + MIN),
+            cand(Some(C), Rule(2), T, T + MIN),
+        ];
+        let got = layer_foreground(&[], &c, &[], &[]);
+        assert_eq!(shape(&got), vec![(0, MIN, Some(A), "rule:1".to_owned())]);
+    }
+
+    #[test]
+    fn timer_beats_every_auto_layer() {
+        let c = [
+            cand(Some(A), FgSource::Meeting(1), T, T + 3 * MIN),
+            cand(Some(A), FgSource::Rule(2), T, T + 3 * MIN),
+        ];
+        let got = layer_foreground(&[span(T + MIN, T + 2 * MIN)], &c, &[], &[]);
+        assert_eq!(
+            shape(&got),
+            vec![
+                (0, MIN, Some(A), "meeting:1".to_owned()),
+                (2 * MIN, 3 * MIN, Some(A), "meeting:1".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn break_leaves_no_foreground() {
+        let c = [cand(Some(A), FgSource::Rule(1), T, T + MIN)];
+        let brk = [span(T, T + MIN)];
+        let auto = layer_foreground(&brk, &c, &[], &[]);
+        assert_eq!(auto, vec![]);
+        let got = run(&auto, &brk, &[], &[]);
+        assert_eq!(got, vec![]);
+    }
+
+    #[test]
+    fn away_cuts_auto_layers_only() {
+        let away = [span(T, T + 10 * MIN)];
+        let c = [
+            cand(Some(A), FgSource::Rule(1), T, T + 10 * MIN),
+            cand(None, FgSource::Unsorted, T, T + 10 * MIN),
+        ];
+        let auto = layer_foreground(&[], &c, &away, &[]);
+        assert_eq!(auto, vec![]);
+        let got = run(&auto, &[], &[turn(Some(B), T, T + 10 * MIN, "s")], &[]);
+        assert_eq!(totals(&got), tot(&[((Some(B), true), 600)]));
+        let firm = [cand(Some(C), FgSource::Meeting(7), T, T + 10 * MIN)];
+        assert_eq!(
+            shape(&layer_foreground(&[], &firm, &away, &[])),
+            vec![(0, 10 * MIN, Some(C), "meeting:7".to_owned())]
+        );
+        let tent = [cand(
+            Some(C),
+            FgSource::TentativeMeeting(8),
+            T,
+            T + 10 * MIN,
+        )];
+        assert_eq!(layer_foreground(&[], &tent, &away, &[]), vec![]);
+    }
+
+    #[test]
+    fn non_work_masks_hint_and_tentative() {
+        let nw = [span(T, T + MIN)];
+        let c = [
+            cand(Some(A), FgSource::Hint(1), T, T + MIN),
+            cand(Some(B), FgSource::TentativeMeeting(2), T, T + MIN),
+        ];
+        assert_eq!(layer_foreground(&[], &c, &[], &nw), vec![]);
+        let mut c2 = c.to_vec();
+        c2.push(cand(Some(C), FgSource::Meeting(3), T, T + MIN));
+        assert_eq!(
+            shape(&layer_foreground(&[], &c2, &[], &nw)),
+            vec![(0, MIN, Some(C), "meeting:3".to_owned())]
+        );
+    }
+
+    #[test]
+    fn tentative_claims_only_empty_slices() {
+        let c = [
+            cand(Some(B), FgSource::TentativeMeeting(2), T, T + 3 * MIN),
+            cand(None, FgSource::Unsorted, T, T + MIN),
+        ];
+        let got = layer_foreground(&[], &c, &[span(T + 2 * MIN, T + 3 * MIN)], &[]);
+        assert_eq!(
+            shape(&got),
+            vec![
+                (0, MIN, None, "focus".to_owned()),
+                (MIN, 2 * MIN, Some(B), "tentative:2".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn long_away_filters_by_length() {
+        let away = [span(T, T + 29 * MIN), span(T + H, T + H + 31 * MIN)];
+        let got = long_away(&away, jiff::SignedDuration::from_mins(30));
+        assert_eq!(got, vec![span(T + H, T + H + 31 * MIN)]);
+    }
+
+    #[test]
+    fn mask_timer_leaves_meeting_claim() {
+        let (t9, t10, t12) = (T - H, T, T + 2 * H);
+        let timer = [fg(A, t9, t12)];
+        let away = long_away(
+            &[span(t10, t10 + 40 * MIN)],
+            jiff::SignedDuration::from_mins(30),
+        );
+        let masked = mask_timer(&timer, &away);
+        assert_eq!(masked, vec![fg(A, t9, t10), fg(A, t10 + 40 * MIN, t12)]);
+        let spans: Vec<_> = masked.iter().map(|v| (v.start, v.end)).collect();
+        let c = [cand(Some(B), FgSource::Meeting(1), t10, t10 + 30 * MIN)];
+        let mut all = masked.clone();
+        all.extend(layer_foreground(&spans, &c, &away, &[]));
+        let got = run(&all, &[], &[], &[]);
+        let mut seq: Vec<_> = got
+            .iter()
+            .map(|a| {
+                (
+                    sec(a.slice_start) - T,
+                    sec(a.slice_end) - T,
+                    a.topic,
+                    a.evidence.clone(),
+                )
+            })
+            .collect();
+        seq.sort();
+        assert_eq!(
+            seq,
+            vec![
+                (-H, 0, Some(A), "timer".to_owned()),
+                (0, 30 * MIN, Some(B), "meeting:1".to_owned()),
+                (40 * MIN, 2 * H, Some(A), "timer".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn sandwich_edges() {
+        let acme = |s, e| cand(Some(A), FgSource::Rule(1), s, e);
+        let unsorted = |s, e| cand(None, FgSource::Unsorted, s, e);
+        let mid = |len: i64, right: TopicKey| {
+            let c = [
+                acme(T, T + MIN),
+                unsorted(T + MIN, T + MIN + len),
+                cand(right, FgSource::Rule(2), T + MIN + len, T + 3 * MIN + len),
+            ];
+            sandwich(&c, SANDWICH_MAX_S)
+                .iter()
+                .find(|x| sec(x.start) == T + MIN)
+                .map(|x| (x.topic, x.source))
+                .unwrap()
+        };
+        let won = (Some(A), FgSource::Sandwich);
+        let lost = (None, FgSource::Unsorted);
+        assert_eq!(mid(40, Some(A)), won);
+        assert_eq!(mid(SANDWICH_MAX_S, Some(A)), won);
+        assert_eq!(mid(SANDWICH_MAX_S + 1, Some(A)), lost);
+        assert_eq!(mid(40, Some(B)), lost);
+        let chain = [
+            acme(T, T + MIN),
+            unsorted(T + MIN, T + MIN + 30),
+            unsorted(T + MIN + 30, T + MIN + 60),
+            unsorted(T + MIN + 60, T + MIN + 90),
+            acme(T + MIN + 90, T + 3 * MIN),
+        ];
+        let got = sandwich(&chain, SANDWICH_MAX_S);
+        assert!(
+            got[1..4].iter().all(|x| (x.topic, x.source) == won),
+            "{got:?}"
+        );
     }
 
     fn blk(s: i64, e: i64, share: i64, agent_only: bool) -> Block {

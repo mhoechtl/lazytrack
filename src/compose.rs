@@ -349,7 +349,8 @@ pub fn attribution_inputs(
             Slot::Topic(t) => input.foreground.push(attribution::Interval {
                 start: a,
                 end: b,
-                topic: t.0,
+                topic: Some(t.0),
+                evidence: attribution::FgEvidence::Timer,
             }),
             Slot::Break => input.breaks.push((a, b)),
         }

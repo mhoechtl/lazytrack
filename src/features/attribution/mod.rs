@@ -9,6 +9,6 @@ pub mod service;
 mod store;
 
 pub use model::{
-    AgentTurn, Allocation, Block, Inputs, Interval, OverrideAction, RangeOverride, TopicKey,
-    Weights,
+    AgentTurn, Allocation, Block, FgCandidate, FgEvidence, FgSource, Inputs, Interval,
+    OverrideAction, RangeOverride, TopicKey, Weights,
 };
