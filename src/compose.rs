@@ -333,20 +333,181 @@ fn clip(
     (s.utc < e.utc).then_some((s, e))
 }
 
+/// Away spans at least this long cut the timer (spec S3): masked, never a break.
+/// Shorter away keeps the timer running.
+pub const IDLE_CUTS_TIMER: jiff::SignedDuration = jiff::SignedDuration::from_mins(30);
+
+/// One automatic foreground candidate as compose assembles it: the instance key of
+/// the window it came from (`None` for redacted windows and non-window sources), and
+/// whether it came from a focused window at all.
+struct Assembled {
+    c: attribution::FgCandidate,
+    key: Option<String>,
+    window: bool,
+}
+
+/// Instance key of a focus interval (spec S6): `domain:<d>`, else `app:<class>`;
+/// redacted windows (no app) have none. Never a title.
+// Task 6 moves this to `matching::instance_key`.
+fn instance_key(f: &sensors::FocusInterval) -> Option<String> {
+    let app = f.app.as_deref()?;
+    Some(match f.domain.as_deref() {
+        Some(d) => format!("domain:{d}"),
+        None => format!("app:{app}"),
+    })
+}
+
+/// Focus mapped through the rules.
+#[derive(Default)]
+struct Focus {
+    candidates: Vec<Assembled>,
+    /// Windows a Blocked or Hobby rule hits: masks, never candidates.
+    non_work: Vec<(Instant, Instant)>,
+    /// Rules that placed a window.
+    hits: Vec<i64>,
+}
+
+/// Resolve each focus interval: non-work windows become mask spans, the rest a
+/// `Rule`, `Fallback` or `Unsorted` candidate. A redacted window keeps only its
+/// redact rule id, so it resolves by that id and its text is never looked at.
+/// Intervals shorter than a whole second are dropped; the rest keep their edges, so
+/// consecutive windows still touch for [`attribution::logic::sandwich`].
+fn focus(m: &Matcher, intervals: &[sensors::FocusInterval]) -> Focus {
+    use attribution::{FgCandidate, FgSource};
+    let mut out = Focus::default();
+    for f in intervals {
+        if f.start.utc.as_second() >= f.end.utc.as_second() {
+            continue;
+        }
+        let span = (f.start, f.end);
+        let s = WindowSubject {
+            app: f.app.as_deref(),
+            title: f.title.as_deref(),
+            domain: f.domain.as_deref(),
+            workspace: f.workspace.as_deref(),
+        };
+        let non_work = match f.redact_rule_id {
+            Some(id) => m.is_non_work(id),
+            None => m.non_work_window(&s),
+        };
+        if non_work {
+            out.non_work.push(span);
+            continue;
+        }
+        let redact_hit = f
+            .redact_rule_id
+            .and_then(|id| Some((id, m.topic_of(id)?)))
+            .map(|(id, t)| (FgSource::Rule(id), Some(t)));
+        let hit = redact_hit.or_else(|| {
+            m.resolve_window(&s).map(|h| {
+                let src = if h.fallback {
+                    FgSource::Fallback(h.rule_id)
+                } else {
+                    FgSource::Rule(h.rule_id)
+                };
+                (src, Some(h.topic_id))
+            })
+        });
+        let (source, topic) = hit.unwrap_or((FgSource::Unsorted, None));
+        if let Some(id) = source.id() {
+            out.hits.push(id);
+        }
+        out.candidates.push(Assembled {
+            c: FgCandidate {
+                start: f.start,
+                end: f.end,
+                topic,
+                source,
+            },
+            key: instance_key(f),
+            window: true,
+        });
+    }
+    out
+}
+
+/// Firm and tentative meetings as candidates: the seam plan 05 fills (topic-resolved
+/// meetings only). Empty until then.
+pub fn meeting_candidates(
+    _ctx: &Ctx,
+    _from: jiff::Timestamp,
+    _to: jiff::Timestamp,
+) -> Result<Vec<attribution::FgCandidate>> {
+    Ok(Vec::new())
+}
+
+/// Every automatic foreground candidate in `[from, to)` after the sandwich (spec
+/// S4), sorted by start, plus the non-work mask spans and the rules that hit. New
+/// sources (hint) join the list before the sandwich so they can be its sides.
+fn auto_candidates(
+    ctx: &Ctx,
+    m: &Matcher,
+    from: jiff::Timestamp,
+    to: jiff::Timestamp,
+) -> Result<Focus> {
+    let conn = ctx.db.conn();
+    let intervals = sensors::focus_intervals(conn, from.as_millisecond(), to.as_millisecond())?;
+    let mut f = focus(m, &intervals);
+    f.candidates.extend(
+        meeting_candidates(ctx, from, to)?
+            .into_iter()
+            .map(|c| Assembled {
+                c,
+                key: None,
+                window: false,
+            }),
+    );
+    // `sandwich` sorts stably by the same key, so keys zip back by position.
+    f.candidates.sort_by_key(|a| (a.c.start.utc, a.c.end.utc));
+    let plain: Vec<attribution::FgCandidate> = f.candidates.iter().map(|a| a.c).collect();
+    let layered = attribution::logic::sandwich(&plain, attribution::logic::SANDWICH_MAX_S);
+    for (a, c) in f.candidates.iter_mut().zip(layered) {
+        a.c = c;
+    }
+    Ok(f)
+}
+
+/// Window candidates in `[from, to)` after the sandwich, each with its instance key
+/// (`None` for a redacted window). Raw text stays here; the key never holds a title.
+pub fn window_candidates(
+    ctx: &Ctx,
+    from: jiff::Timestamp,
+    to: jiff::Timestamp,
+) -> Result<Vec<(attribution::FgCandidate, Option<String>)>> {
+    let (m, _) = matching::service::load(ctx.db.conn(), &home())?;
+    Ok(auto_candidates(ctx, &m, from, to)?
+        .candidates
+        .into_iter()
+        .filter(|a| a.window)
+        .map(|a| (a.c, a.key))
+        .collect())
+}
+
 /// Attribution inputs for `[from, to)`: timer spans with every override already
-/// applied (`review`), Claude turns, and the overrides that act on agent time.
+/// applied (`review`) and long away cut out, automatic foreground from focus (spec
+/// S3), Claude turns, and the overrides that act on agent time.
 pub fn attribution_inputs(
     ctx: &Ctx,
     from: jiff::Timestamp,
     to: jiff::Timestamp,
 ) -> std::result::Result<attribution::Inputs, review::Error> {
+    Ok(inputs_and_hits(ctx, from, to)?.0)
+}
+
+/// [`attribution_inputs`] plus the ids of the window rules that placed focus.
+fn inputs_and_hits(
+    ctx: &Ctx,
+    from: jiff::Timestamp,
+    to: jiff::Timestamp,
+) -> std::result::Result<(attribution::Inputs, Vec<i64>), review::Error> {
     let mut input = attribution::Inputs::default();
+    let mut timer = Vec::new();
     for s in review::service::spans(ctx)? {
         let Some((a, b)) = clip(s.start, s.end, from, to) else {
             continue;
         };
         match s.what {
-            Slot::Topic(t) => input.foreground.push(attribution::Interval {
+            Slot::Topic(t) => timer.push(attribution::Interval {
                 start: a,
                 end: b,
                 topic: Some(t.0),
@@ -355,11 +516,31 @@ pub fn attribution_inputs(
             Slot::Break => input.breaks.push((a, b)),
         }
     }
-    let turns = agent::service::turns_for_attribution(
-        ctx.db.conn(),
-        from.as_millisecond(),
-        to.as_millisecond(),
-    )?;
+    let conn = ctx.db.conn();
+    let (from_ms, to_ms) = (from.as_millisecond(), to.as_millisecond());
+    let away = sensors::away_intervals(conn, from_ms, to_ms)?;
+    let timer = attribution::logic::mask_timer(
+        &timer,
+        &attribution::logic::long_away(&away, IDLE_CUTS_TIMER),
+    );
+    let (m, _) = matching::service::load(conn, &home())?;
+    let auto = auto_candidates(ctx, &m, from, to)?;
+    let claimed: Vec<(Instant, Instant)> = timer
+        .iter()
+        .map(|i| (i.start, i.end))
+        .chain(input.breaks.iter().copied())
+        .collect();
+    let candidates: Vec<attribution::FgCandidate> = auto.candidates.iter().map(|a| a.c).collect();
+    input.foreground = timer;
+    input
+        .foreground
+        .extend(attribution::logic::layer_foreground(
+            &claimed,
+            &candidates,
+            &away,
+            &auto.non_work,
+        ));
+    let turns = agent::service::turns_for_attribution(conn, from_ms, to_ms)?;
     for (agent, session_id, topic, s, e) in turns {
         if let Some((start, end)) = clip(s, e, from, to) {
             input.turns.push(attribution::AgentTurn {
@@ -388,21 +569,27 @@ pub fn attribution_inputs(
             order: (o.batch, o.id),
         });
     }
-    Ok(input)
+    let mut hits = auto.hits;
+    hits.sort_unstable();
+    hits.dedup();
+    Ok((input, hits))
 }
 
 /// Rebuild attribution for `days`. No day can be approved yet, so all are rebuilt.
+/// Window rules that placed focus in the window get a hit.
 pub fn refresh(ctx: &mut Ctx, days: &[Day]) -> std::result::Result<(), review::Error> {
     let Some((from, to)) = day_window(ctx, days)? else {
         return Ok(());
     };
-    let input = attribution_inputs(ctx, from - OFFSET_SPREAD, to + OFFSET_SPREAD)?;
+    let (input, hits) = inputs_and_hits(ctx, from - OFFSET_SPREAD, to + OFFSET_SPREAD)?;
     let w = attribution::Weights {
         foreground: ctx.config.foreground_weight,
         background: ctx.config.background_weight,
     };
     let cutoff = ctx.config.day_cutoff;
     attribution::service::rebuild(ctx.db.conn_mut(), days, &input, w, cutoff, &|_| false)?;
+    let now = ctx.clock.now().utc.as_millisecond();
+    matching::service::record_hits(ctx.db.conn(), &hits, now)?;
     Ok(())
 }
 
@@ -791,6 +978,64 @@ mod tests {
             .map(|b| b.share_seconds)
             .sum();
         assert_eq!(total, 40 * 60);
+    }
+
+    /// Spec S3 non-work mask: a Hobby window under an active hint claims nothing, the
+    /// hint claims around it. The hint candidate stands in for Task 4.
+    #[test]
+    fn hobby_window_claims_nothing_under_hint() {
+        use attribution::{FgCandidate, FgSource};
+        let db = open_in_memory().unwrap();
+        db.conn()
+            .execute_batch(
+                "INSERT INTO topics(name, created_at_ts) VALUES ('acme', 0);
+                 INSERT INTO rules(kind, pattern, non_work, created_at_ts, confirmed_at_ts)
+                   VALUES ('app', 'steam', 1, 0, 0);",
+            )
+            .unwrap();
+        let (m, _) = matching::service::load(db.conn(), "/home/u").unwrap();
+        let win = |s: i64, e: i64, app: &str| sensors::FocusInterval {
+            start: at(s),
+            end: at(e),
+            app: Some(app.to_owned()),
+            title: Some("t".to_owned()),
+            domain: None,
+            workspace: None,
+            redact_rule_id: None,
+        };
+        let f = focus(
+            &m,
+            &[
+                win(T, T + 10 * MIN, "kitty"),
+                win(T + 10 * MIN, T + 30 * MIN, "steam"),
+            ],
+        );
+        assert_eq!(f.non_work, vec![(at(T + 10 * MIN), at(T + 30 * MIN))]);
+        let mut cands: Vec<FgCandidate> = f.candidates.iter().map(|a| a.c).collect();
+        cands.push(FgCandidate {
+            start: at(T),
+            end: at(T + 60 * MIN),
+            topic: Some(1),
+            source: FgSource::Hint(7),
+        });
+        let got: Vec<(i64, i64, Option<i64>)> =
+            attribution::logic::layer_foreground(&[], &cands, &[], &f.non_work)
+                .iter()
+                .map(|i| {
+                    (
+                        i.start.utc.as_millisecond(),
+                        i.end.utc.as_millisecond(),
+                        i.topic,
+                    )
+                })
+                .collect();
+        assert_eq!(
+            got,
+            vec![
+                (T, T + 10 * MIN, Some(1)),
+                (T + 30 * MIN, T + 60 * MIN, Some(1))
+            ]
+        );
     }
 
     fn count(c: &Connection, sql: &str) -> i64 {

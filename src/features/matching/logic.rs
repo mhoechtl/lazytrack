@@ -308,6 +308,15 @@ impl Matcher {
         branch_note(branch, re)
     }
 
+    /// Whether rule `rule_id` is a Blocked or Hobby (`non_work`) rule: a redacted window
+    /// keeps only this id, so its mask is looked up by id (spec S3).
+    #[must_use]
+    pub fn is_non_work(&self, rule_id: i64) -> bool {
+        self.rules
+            .iter()
+            .any(|(r, _, _)| r.id == rule_id && r.non_work)
+    }
+
     /// Active topic of one redact rule; `None` for any other rule, so a stale id
     /// never pulls a private session onto an unrelated topic.
     #[must_use]
@@ -760,6 +769,16 @@ mod tests {
         let m = matcher(vec![red, rule(3, RuleKind::Cwd, "~/q", Some(1))], &[1]);
         assert_eq!(m.topic_of(9), Some(1));
         assert_eq!(m.topic_of(3), None);
+    }
+
+    #[test]
+    fn is_non_work_by_id() {
+        let mut blocked = rule(4, RuleKind::App, "steam", None);
+        blocked.non_work = true;
+        let m = matcher(vec![blocked, rule(5, RuleKind::App, "code", Some(1))], &[1]);
+        assert!(m.is_non_work(4));
+        assert!(!m.is_non_work(5));
+        assert!(!m.is_non_work(6));
     }
 
     fn doc(id: Option<i64>, kind: &str, pattern: &str) -> RuleDoc {
