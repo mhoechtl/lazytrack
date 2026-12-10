@@ -177,8 +177,8 @@ pub fn session_rows(lanes: &[LaneRow], agent_only: &[AgentOnly]) -> Vec<SessionR
     rows
 }
 
-/// Whether `expired` holds for every tracking day these `(start_ts, utc_offset)` turns
-/// touched. Days between them without a turn do not count. No turns, or one out of
+/// Whether `expired` holds for every tracking day these `(ts, utc_offset)` stamps (turn
+/// starts, events) touched. Days between them do not count. No stamps, or one out of
 /// range: `false` (keep the text).
 pub fn all_days_expired(
     starts: &[(i64, i32)],

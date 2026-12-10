@@ -195,6 +195,41 @@ pub fn session_turn_starts(
     Ok(rows)
 }
 
+/// `(session_id, ts, utc_offset)` of every event of `agent` in `[from_ms, to_ms)`.
+pub fn event_stamps_between(
+    conn: &Connection,
+    agent: Agent,
+    from_ms: i64,
+    to_ms: i64,
+) -> Result<Vec<(String, i64, i32)>> {
+    let mut st = conn.prepare(
+        "SELECT stream, ts, utc_offset FROM events
+         WHERE source = ?1 AND stream IS NOT NULL AND ts >= ?2 AND ts < ?3",
+    )?;
+    let rows = st
+        .query_map(params![agent.as_str(), from_ms, to_ms], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// `(ts, utc_offset)` of every event of one session.
+pub fn session_event_stamps(
+    conn: &Connection,
+    agent: Agent,
+    session_id: &str,
+) -> Result<Vec<(i64, i32)>> {
+    let mut st =
+        conn.prepare("SELECT ts, utc_offset FROM events WHERE source = ?1 AND stream = ?2")?;
+    let rows = st
+        .query_map(params![agent.as_str(), session_id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
 /// Drop one turn's branch.
 pub fn clear_turn_branch(conn: &Connection, id: i64) -> Result<()> {
     conn.execute("UPDATE agent_turns SET branch = NULL WHERE id = ?1", [id])?;

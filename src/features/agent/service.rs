@@ -105,8 +105,8 @@ pub fn day(
 
 /// Expire agent raw text of `day` (rows by their own offset): every turn starting on it
 /// loses its branch, and a session it touched loses title, cwd, branch and remote once
-/// `expired` holds for every tracking day one of its turns started on (the caller
-/// counts `day` as expired). Topic, rule and timing stay, so reports do not change.
+/// `expired` holds for every tracking day one of its turns started or one of its
+/// events fell on (the caller counts `day` as expired), so a turnless session expires too. Topic, rule and timing stay, so reports do not change.
 /// Returns `(sessions, turns)` changed; a second run returns `(0, 0)`.
 pub fn expire_text(
     conn: &Connection,
@@ -130,8 +130,15 @@ pub fn expire_text(
             }
             touched.insert(session);
         }
+        // A session with no turn on the day (none at all) is still dated by its events.
+        for (session, ts, off) in store::event_stamps_between(conn, agent, from, to)? {
+            if row_day(ts, off, cutoff) == Some(day) {
+                touched.insert(session);
+            }
+        }
         for session in touched {
-            let starts = store::session_turn_starts(conn, agent, &session)?;
+            let mut starts = store::session_turn_starts(conn, agent, &session)?;
+            starts.extend(store::session_event_stamps(conn, agent, &session)?);
             if logic::all_days_expired(&starts, cutoff, expired)?
                 && store::clear_session_text(conn, agent, &session)?
             {

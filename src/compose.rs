@@ -2843,6 +2843,34 @@ mod tests {
         assert_eq!(n_rows(ctx.db.conn(), titled), 0);
     }
 
+    #[test]
+    fn turnless_session_text_expires_with_its_event_day() {
+        let mut ctx = ctx_at(T);
+        let d = day_of(at(T), ctx.config.day_cutoff);
+        let c = ctx.db.conn();
+        agent_session(c, "s", &[]);
+        claude_event(c, T, "s");
+        lock_day(c, d, T);
+        let (_, _, sessions, turns) = expire(&mut ctx, d);
+        assert_eq!((sessions, turns), (1, 0));
+        let titled =
+            "SELECT count(*) FROM agent_sessions WHERE title IS NOT NULL OR cwd IS NOT NULL";
+        assert_eq!(n_rows(ctx.db.conn(), titled), 0);
+    }
+
+    #[test]
+    fn turnless_session_text_kept_while_another_event_day_unexpired() {
+        let mut ctx = ctx_at(T);
+        let d = day_of(at(T), ctx.config.day_cutoff);
+        let c = ctx.db.conn();
+        agent_session(c, "s", &[]);
+        claude_event(c, T, "s");
+        claude_event(c, T + DAY, "s");
+        lock_day(c, d, T);
+        let (_, _, sessions, _) = expire(&mut ctx, d);
+        assert_eq!(sessions, 0);
+    }
+
     /// Sensor rows keep their `ext_id` dedup: no merge, so no duration is lost.
     #[test]
     fn expire_merges_duplicates_after_strip() {
