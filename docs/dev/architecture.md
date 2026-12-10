@@ -9,10 +9,13 @@ src/
   lib.rs             # module tree; main.rs and tests/ use it as `lazytrack::`
   main.rs            # parse CLI, dispatch to a feature
   cli.rs             # clap definitions only
+  compose.rs         # glue between features that must not import each other: ingest, gather for attribution and tidy, daily retention run
   core/              # shared kernel, no feature knowledge
     db.rs            # connection, migrations runner, transactions
     time.rs          # Instant/Day types, day boundary, UTC offset
     config.rs
+    ctx.rs           # Ctx, passed to every service
+    hash.rs          # stable dedup keys
     error.rs
   sensorlog/         # sensor log contract v1 (line, writer, reader, redact.toml); imports no crate code
   watch/             # `lazytrack watch`: Hyprland socket2, idle, suspend; uses only sensorlog, never the DB
@@ -22,14 +25,15 @@ src/
     claude/          # Claude Code adapter: hook input, transcript tail, ingest
     spool/           # JSONL append + offset-tracked reader
     sensors/         # sensor log consumer: incremental ingest, coverage, focus/away intervals
-    matching/        # rules, priority, privacy flags
+    matching/        # rules (window kinds, fallback), priority, privacy flags, rules edit
     attribution/     # timeline slices, weighted split, allocations
     tidy/            # tidy a day (pure rows, gap fill) and lock it; overlay and CLI
-    review/          # inbox, overrides, approve
+    review/          # overrides, undo, context hints, Sort tab (swipe cards) and Blocked list
+    calendar/        # ICS sources: fetch (curl, conditional GET, private cache), parse (ics.rs only), meetings
     report/          # day/week totals, Markdown/CSV
-    export/          # Tracker trait, project sync, aggregation, outbox; trackers/toggl.rs
+    export/          # planned (0.4.0): Tracker trait, project sync, aggregation, outbox; trackers/toggl.rs
     setup/           # lazytrack setup watcher|claude: systemd unit, Claude plugin and settings.json deny rule
-    retention/       # day locks (`days` table) and raw-text expiry of sensor rows; other features expire their own
+    retention/       # day locks (`days` table), raw-text expiry of sensor rows and sensor day files; other features expire their own
     health/          # lazytrack doctor and status --line: checks (counts and states only)
     update/          # update check, notice, lazytrack update (via curl and install.sh)
   tui/               # app shell, layout, key routing, theme
@@ -112,6 +116,8 @@ Adding another tracker is one new file in `trackers/` plus one match arm in `bui
 - `tui` composes features' `view` widgets and routes keys. It holds no business logic and no SQL.
 - Dependencies point one way: `tracking`, `claude`, `sensors` produce data → `matching` → `attribution` → `review`, `report` → `export`. No cycles.
 - `sensorlog` imports nothing from the crate; `watch` imports only `sensorlog`; nothing but `main.rs` names `watch`; no feature uses `sensorlog::Writer`. [`tests/boundaries.rs`](../../tests/boundaries.rs) enforces all four.
+- Only `features/calendar/ics.rs` names the ICS crate, so swapping or vendoring it touches one file. Only `features/tidy/model.rs` builds a `UserText`, the type that marks text allowed to leave the day. Both are enforced in the same test file.
+- `compose.rs` is the one place that wires features which must not import each other (for example `matching` rules into `claude` and `sensors`, or `calendar` meetings into attribution). Put such glue there, not in a feature.
 - Put the decision in `logic.rs` as a pure function that takes data and the current time as arguments. `store.rs`, `service.rs` and `view.rs` stay thin. This is what makes the complex parts testable and the simple parts not worth testing.
 - No async runtime. Concurrency is `std::thread` plus `std::sync::mpsc`.
 

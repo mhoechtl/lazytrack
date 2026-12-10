@@ -12,23 +12,22 @@ Default answer to "should we add a crate?" is no.
 
 ### Ledger
 
-Planned for V1. Versions are pinned when each is first added; a crate is not added before the feature that needs it is built.
+Versions live in [`Cargo.toml`](../../Cargo.toml). A crate is not added before the feature that needs it is built; rows marked planned are not in `Cargo.toml` yet.
 
 | Crate | Used by | Why not std |
 |---|---|---|
 | `rusqlite` (bundled) | `core` | embedded SQL database |
 | `serde` | `core` | derive for config and rules (`toml`) |
-| `serde_json` | `spool` | JSONL spool, hook input |
+| `serde_json` | `spool`, `sensorlog` | JSONL spool, hook input, sensor log lines |
 | `toml` | `core` | config and rules file (the `display` feature writes the `lazytrack rules edit` file) |
 | `jiff` | `core` | local time, UTC offsets, DST; std has no time zones |
 | `clap` (derive) | CLI | ~15 subcommands with help; hand-rolled parsing would be more code than logic |
 | `ratatui`, `crossterm` | `tui` | terminal UI |
-| `regex` | `matching` | `title_regex` rules; also backs cwd globs |
+| `regex` | `matching`, `sensorlog` | `title_regex` rules, also backs globs; the sensor's `redact.toml` patterns |
 | `wayland-client`, `wayland-protocols` | `watch` | input idle (`ext_idle_notifier_v1`, in `wayland-protocols`' `staging` feature); `wayland-client` without default features is the pure-Rust backend, so the static musl build needs no libwayland |
 | `signal-hook` | `watch` | SIGTERM for clean shutdown; std cannot handle signals |
 | `calcard-next` (exact pin, no default features) | `calendar` | ICS parsing and recurrence expansion (RRULE, EXDATE, RECURRENCE-ID, Windows TZIDs) is subtle; jiff-native so no `chrono`. Community fork, pinned exactly. It depends on `jiff` 0.2 while we use 1.x, so the binary carries a second `jiff` and a second bundled tzdb; `ics.rs` alone converts (time zone by IANA name, timestamps by epoch). **Exit plan:** only `features/calendar/ics.rs` names the crate and maps to the internal `Occurrence`; if unmaintained or an advisory appears, vendor the pinned source under `vendor/calcard-next` or switch to `calcard =0.3.14` by rewriting `ics.rs` (chrono at that boundary only, converted to jiff there, then flagged in "Deliberately not used"). `cargo vendor --offline` of the whole tree, this crate included, was verified to work when it was added. |
-| `ureq` | `export` (planned) | blocking HTTPS for the tracker API; no async runtime needed |
-| `proptest` (dev only) | `attribution` | property tests for the split |
+| `ureq` | `export` (planned, 0.4.0) | blocking HTTPS for the tracker API; no async runtime needed |
 
 The update check and `lazytrack update` shell out to `curl` instead of adding `ureq` early: `install.sh` already needs curl, one GET a day does not justify a TLS stack, and self-update reuses `install.sh` (D37 in the [v0.2.0 decision log](../tickets/ROADMAP-v0.2.0.md#9-decision-log)).
 
