@@ -22,5 +22,10 @@ CREATE TABLE sort_answers (
   snooze_until_ts INTEGER,
   scrub_pending   INTEGER NOT NULL DEFAULT 0,
   created_at_ts   INTEGER NOT NULL,
+  -- What a rule answer overwrote, so undo restores it. Ids and flags only; all NULL
+  -- when the answer created its rule. prior_flags bits: 1 redact, 2 non_work, 4 fallback.
+  prior_topic_id        INTEGER,
+  prior_flags           INTEGER,
+  prior_confirmed_at_ts INTEGER,
   CHECK ((answer = 'later') = (rule_id IS NULL))
 ) STRICT;
