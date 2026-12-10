@@ -30,6 +30,29 @@ const WEEK: usize = 2;
 const LIVE_TABS: &[usize] = &[TODAY, WEEK];
 const GLOBAL_HINTS: &[(&str, &str)] = &[("Tab", "switch"), ("q", "quit"), ("?", "help")];
 const TICK: Duration = Duration::from_secs(1);
+/// How often the open TUI pulls in sensor logs, the spool and Claude events.
+const INGEST_EVERY: Duration = Duration::from_secs(60);
+
+/// Decides when the idle tick runs an ingest. Pure: time is passed in.
+struct IngestTimer {
+    last_ms: i64,
+}
+
+impl IngestTimer {
+    fn started(now_ms: i64) -> IngestTimer {
+        IngestTimer { last_ms: now_ms }
+    }
+
+    /// True at most once per [`INGEST_EVERY`]; a clock set back counts as due.
+    fn due(&mut self, now_ms: i64) -> bool {
+        let every = i64::try_from(INGEST_EVERY.as_millis()).unwrap_or(i64::MAX);
+        let due = now_ms - self.last_ms >= every || now_ms < self.last_ms;
+        if due {
+            self.last_ms = now_ms;
+        }
+        due
+    }
+}
 
 /// Restores the terminal on every exit path, including `?` errors.
 struct Restore;
@@ -77,19 +100,13 @@ pub fn run(ctx: &mut Ctx) -> Result<(), Box<dyn std::error::Error>> {
         app.update_check = update::service::refresh_on_thread(ctx.clock.now().utc.as_millisecond());
     }
     reload(ctx, &mut app);
+    // `main` ingested just before the TUI opened.
+    let mut ingest = IngestTimer::started(ctx.clock.now().utc.as_millisecond());
+    let dirs = compose::Dirs::from_env();
     loop {
         terminal.draw(|f| draw(f, &app))?;
         if !event::poll(TICK)? {
-            // Reload so CLI changes from other terminals and day rollover show up.
-            reload(ctx, &mut app);
-            if app
-                .update_check
-                .as_ref()
-                .is_some_and(std::thread::JoinHandle::is_finished)
-                && let Some(h) = app.update_check.take()
-            {
-                app.update = h.join().ok().flatten().or(app.update.take());
-            }
+            on_idle(ctx, &mut app, &mut ingest, &dirs);
             continue;
         }
         let Event::Key(key) = event::read()? else {
@@ -212,6 +229,26 @@ fn lane_effect(ctx: &mut Ctx, effect: agent::view::Effect) -> Result<String, Str
             Ok(format!("rule saved: this repo → {}", t.name))
         }
         _ => Ok(String::new()),
+    }
+}
+
+/// One idle tick: ingest when due, reload so CLI changes from other terminals and day
+/// rollover show up, and pick up a finished update check.
+fn on_idle(ctx: &mut Ctx, app: &mut App, ingest: &mut IngestTimer, dirs: &compose::Dirs) {
+    if ingest.due(ctx.clock.now().utc.as_millisecond()) {
+        let report = compose::ingest_all(ctx, dirs);
+        if let Some(p) = report.problems.into_iter().next() {
+            view::update(&mut app.today, Msg::Failed(p));
+        }
+    }
+    reload(ctx, app);
+    if app
+        .update_check
+        .as_ref()
+        .is_some_and(std::thread::JoinHandle::is_finished)
+        && let Some(h) = app.update_check.take()
+    {
+        app.update = h.join().ok().flatten().or(app.update.take());
     }
 }
 
@@ -579,4 +616,22 @@ fn draw_help(frame: &mut Frame) {
             .block(Block::default().borders(Borders::ALL).title(" Keys ")),
         r,
     );
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tick_ingests_at_most_once_a_minute() {
+        let every = i64::try_from(INGEST_EVERY.as_millis()).unwrap();
+        let mut t = IngestTimer::started(1_000);
+        assert!(!t.due(1_000 + every - 1));
+        assert!(t.due(1_000 + every));
+        assert!(!t.due(1_000 + every + 1_000), "once per interval");
+        assert!(t.due(1_000 + 2 * every + 5));
+        // A clock set back does not stall ingest for the size of the jump.
+        assert!(t.due(0));
+    }
 }
