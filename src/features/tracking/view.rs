@@ -114,7 +114,7 @@ impl TextInput {
     }
 
     /// Apply an editing or cursor key. Returns false for keys it ignores.
-    fn key(&mut self, key: KeyEvent) -> bool {
+    pub fn key(&mut self, key: KeyEvent) -> bool {
         let len = self.text.chars().count();
         match key.code {
             KeyCode::Char(c) => {
@@ -175,6 +175,8 @@ pub struct State {
     pub message: Option<String>,
     /// Selected timeline row; follows the newest row while it is selected.
     pub selected: Option<usize>,
+    /// Sort cards waiting and their total seconds (spec S6), for the banner.
+    pub to_sort: (usize, i64),
 }
 
 pub enum Msg {
@@ -254,6 +256,7 @@ impl State {
             mode: Mode::Normal,
             message: None,
             selected: None,
+            to_sort: (0, 0),
         }
     }
 
@@ -775,6 +778,25 @@ fn hhmm(at: Instant) -> String {
     at.offset.to_datetime(at.utc).strftime("%H:%M").to_string()
 }
 
+/// Today's one-line sort banner `N to sort · 1h20 · 1` (the trailing `1` is the key
+/// of the Sort tab); `None` when no card waits.
+///
+/// Seam: plan 04's unlocked-days nudge shares this line and wins over the banner when
+/// both apply; it is not on this branch.
+#[must_use]
+pub fn sort_banner(cards: usize, seconds: i64) -> Option<String> {
+    if cards == 0 {
+        return None;
+    }
+    let mins = seconds.max(0) / 60;
+    let time = if mins >= 60 {
+        format!("{}h{:02}", mins / 60, mins % 60)
+    } else {
+        format!("{mins}m")
+    };
+    Some(format!("{cards} to sort · {time} · 1"))
+}
+
 fn header(today: Option<&Today>) -> Line<'static> {
     let Some(t) = today else {
         return Line::raw("Loading…");
@@ -899,13 +921,24 @@ fn centred(area: Rect, w: u16, h: u16) -> Rect {
 }
 
 pub fn draw(state: &State, frame: &mut Frame, area: Rect) {
-    let [head, body, foot] = Layout::vertical([
+    let banner = sort_banner(state.to_sort.0, state.to_sort.1);
+    let [head, banner_area, body, foot] = Layout::vertical([
         Constraint::Length(1),
+        Constraint::Length(u16::from(banner.is_some())),
         Constraint::Min(0),
         Constraint::Length(1),
     ])
     .areas(area);
     frame.render_widget(Paragraph::new(header(state.today.as_ref())), head);
+    if let Some(b) = banner {
+        frame.render_widget(
+            Paragraph::new(Line::styled(
+                b,
+                Style::default().add_modifier(Modifier::DIM),
+            )),
+            banner_area,
+        );
+    }
     if let Some(t) = &state.today {
         let items = timeline(t, body.width);
         let mut list = ListState::default();
@@ -1107,6 +1140,20 @@ mod tests {
             utc: jiff::Timestamp::from_millisecond(ms).unwrap(),
             offset: jiff::tz::Offset::UTC,
         }
+    }
+
+    #[test]
+    fn banner_hidden_when_no_cards() {
+        assert_eq!(sort_banner(0, 0), None);
+    }
+
+    #[test]
+    fn banner_names_key_1() {
+        assert_eq!(
+            sort_banner(3, 4800).as_deref(),
+            Some("3 to sort · 1h20 · 1")
+        );
+        assert_eq!(sort_banner(1, 600).as_deref(), Some("1 to sort · 10m · 1"));
     }
 
     #[test]

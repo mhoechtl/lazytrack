@@ -1938,6 +1938,23 @@ mod tests {
     }
 
     #[test]
+    fn unhide_returns_rule_to_blocked_list() {
+        let dir = temp_dir("unhide");
+        let mut ctx = sort_ctx(open_in_memory().unwrap(), T);
+        put_window(ctx.db.conn(), T - 60 * MIN, T - 30 * MIN, "zzapp", None);
+        answer(&mut ctx, Some(&dir), "app:zzapp", review::Answer::Blocked).unwrap();
+        let before = redact_toml(&dir);
+        let id = blocked(&ctx).unwrap().0[0].rule_id;
+        hide_blocked(&mut ctx, Some(&dir), id).unwrap();
+        unhide_blocked(&mut ctx, Some(&dir), id).unwrap();
+        let (list, hidden) = blocked(&ctx).unwrap();
+        assert_eq!(list.iter().map(|e| e.rule_id).collect::<Vec<_>>(), [id]);
+        assert_eq!(hidden, 0);
+        assert_eq!(redact_toml(&dir), before, "redact.toml unchanged");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn set_blocked_pattern_validates_and_scrubs() {
         let mut ctx = sort_ctx(open_in_memory().unwrap(), T);
         put_window(ctx.db.conn(), T - 60 * MIN, T - 30 * MIN, "zzapp", None);

@@ -18,16 +18,18 @@ use crate::features::attribution;
 use crate::features::matching;
 use crate::features::report;
 use crate::features::review;
+use crate::features::review::{blocked_view, sort_view};
 use crate::features::tracking::service::{self, Breaked, Started, Status, Stopped, TodayRow};
 use crate::features::tracking::view::{self, Effect, HINTS, Msg, State};
 use crate::features::tracking::{Slot, Topic, TopicId, logic};
 use crate::features::update;
 
-const TABS: &[&str] = &["Inbox", "Today", "Week", "Rules"];
+const TABS: &[&str] = &["Sort", "Today", "Week", "Rules"];
+const SORT: usize = 0;
 const TODAY: usize = 1;
 const WEEK: usize = 2;
 /// Tabs that have a view; the others are placeholders and are skipped.
-const LIVE_TABS: &[usize] = &[TODAY, WEEK];
+const LIVE_TABS: &[usize] = &[SORT, TODAY, WEEK];
 const GLOBAL_HINTS: &[(&str, &str)] = &[("Tab", "switch"), ("q", "quit"), ("?", "help")];
 const TICK: Duration = Duration::from_secs(1);
 /// How often the open TUI pulls in sensor logs, the spool and Claude events.
@@ -63,8 +65,16 @@ impl Drop for Restore {
     }
 }
 
+/// The tab the TUI opens on. Only `lazytrack sort` opens [`StartTab::Sort`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartTab {
+    Today,
+    Sort,
+}
+
 struct App {
     tab: usize,
+    sort: sort_view::State,
     today: State,
     lane: agent::view::State,
     week: report::view::State,
@@ -75,9 +85,38 @@ struct App {
     update_check: Option<std::thread::JoinHandle<Option<String>>>,
 }
 
-/// Open the TUI and run until quit. `ratatui::init` also installs a panic hook
-/// that restores the terminal.
+impl App {
+    fn new(tab: usize) -> App {
+        App {
+            tab,
+            sort: sort_view::State::default(),
+            today: State::new(),
+            lane: agent::view::State::default(),
+            week: report::view::State::default(),
+            help: false,
+            update: None,
+            update_check: None,
+        }
+    }
+}
+
+/// Open the TUI on Today and run until quit.
 pub fn run(ctx: &mut Ctx) -> Result<(), Box<dyn std::error::Error>> {
+    run_at(ctx, StartTab::Today)
+}
+
+/// Open the TUI on `start` and run until quit. Blocked scrubs the Sort tab deferred run
+/// on the way out, whatever ended the loop. `ratatui::init` also installs a panic hook
+/// that restores the terminal.
+pub fn run_at(ctx: &mut Ctx, start: StartTab) -> Result<(), Box<dyn std::error::Error>> {
+    let result = event_loop(ctx, start);
+    let scrubbed = compose::run_pending_scrubs(ctx);
+    result?;
+    scrubbed?;
+    Ok(())
+}
+
+fn event_loop(ctx: &mut Ctx, start: StartTab) -> Result<(), Box<dyn std::error::Error>> {
     use std::io::IsTerminal;
     if !std::io::stdout().is_terminal() || !std::io::stdin().is_terminal() {
         return Err(
@@ -86,15 +125,10 @@ pub fn run(ctx: &mut Ctx) -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut terminal = ratatui::init();
     let _restore = Restore;
-    let mut app = App {
-        tab: TODAY,
-        today: State::new(),
-        lane: agent::view::State::default(),
-        week: report::view::State::default(),
-        help: false,
-        update: None,
-        update_check: None,
-    };
+    let mut app = App::new(match start {
+        StartTab::Today => TODAY,
+        StartTab::Sort => SORT,
+    });
     if !update::service::opted_out() {
         app.update = update::service::notice();
         app.update_check = update::service::refresh_on_thread(ctx.clock.now().utc.as_millisecond());
@@ -123,7 +157,7 @@ pub fn run(ctx: &mut Ctx) -> Result<(), Box<dyn std::error::Error>> {
             app.help = false;
             continue;
         }
-        if !app.today.is_typing() && !app.lane.is_typing() {
+        if !app.today.is_typing() && !app.lane.is_typing() && !app.sort.is_typing() {
             let switch = match key.code {
                 KeyCode::Char('q') => return Ok(()),
                 KeyCode::Char('?') => {
@@ -139,10 +173,19 @@ pub fn run(ctx: &mut Ctx) -> Result<(), Box<dyn std::error::Error>> {
                 _ => None,
             };
             if let Some(tab) = switch {
-                app.tab = tab;
-                reload(ctx, &mut app);
+                switch_tab(ctx, &mut app, tab);
                 continue;
             }
+        }
+        if app.tab == SORT {
+            let effect = sort_view::update(&mut app.sort, sort_view::Msg::Key(key));
+            if effect != sort_view::Effect::None {
+                if let Some(msg) = run_sort_effect(ctx, effect) {
+                    sort_view::update(&mut app.sort, msg);
+                }
+                reload(ctx, &mut app);
+            }
+            continue;
         }
         if app.tab != TODAY {
             continue;
@@ -173,6 +216,115 @@ pub fn run(ctx: &mut Ctx) -> Result<(), Box<dyn std::error::Error>> {
             view::update(&mut app.today, msg);
             reload(ctx, &mut app);
         }
+    }
+}
+
+/// Switch tabs. Leaving Sort runs the Blocked scrubs it deferred (so `u` could undo
+/// while still on the tab).
+fn switch_tab(ctx: &mut Ctx, app: &mut App, tab: usize) {
+    if app.tab == SORT
+        && tab != SORT
+        && let Err(e) = compose::run_pending_scrubs(ctx)
+    {
+        view::update(&mut app.today, Msg::Failed(format!("scrub failed: {e}")));
+    }
+    app.tab = tab;
+    reload(ctx, app);
+}
+
+/// Run a Sort tab effect; `None` when nothing needs saying.
+fn run_sort_effect(ctx: &mut Ctx, effect: sort_view::Effect) -> Option<sort_view::Msg> {
+    use sort_view::{Effect as E, Msg as M};
+    let sensors = crate::sensorlog::sensors_dir().ok();
+    let sensors = sensors.as_deref();
+    let res: Result<String, String> = match effect {
+        E::None | E::Reload | E::OpenBlocked => return None,
+        E::Answer(key, a) => compose::answer(ctx, sensors, &key, a)
+            .map(|()| answered(ctx, a))
+            .map_err(|e| e.to_string()),
+        E::WorkNew {
+            key,
+            topic,
+            fallback,
+        } => service::ensure_topic(ctx, &topic)
+            .map_err(|e| e.to_string())
+            .and_then(|t| {
+                let a = review::Answer::Work {
+                    topic: t.id,
+                    fallback,
+                };
+                compose::answer(ctx, sensors, &key, a)
+                    .map(|()| answered(ctx, a))
+                    .map_err(|e| e.to_string())
+            }),
+        E::Undo => compose::undo_answer(ctx, sensors)
+            .map(|n| match n {
+                None => "nothing to undo".to_owned(),
+                Some(review::UndoNote::Undone) => "undone".to_owned(),
+                Some(review::UndoNote::ScrubKept) => {
+                    "rule removed, scrubbed text stays gone".to_owned()
+                }
+            })
+            .map_err(|e| e.to_string()),
+        E::Blocked(b) => {
+            return Some(M::Blocked(match blocked_effect(ctx, sensors, b) {
+                Ok(m) => blocked_view::Msg::Done(m),
+                Err(m) => blocked_view::Msg::Failed(m),
+            }));
+        }
+    };
+    Some(match res {
+        Ok(m) => M::Done(m),
+        Err(m) => M::Failed(m),
+    })
+}
+
+/// Status line after an answer: names the topic at most, never the card.
+fn answered(ctx: &Ctx, a: review::Answer) -> String {
+    match a {
+        review::Answer::Work { topic, fallback } => {
+            let name = service::topics(ctx.db.conn())
+                .ok()
+                .and_then(|ts| ts.into_iter().find(|t| t.id == topic))
+                .map_or_else(|| format!("#{}", topic.0), |t| t.name);
+            let kind = if fallback { "work (fallback)" } else { "work" };
+            format!("{kind}: {name} (u to undo)")
+        }
+        review::Answer::Hobby => "hobby: not work, never exported (u to undo)".to_owned(),
+        review::Answer::Blocked => "blocked: redacted from now on (u to undo)".to_owned(),
+        review::Answer::Later => format!("later: back in {} days (u to undo)", review::SNOOZE_DAYS),
+    }
+}
+
+fn blocked_effect(
+    ctx: &mut Ctx,
+    sensors: Option<&std::path::Path>,
+    effect: blocked_view::Effect,
+) -> Result<String, String> {
+    let err = |e: &dyn std::fmt::Display| e.to_string();
+    match effect {
+        blocked_view::Effect::Edit(id, pattern) => {
+            match compose::set_blocked_pattern(ctx, sensors, id, &pattern).map_err(|e| err(&e))? {
+                Ok(()) => Ok("pattern saved".to_owned()),
+                Err(e) => Err(e.to_string()),
+            }
+        }
+        blocked_view::Effect::Unblock(id) => Ok(
+            match compose::unblock(ctx, sensors, id).map_err(|e| err(&e))? {
+                Some(review::UndoNote::ScrubKept) => {
+                    "unblocked; already scrubbed text stays gone".to_owned()
+                }
+                Some(review::UndoNote::Undone) => "unblocked".to_owned(),
+                None => "already gone".to_owned(),
+            },
+        ),
+        blocked_view::Effect::Hide(id) => compose::hide_blocked(ctx, sensors, id)
+            .map(|()| "hidden; it keeps redacting".to_owned())
+            .map_err(|e| err(&e)),
+        blocked_view::Effect::Unhide(id) => compose::unhide_blocked(ctx, sensors, id)
+            .map(|()| "unhidden".to_owned())
+            .map_err(|e| err(&e)),
+        blocked_view::Effect::None | blocked_view::Effect::Close => Ok(String::new()),
     }
 }
 
@@ -273,6 +425,10 @@ fn step(tab: usize, forward: bool) -> usize {
 
 /// Reload the active tab only.
 fn reload(ctx: &mut Ctx, app: &mut App) {
+    if app.tab == SORT {
+        reload_sort(ctx, app);
+        return;
+    }
     if app.tab == WEEK {
         let today = day_of(ctx.clock.now(), ctx.config.day_cutoff);
         let msg = match report::logic::parse_range(Some("week"), today)
@@ -305,6 +461,36 @@ fn reload(ctx: &mut Ctx, app: &mut App) {
         Err(e) => Msg::Failed(e),
     };
     view::update(&mut app.today, msg);
+    // Best effort: a failure hides the banner.
+    let cards = compose::sort_cards(ctx).unwrap_or_default();
+    app.today.to_sort = (cards.len(), cards.iter().map(|c| c.seconds).sum());
+}
+
+fn reload_sort(ctx: &mut Ctx, app: &mut App) {
+    let days = compose::open_days(ctx);
+    let _ = compose::refresh(ctx, &days);
+    let msg = match (compose::sort_cards(ctx), service::today(ctx)) {
+        (Ok(cards), Ok(t)) => sort_view::Msg::Loaded {
+            cards,
+            topics: t.topics,
+            recent: t.recent,
+        },
+        (Err(e), _) => sort_view::Msg::Failed(e.to_string()),
+        (_, Err(e)) => sort_view::Msg::Failed(e.to_string()),
+    };
+    sort_view::update(&mut app.sort, msg);
+    if app.sort.in_blocked() {
+        let msg = match compose::blocked(ctx).and_then(|(entries, _)| {
+            Ok(blocked_view::Msg::Loaded {
+                entries,
+                hidden: compose::hidden_blocked(ctx)?,
+            })
+        }) {
+            Ok(m) => m,
+            Err(e) => blocked_view::Msg::Failed(e.to_string()),
+        };
+        sort_view::update(&mut app.sort, sort_view::Msg::Blocked(msg));
+    }
 }
 
 /// Today's read model with rows taken from the effective (overridden) spans.
@@ -607,7 +793,14 @@ fn draw(frame: &mut Frame, app: &App) {
         ));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), tabs);
-    let view_hints = if app.tab == WEEK {
+    let view_hints = if app.tab == SORT {
+        sort_view::draw(&app.sort, frame, body);
+        if app.sort.in_blocked() {
+            blocked_view::HINTS
+        } else {
+            sort_view::HINTS
+        }
+    } else if app.tab == WEEK {
         report::view::draw(&app.week, frame, body);
         report::view::HINTS
     } else {
@@ -642,7 +835,9 @@ fn draw_help(frame: &mut Frame) {
         "F2     in a picker: rename topic (taken name = merge, no undo)",
         "u      undo last edit",
         "E      end running timer at last activity or HH:MM",
-        "Tab    switch Today / Week (or 2, 3)",
+        "w → W  on Sort: work (W = fallback); h ← hobby; b blocked",
+        "z u B  on Sort: later; undo last answer; Blocked list",
+        "Tab    switch Sort / Today / Week (or 1, 2, 3)",
         "Esc    cancel input",
         "q      quit (timer keeps running)",
         "Ctrl-C quit",
@@ -669,6 +864,27 @@ fn draw_help(frame: &mut Frame) {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leaving_sort_tab_runs_pending_scrubs() {
+        let mut ctx = Ctx {
+            db: crate::core::db::open_in_memory().unwrap(),
+            clock: Box::new(crate::core::time::FixedClock(at(0))),
+            config: crate::core::config::Config::default(),
+        };
+        compose::answer(&mut ctx, None, "app:zzapp", review::Answer::Blocked).unwrap();
+        let pending = || review::service::pending_scrubs(ctx.db.conn()).unwrap();
+        assert_eq!(pending(), 1);
+        let mut app = App::new(SORT);
+        switch_tab(&mut ctx, &mut app, SORT);
+        assert_eq!(
+            review::service::pending_scrubs(ctx.db.conn()).unwrap(),
+            1,
+            "staying on Sort keeps undo possible"
+        );
+        switch_tab(&mut ctx, &mut app, TODAY);
+        assert_eq!(review::service::pending_scrubs(ctx.db.conn()).unwrap(), 0);
+    }
 
     #[test]
     fn tick_ingests_at_most_once_a_minute() {

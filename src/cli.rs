@@ -62,6 +62,10 @@ pub enum Command {
         #[arg(long, conflicts_with_all = ["topic", "note"])]
         end: bool,
     },
+    /// Sort unsorted app and site time one card at a time (opens the TUI on Sort).
+    Sort,
+    /// List Blocked apps and sites: id, pattern, hits. Hidden ones are left out.
+    Blocked,
     /// Print topic totals per day: today (default), yesterday, week or YYYY-MM-DD.
     Report {
         /// today, yesterday, week or a date like 2026-03-09.

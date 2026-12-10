@@ -121,6 +121,13 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 tracking::cmd::hint(true, &t);
             }
         }
+        Command::Sort => return lazytrack::tui::run_at(&mut ctx, lazytrack::tui::StartTab::Sort),
+        Command::Blocked => {
+            // The user's own patterns; hidden entries never print.
+            for e in rules::blocked(&ctx)?.0 {
+                println!("{}\t{}\t{} hits", e.rule_id, e.pattern, e.hits);
+            }
+        }
         Command::Report { range, format } => {
             let format = match format {
                 FormatArg::Md => report::Format::Md,
