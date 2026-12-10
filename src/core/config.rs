@@ -3,6 +3,8 @@
 
 use std::path::{Path, PathBuf};
 
+use jiff::civil::Weekday;
+
 use super::error::{Error, Result};
 use super::time::{Cutoff, DEFAULT_DAY_CUTOFF};
 
@@ -18,6 +20,11 @@ pub struct Config {
     pub foreground_weight: u32,
     /// Attribution weight of each background (agent) topic.
     pub background_weight: u32,
+    /// Days raw activity text is kept after a day is locked; also the
+    /// standalone sensor file cap.
+    pub raw_retention_days: u32,
+    /// Weekdays with no nudge and no report request.
+    pub off_days: Vec<Weekday>,
 }
 
 /// Default report rounding unit (design §14.4).
@@ -28,6 +35,12 @@ pub const DEFAULT_MIN_MINUTES: u32 = 0;
 pub const DEFAULT_FOREGROUND_WEIGHT: u32 = 2;
 /// Default background weight per agent topic (design D16).
 pub const DEFAULT_BACKGROUND_WEIGHT: u32 = 1;
+/// Default days raw text is kept after a day is locked.
+pub const DEFAULT_RAW_RETENTION_DAYS: u32 = 30;
+/// Default off days: the weekend.
+pub const DEFAULT_OFF_DAYS: [Weekday; 2] = [Weekday::Saturday, Weekday::Sunday];
+/// Largest accepted value for `raw_retention_days`.
+const MAX_RETENTION_DAYS: i64 = 3650;
 /// Largest accepted attribution weight.
 const MAX_WEIGHT: i64 = 100;
 /// Largest accepted value for the minute keys.
@@ -41,16 +54,20 @@ impl Default for Config {
             min_minutes: DEFAULT_MIN_MINUTES,
             foreground_weight: DEFAULT_FOREGROUND_WEIGHT,
             background_weight: DEFAULT_BACKGROUND_WEIGHT,
+            raw_retention_days: DEFAULT_RAW_RETENTION_DAYS,
+            off_days: DEFAULT_OFF_DAYS.to_vec(),
         }
     }
 }
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Raw {
+struct RawConfig {
     day_cutoff: Option<String>,
     round_minutes: Option<i64>,
     min_minutes: Option<i64>,
+    raw_retention_days: Option<i64>,
+    off_days: Option<Vec<String>>,
     attribution: Option<RawAttribution>,
 }
 
@@ -79,10 +96,32 @@ fn minutes(key: &str, v: i64) -> Result<u32> {
     }
 }
 
+fn days(key: &str, v: i64) -> Result<u32> {
+    u32::try_from(v)
+        .ok()
+        .filter(|d| (1..=MAX_RETENTION_DAYS).contains(&i64::from(*d)))
+        .ok_or_else(|| Error::ConfigParse(format!("{key}: expected 1..={MAX_RETENTION_DAYS} days")))
+}
+
+fn weekday(key: &str, name: &str) -> Result<Weekday> {
+    match name.to_ascii_lowercase().as_str() {
+        "mon" => Ok(Weekday::Monday),
+        "tue" => Ok(Weekday::Tuesday),
+        "wed" => Ok(Weekday::Wednesday),
+        "thu" => Ok(Weekday::Thursday),
+        "fri" => Ok(Weekday::Friday),
+        "sat" => Ok(Weekday::Saturday),
+        "sun" => Ok(Weekday::Sunday),
+        _ => Err(Error::ConfigParse(format!(
+            "{key}: expected weekday names mon..sun"
+        ))),
+    }
+}
+
 /// Parse config text. Errors never carry file content: unknown keys name the
 /// key, everything else names only the line.
 pub fn parse(text: &str) -> Result<Config> {
-    let raw: Raw = toml::from_str(text).map_err(|e| {
+    let raw: RawConfig = toml::from_str(text).map_err(|e| {
         let msg = e.message();
         if msg.contains("unknown field")
             && let Some(key) = msg.split('`').nth(1)
@@ -110,6 +149,19 @@ pub fn parse(text: &str) -> Result<Config> {
     }
     if let Some(v) = raw.min_minutes {
         config.min_minutes = minutes("min_minutes", v)?;
+    }
+    if let Some(v) = raw.raw_retention_days {
+        config.raw_retention_days = days("raw_retention_days", v)?;
+    }
+    if let Some(names) = raw.off_days {
+        let mut parsed = Vec::new();
+        for n in &names {
+            let d = weekday("off_days", n)?;
+            if !parsed.contains(&d) {
+                parsed.push(d);
+            }
+        }
+        config.off_days = parsed;
     }
     if let Some(a) = raw.attribution {
         if let Some(v) = a.foreground_weight {
@@ -176,6 +228,58 @@ mod tests {
             matches!(e, Error::ConfigUnknownKey(ref k) if k == "weight"),
             "{e}"
         );
+    }
+
+    #[test]
+    fn retention_key_parsed() {
+        assert_eq!(
+            parse("raw_retention_days = 7").unwrap().raw_retention_days,
+            7
+        );
+    }
+
+    #[test]
+    fn retention_key_out_of_range_names_key() {
+        for bad in ["0", "3651", "-5", "99999"] {
+            let e = parse(&format!("raw_retention_days = {bad}")).unwrap_err();
+            let m = e.to_string();
+            assert!(matches!(e, Error::ConfigParse(_)));
+            assert!(m.contains("raw_retention_days"), "{m}");
+            assert!(bad == "0" || !m.contains(bad), "{m}");
+        }
+    }
+
+    #[test]
+    fn off_days_parsed() {
+        assert_eq!(
+            parse("off_days = [\"fri\", \"MON\"]").unwrap().off_days,
+            vec![Weekday::Friday, Weekday::Monday]
+        );
+    }
+
+    #[test]
+    fn off_days_unknown_name_names_key() {
+        let e = parse("off_days = [\"funday\"]").unwrap_err();
+        let m = e.to_string();
+        assert!(matches!(e, Error::ConfigParse(_)));
+        assert!(m.contains("off_days"), "{m}");
+        assert!(!m.contains("funday"), "{m}");
+    }
+
+    #[test]
+    fn off_days_empty_allowed() {
+        assert_eq!(
+            parse("off_days = []").unwrap().off_days,
+            Vec::<Weekday>::new()
+        );
+    }
+
+    #[test]
+    fn retention_defaults_equal_consts() {
+        let c = parse("").unwrap();
+        assert_eq!(c.raw_retention_days, DEFAULT_RAW_RETENTION_DAYS);
+        assert_eq!(c.off_days, DEFAULT_OFF_DAYS.to_vec());
+        assert_eq!(c, Config::default());
     }
 
     #[test]
