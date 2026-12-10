@@ -151,7 +151,7 @@ pub fn compile(kind: RuleKind, pattern: &str, home: &str) -> Option<Regex> {
     let src = match kind {
         RuleKind::Cwd => glob_regex(pattern, home)?,
         RuleKind::GitRemote => glob_regex(&normalize_remote(pattern), "")?,
-        RuleKind::TitleRegex => return ci_regex(pattern),
+        RuleKind::TitleRegex | RuleKind::CalendarTitle => return ci_regex(pattern),
         RuleKind::App | RuleKind::AppTitle | RuleKind::Domain => {
             return ci_regex(&window_glob_regex(pattern)?);
         }
@@ -219,6 +219,7 @@ impl Matcher {
                 RuleKind::Cwd => Some(s.cwd).filter(|c| !c.is_empty()).map(str::to_owned),
                 RuleKind::GitRemote => s.git_remote.map(normalize_remote),
                 RuleKind::TitleRegex => s.title.map(str::to_owned),
+                RuleKind::CalendarTitle => s.calendar.map(str::to_owned),
                 RuleKind::App | RuleKind::AppTitle | RuleKind::Domain | RuleKind::Workspace => None,
             };
             text.is_some_and(|t| re.is_match(&t)).then_some(r)
@@ -244,7 +245,7 @@ impl Matcher {
                 RuleKind::Domain => text(s.domain).is_some_and(|d| re.is_match(d)),
                 RuleKind::Workspace => text(s.workspace).is_some_and(|w| re.is_match(w)),
                 RuleKind::TitleRegex => with_title && text(s.title).is_some_and(|t| re.is_match(t)),
-                RuleKind::Cwd | RuleKind::GitRemote => false,
+                RuleKind::Cwd | RuleKind::GitRemote | RuleKind::CalendarTitle => false,
             };
             hit.then_some(r)
         })
@@ -499,7 +500,8 @@ pub fn parse_rules(
         let Some(kind) = RuleKind::parse(&d.kind) else {
             errors.push(err(
                 n,
-                "kind must be cwd, git_remote, title_regex, app, app_title, domain or workspace"
+                "kind must be cwd, git_remote, title_regex, app, app_title, domain, workspace \
+                 or calendar_title"
                     .to_owned(),
             ));
             continue;
@@ -510,7 +512,7 @@ pub fn parse_rules(
         }
         // Validate with a placeholder home; `~` must still translate.
         if compile(kind, &d.pattern, "/home").is_none() {
-            let what = if kind == RuleKind::TitleRegex {
+            let what = if matches!(kind, RuleKind::TitleRegex | RuleKind::CalendarTitle) {
                 "pattern is not a valid regex"
             } else {
                 "pattern is not a valid glob"
@@ -761,6 +763,42 @@ mod tests {
             ..Subject::default()
         };
         assert_eq!(hit(&m, &s), Some(1));
+    }
+
+    #[test]
+    fn calendar_title_rule_matches_only_calendar_subject() {
+        let m = matcher(
+            vec![
+                rule(1, RuleKind::TitleRegex, "standup", Some(1)),
+                rule(2, RuleKind::CalendarTitle, "standup", Some(2)),
+            ],
+            &[1, 2],
+        );
+        let meeting = Subject {
+            calendar: Some("Daily STANDUP"),
+            ..Subject::default()
+        };
+        let session = Subject {
+            title: Some("Daily STANDUP"),
+            ..Subject::default()
+        };
+        assert_eq!(hit(&m, &meeting), Some(2));
+        assert_eq!(hit(&m, &session), Some(1));
+        let window = WindowSubject {
+            app: Some("standup"),
+            title: Some("standup"),
+            domain: Some("standup"),
+            workspace: Some("standup"),
+        };
+        assert_eq!(m.resolve_window(&window), None);
+        let mut red = rule(3, RuleKind::CalendarTitle, "standup", None);
+        red.redact = true;
+        red.non_work = true;
+        let m = matcher(vec![red], &[]);
+        assert_eq!(m.privacy_window(&window), None);
+        assert_eq!(m.non_work_window(&window), None);
+        assert_eq!(m.privacy(&session), None);
+        assert_eq!(m.privacy(&meeting), Some(3));
     }
 
     #[test]

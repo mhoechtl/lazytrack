@@ -23,10 +23,13 @@ pub enum RuleKind {
     Domain,
     /// Exact workspace name.
     Workspace,
+    /// Case-insensitive regex on a calendar meeting's title. Never matches a window
+    /// or a session.
+    CalendarTitle,
 }
 
 impl RuleKind {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Cwd,
         Self::GitRemote,
         Self::TitleRegex,
@@ -34,6 +37,7 @@ impl RuleKind {
         Self::AppTitle,
         Self::Domain,
         Self::Workspace,
+        Self::CalendarTitle,
     ];
 
     #[must_use]
@@ -46,6 +50,7 @@ impl RuleKind {
             Self::AppTitle => "app_title",
             Self::Domain => "domain",
             Self::Workspace => "workspace",
+            Self::CalendarTitle => "calendar_title",
         }
     }
 
@@ -96,6 +101,8 @@ pub struct Subject<'a> {
     pub cwd: &'a str,
     pub git_remote: Option<&'a str>,
     pub title: Option<&'a str>,
+    /// A calendar meeting's title; only `calendar_title` rules read it.
+    pub calendar: Option<&'a str>,
 }
 
 /// A rule that assigns a topic.

@@ -162,7 +162,11 @@ pub fn replace_events(
 }
 
 /// Events of every source overlapping `[from_ms, to_ms)`, earliest start first, then id.
-pub fn events_between(conn: &Connection, from_ms: i64, to_ms: i64) -> Result<Vec<Meeting>> {
+pub fn events_between(
+    conn: &Connection,
+    from_ms: i64,
+    to_ms: i64,
+) -> crate::core::error::Result<Vec<Meeting>> {
     let mut st = conn.prepare(
         "SELECT id, start_ms, end_ms, title, tentative FROM calendar_events \
          WHERE start_ms < ?2 AND end_ms > ?1 ORDER BY start_ms, id",

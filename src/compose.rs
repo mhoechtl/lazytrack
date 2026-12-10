@@ -32,6 +32,7 @@ fn subject<'a>(f: &SessionFacts<'a>) -> Subject<'a> {
         cwd: f.cwd,
         git_remote: f.git_remote,
         title: f.title,
+        calendar: None,
     }
 }
 
@@ -428,14 +429,111 @@ fn focus(m: &Matcher, intervals: &[sensors::FocusInterval]) -> Focus {
     out
 }
 
-/// Firm and tentative meetings as candidates: the seam plan 05 fills (topic-resolved
-/// meetings only). Empty until then.
+/// One stored meeting whose title hit a `calendar_title` rule, clipped to a window.
+struct TopicMeeting {
+    start: Instant,
+    end: Instant,
+    topic: i64,
+    tentative: bool,
+    event_id: i64,
+}
+
+/// Meetings overlapping `[from, to)` with a topic, clipped. The topic comes from a
+/// `calendar_title` rule on the title; no hit, or a redact rule on the title, leaves
+/// the meeting without topic and it is dropped (spec 9: it claims nothing). Each
+/// instant takes the offset `tz` has then, so a meeting across a DST change splits by
+/// day like any interval.
+fn topic_meetings(
+    ctx: &Ctx,
+    from: jiff::Timestamp,
+    to: jiff::Timestamp,
+    tz: &jiff::tz::TimeZone,
+) -> Result<Vec<TopicMeeting>> {
+    let conn = ctx.db.conn();
+    let meetings = crate::features::calendar::events_between(
+        conn,
+        from.as_millisecond(),
+        to.as_millisecond(),
+    )?;
+    if meetings.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (m, _) = matching::service::load(conn, &home())?;
+    let at = |utc: jiff::Timestamp| Instant {
+        utc,
+        offset: tz.to_offset(utc),
+    };
+    Ok(meetings
+        .into_iter()
+        .filter_map(|mt| {
+            let s = Subject {
+                calendar: Some(mt.title.as_deref()?),
+                ..Subject::default()
+            };
+            if m.privacy(&s).is_some() {
+                return None;
+            }
+            let topic = m.resolve(&s)?.topic_id;
+            let (start, end) = clip(at(mt.start), at(mt.end), from, to)?;
+            Some(TopicMeeting {
+                start,
+                end,
+                topic,
+                tentative: mt.tentative,
+                event_id: mt.event_id,
+            })
+        })
+        .collect())
+}
+
+/// Firm and tentative meetings in `[from, to)` as foreground candidates (spec S3 ranks
+/// 4 and 10), topic-resolved meetings only.
 pub fn meeting_candidates(
-    _ctx: &Ctx,
-    _from: jiff::Timestamp,
-    _to: jiff::Timestamp,
+    ctx: &Ctx,
+    from: jiff::Timestamp,
+    to: jiff::Timestamp,
 ) -> Result<Vec<attribution::FgCandidate>> {
-    Ok(Vec::new())
+    meeting_candidates_in(ctx, from, to, &jiff::tz::TimeZone::system())
+}
+
+fn meeting_candidates_in(
+    ctx: &Ctx,
+    from: jiff::Timestamp,
+    to: jiff::Timestamp,
+    tz: &jiff::tz::TimeZone,
+) -> Result<Vec<attribution::FgCandidate>> {
+    use attribution::FgSource;
+    Ok(topic_meetings(ctx, from, to, tz)?
+        .into_iter()
+        .map(|t| attribution::FgCandidate {
+            start: t.start,
+            end: t.end,
+            topic: Some(t.topic),
+            source: if t.tentative {
+                FgSource::TentativeMeeting(t.event_id)
+            } else {
+                FgSource::Meeting(t.event_id)
+            },
+        })
+        .collect())
+}
+
+/// Tentative meetings with a topic on `day`, clipped to it: the gap-fill guesses tidy
+/// offers where away or a gap hides the meeting (plan 06).
+pub fn tentative_guesses(
+    ctx: &Ctx,
+    day: Day,
+) -> Result<Vec<(Instant, Instant, tracking::TopicId)>> {
+    let Some((from, to)) = day_window(ctx, &[day])? else {
+        return Ok(Vec::new());
+    };
+    Ok(
+        topic_meetings(ctx, from, to, &jiff::tz::TimeZone::system())?
+            .into_iter()
+            .filter(|t| t.tentative)
+            .map(|t| (t.start, t.end, tracking::TopicId(t.topic)))
+            .collect(),
+    )
 }
 
 /// Context hints clipped to `[from, to)` as rank-6 candidates (spec S5).
@@ -1896,6 +1994,280 @@ mod tests {
             None,
             "nothing under the non-work mask"
         );
+    }
+
+    /// Topics `acme` (1) and `beta` (2); `calendar_title` rules `standup` → acme and
+    /// `review` → beta; a redacting `calendar_title` rule `secret` → acme; `app` rule
+    /// `kitty` → beta. Clock at `T`.
+    fn meeting_ctx() -> Ctx {
+        let ctx = sort_ctx(open_in_memory().unwrap(), T);
+        ctx.db
+            .conn()
+            .execute_batch(
+                "INSERT INTO topics(name, created_at_ts) VALUES ('acme', 0), ('beta', 0);
+                 INSERT INTO rules(kind, pattern, topic_id, created_at_ts, confirmed_at_ts)
+                   VALUES ('calendar_title', 'standup', 1, 0, 0),
+                          ('calendar_title', 'review', 2, 0, 0),
+                          ('app', 'kitty', 2, 0, 0);
+                 INSERT INTO rules(kind, pattern, topic_id, redact, created_at_ts, confirmed_at_ts)
+                   VALUES ('calendar_title', 'secret', 1, 1, 0, 0);
+                 INSERT INTO calendar_sources(kind, url, created_ms) VALUES ('file', '/x', 0);",
+            )
+            .unwrap();
+        ctx
+    }
+
+    /// One stored meeting from minute `s` to `e` after `T`; returns its event id.
+    fn put_meeting(c: &Connection, s: i64, e: i64, title: &str, tentative: bool) -> i64 {
+        c.execute(
+            "INSERT INTO calendar_events(source_id, uid, start_ms, end_ms, title, tentative, day)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, '2026-03-10')",
+            rusqlite::params![
+                format!("u{s}-{e}"),
+                T + s * MIN,
+                T + e * MIN,
+                title,
+                tentative
+            ],
+        )
+        .unwrap();
+        c.last_insert_rowid()
+    }
+
+    /// One closed away span from minute `s` to `e` after `T`.
+    fn put_away(c: &Connection, s: i64, e: i64) {
+        c.execute(
+            "INSERT INTO events(ts, utc_offset, duration_ms, source, kind, data_json, dedup)
+             VALUES (?1, 0, ?2, 'sensor:hyprland', 'afk', '{\"status\":\"afk\"}', ?1)",
+            rusqlite::params![T + s * MIN, (e - s) * MIN],
+        )
+        .unwrap();
+    }
+
+    /// Window from minute `s` to `e` after `T`.
+    fn put_win(c: &Connection, s: i64, e: i64, app: &str) {
+        put_window(c, T + s * MIN, T + e * MIN, app, None);
+    }
+
+    /// Foreground of the first two hours after `T` as `(start min, end min, topic,
+    /// evidence)`.
+    fn fg(ctx: &mut Ctx) -> Vec<(i64, i64, Option<i64>, String)> {
+        ctx.clock = Box::new(FixedClock(at(T + 180 * MIN)));
+        let mut got: Vec<_> = attribution_inputs(ctx, at(T).utc, at(T + 120 * MIN).utc)
+            .unwrap()
+            .foreground
+            .iter()
+            .map(|i| {
+                (
+                    (i.start.utc.as_millisecond() - T) / MIN,
+                    (i.end.utc.as_millisecond() - T) / MIN,
+                    i.topic,
+                    i.evidence.label(),
+                )
+            })
+            .collect();
+        got.sort();
+        got
+    }
+
+    fn ev(s: i64, e: i64, topic: Option<i64>, evidence: &str) -> (i64, i64, Option<i64>, String) {
+        (s, e, topic, evidence.to_owned())
+    }
+
+    /// Timer on topic `b` (resolves to `beta`) from minute `s` to `e` after `T`.
+    fn put_timer(ctx: &mut Ctx, s: i64, e: i64) {
+        ctx.clock = Box::new(FixedClock(at(T + s * MIN)));
+        tracking::service::start(ctx, Some("b")).unwrap();
+        ctx.clock = Box::new(FixedClock(at(T + e * MIN)));
+        tracking::service::stop(ctx).unwrap();
+    }
+
+    #[test]
+    fn meeting_claims_foreground_without_timer() {
+        let mut ctx = meeting_ctx();
+        let c = ctx.db.conn();
+        let id = put_meeting(c, 0, 30, "Daily Standup", false);
+        put_win(c, 0, 60, "firefox");
+        assert_eq!(
+            fg(&mut ctx),
+            vec![
+                ev(0, 30, Some(1), &format!("meeting:{id}")),
+                ev(30, 60, None, "focus")
+            ]
+        );
+    }
+
+    #[test]
+    fn timer_beats_meeting() {
+        let mut ctx = meeting_ctx();
+        put_meeting(ctx.db.conn(), 10, 20, "standup", false);
+        put_timer(&mut ctx, 0, 60);
+        assert_eq!(fg(&mut ctx), vec![ev(0, 60, Some(2), "timer")]);
+    }
+
+    #[test]
+    fn break_beats_meeting() {
+        let mut ctx = meeting_ctx();
+        put_meeting(ctx.db.conn(), 10, 30, "standup", false);
+        tracking::service::start(&mut ctx, Some("b")).unwrap();
+        ctx.clock = Box::new(FixedClock(at(T + 10 * MIN)));
+        tracking::service::take_break(&mut ctx, None, None).unwrap();
+        ctx.clock = Box::new(FixedClock(at(T + 30 * MIN)));
+        tracking::service::stop(&mut ctx).unwrap();
+        let got = fg(&mut ctx);
+        assert!(got.iter().all(|g| !g.3.starts_with("meeting")), "{got:?}");
+        assert_eq!(got, vec![ev(0, 10, Some(2), "timer")]);
+    }
+
+    #[test]
+    fn meeting_beats_specific_window_rule() {
+        let mut ctx = meeting_ctx();
+        let c = ctx.db.conn();
+        let id = put_meeting(c, 0, 30, "standup", false);
+        put_win(c, 0, 60, "kitty");
+        let rule = count(c, "SELECT id FROM rules WHERE pattern = 'kitty'");
+        assert_eq!(
+            fg(&mut ctx),
+            vec![
+                ev(0, 30, Some(1), &format!("meeting:{id}")),
+                ev(30, 60, Some(2), &format!("rule:{rule}"))
+            ]
+        );
+    }
+
+    #[test]
+    fn tentative_claims_only_no_foreground() {
+        let mut ctx = meeting_ctx();
+        let c = ctx.db.conn();
+        let id = put_meeting(c, 0, 60, "standup", true);
+        put_win(c, 0, 10, "firefox");
+        put_win(c, 10, 20, "kitty");
+        put_away(c, 20, 30);
+        let rule = count(c, "SELECT id FROM rules WHERE pattern = 'kitty'");
+        assert_eq!(
+            fg(&mut ctx),
+            vec![
+                ev(0, 10, None, "focus"),
+                ev(10, 20, Some(2), &format!("rule:{rule}")),
+                ev(30, 60, Some(1), &format!("tentative:{id}")),
+            ]
+        );
+    }
+
+    #[test]
+    fn meeting_without_topic_claims_nothing() {
+        let mut ctx = meeting_ctx();
+        let c = ctx.db.conn();
+        put_meeting(c, 0, 20, "Lunch", false);
+        put_meeting(c, 20, 40, "secret standup", false);
+        put_win(c, 0, 60, "firefox");
+        assert_eq!(fg(&mut ctx), vec![ev(0, 60, None, "focus")]);
+        assert_eq!(
+            tentative_guesses(&ctx, day_of(at(T), ctx.config.day_cutoff)).unwrap(),
+            vec![]
+        );
+    }
+
+    #[test]
+    fn meeting_survives_idle() {
+        let mut ctx = meeting_ctx();
+        let id = put_meeting(ctx.db.conn(), 0, 90, "standup", false);
+        put_away(ctx.db.conn(), 10, 50);
+        put_away(ctx.db.conn(), 70, 90);
+        put_timer(&mut ctx, 0, 60);
+        let m = format!("meeting:{id}");
+        assert_eq!(
+            fg(&mut ctx),
+            vec![
+                ev(0, 10, Some(2), "timer"),
+                ev(10, 50, Some(1), &m),
+                ev(50, 60, Some(2), "timer"),
+                ev(60, 90, Some(1), &m),
+            ]
+        );
+    }
+
+    #[test]
+    fn overlapping_meetings_earliest_wins() {
+        let mut ctx = meeting_ctx();
+        let c = ctx.db.conn();
+        let a = put_meeting(c, 0, 30, "standup", false);
+        let b = put_meeting(c, 10, 40, "review", false);
+        assert_eq!(
+            fg(&mut ctx),
+            vec![
+                ev(0, 30, Some(1), &format!("meeting:{a}")),
+                ev(30, 40, Some(2), &format!("meeting:{b}")),
+            ]
+        );
+    }
+
+    #[test]
+    fn tentative_guesses_lists_tentative_meetings_with_topic() {
+        let ctx = meeting_ctx();
+        let c = ctx.db.conn();
+        put_meeting(c, 0, 30, "standup", true);
+        put_meeting(c, 30, 60, "review", false);
+        put_meeting(c, 60, 90, "lunch", true);
+        let got: Vec<(i64, i64, i64)> =
+            tentative_guesses(&ctx, day_of(at(T), ctx.config.day_cutoff))
+                .unwrap()
+                .iter()
+                .map(|(s, e, t)| (s.utc.as_millisecond(), e.utc.as_millisecond(), t.0))
+                .collect();
+        assert_eq!(got, vec![(T, T + 30 * MIN, 1)]);
+    }
+
+    /// Review Focus 4: a meeting across the October DST change and the day cutoff in
+    /// Europe/Vienna keeps each end at its own offset, so it splits by day.
+    #[test]
+    fn meeting_across_dst_splits_by_day() {
+        let ctx = meeting_ctx();
+        let ms = |s: &str| s.parse::<jiff::Timestamp>().unwrap().as_millisecond();
+        // 02:30 CEST on Oct 25 to 04:30 CET: the clocks go back at 03:00 CEST.
+        let (s, e) = (ms("2026-10-25T00:30:00Z"), ms("2026-10-25T03:30:00Z"));
+        ctx.db
+            .conn()
+            .execute(
+                "INSERT INTO calendar_events(source_id, uid, start_ms, end_ms, title, tentative, day)
+                 VALUES (1, 'dst', ?1, ?2, 'standup', 0, '2026-10-24')",
+                (s, e),
+            )
+            .unwrap();
+        let tz = jiff::tz::TimeZone::get("Europe/Vienna").unwrap();
+        let (from, to) = (
+            jiff::Timestamp::from_millisecond(s - 60 * MIN).unwrap(),
+            jiff::Timestamp::from_millisecond(e + 60 * MIN).unwrap(),
+        );
+        let got = meeting_candidates_in(&ctx, from, to, &tz).unwrap();
+        assert_eq!(got.len(), 1);
+        let c = got[0];
+        assert_eq!(c.start.offset.seconds(), 7200);
+        assert_eq!(c.end.offset.seconds(), 3600);
+        let cut = ctx.config.day_cutoff;
+        assert_eq!(day_of(c.start, cut).0, jiff::civil::date(2026, 10, 24));
+        assert_eq!(day_of(c.end, cut).0, jiff::civil::date(2026, 10, 25));
+        let fg = [attribution::Interval {
+            start: c.start,
+            end: c.end,
+            topic: c.topic,
+            evidence: attribution::FgEvidence::Auto(c.source),
+        }];
+        let w = attribution::Weights {
+            foreground: 1,
+            background: 1,
+        };
+        let allocs = attribution::logic::allocate(&fg, &[], &[], &[], w, cut);
+        let days: Vec<jiff::civil::Date> = allocs.iter().map(|a| a.day.0).collect();
+        assert_eq!(
+            days,
+            vec![
+                jiff::civil::date(2026, 10, 24),
+                jiff::civil::date(2026, 10, 25)
+            ]
+        );
+        let total: i64 = allocs.iter().map(|a| a.share_seconds).sum();
+        assert_eq!(total, 3 * 3600);
     }
 
     fn count(c: &Connection, sql: &str) -> i64 {
