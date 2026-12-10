@@ -17,7 +17,7 @@ use crate::features::sensors::{self, WindowFacts};
 use crate::features::spool::{self, SpoolLine};
 use crate::features::tracking::service::TodayRow;
 use crate::features::tracking::{self, Note, Slot};
-use crate::features::{attribution, report, review};
+use crate::features::{attribution, report, retention, review};
 use crate::sensorlog;
 
 /// `$HOME`, or empty (then `~` rules match nothing).
@@ -627,9 +627,7 @@ fn inputs_and_hits(
     Ok((input, auto))
 }
 
-/// Rebuild attribution for `days`. No day can be approved yet, so all are rebuilt.
-// plan 04: a locked (approved) day must not be rewritten here; pass its lock check as
-// `is_approved` below instead of `|_| false`.
+/// Rebuild attribution for `days`. Locked days are frozen (D20) and left alone.
 /// Window rules that placed or masked focus get a hit, once per interval.
 pub fn refresh(ctx: &mut Ctx, days: &[Day]) -> std::result::Result<(), review::Error> {
     let Some((from, to)) = day_window(ctx, days)? else {
@@ -642,7 +640,15 @@ pub fn refresh(ctx: &mut Ctx, days: &[Day]) -> std::result::Result<(), review::E
         background: ctx.config.background_weight,
     };
     let cutoff = ctx.config.day_cutoff;
-    attribution::service::rebuild(ctx.db.conn_mut(), days, &input, w, cutoff, &|_| false)?;
+    // A failed lookup counts as unlocked: a rebuild is never skipped for a read error.
+    let locked: Vec<Day> = days
+        .iter()
+        .copied()
+        .filter(|d| retention::is_locked(ctx.db.conn(), *d).unwrap_or(false))
+        .collect();
+    attribution::service::rebuild(ctx.db.conn_mut(), days, &input, w, cutoff, &|d| {
+        locked.contains(&d)
+    })?;
     matching::service::record_window_hits(ctx.db.conn(), &hits)?;
     Ok(())
 }
@@ -1125,6 +1131,30 @@ mod tests {
             utc: jiff::Timestamp::from_millisecond(ms).unwrap(),
             offset: jiff::tz::Offset::UTC,
         }
+    }
+
+    #[test]
+    fn refresh_skips_locked_day() {
+        let mut ctx = Ctx {
+            db: open_in_memory().unwrap(),
+            clock: Box::new(FixedClock(at(T))),
+            config: Config::default(),
+        };
+        tracking::service::start(&mut ctx, Some("b")).unwrap();
+        ctx.clock = Box::new(FixedClock(at(T + 60 * MIN)));
+        tracking::service::stop(&mut ctx).unwrap();
+        let days = open_days(&ctx);
+        let day = day_of(at(T), ctx.config.day_cutoff);
+        let c = ctx.db.conn();
+        c.execute("INSERT INTO batches(created_at_ts) VALUES (1)", [])
+            .unwrap();
+        let b = c.last_insert_rowid();
+        retention::lock(c, day, "{}", at(T).utc, b).unwrap();
+        refresh(&mut ctx, &days).unwrap();
+        let n = attribution::service::blocks(ctx.db.conn(), day, day)
+            .unwrap()
+            .len();
+        assert_eq!(n, 0, "locked day is not rebuilt");
     }
 
     #[test]

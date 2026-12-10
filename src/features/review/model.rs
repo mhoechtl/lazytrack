@@ -107,6 +107,8 @@ pub enum Error {
     Empty,
     /// A sort answer for something that is no card key.
     NotACard,
+    /// The undo would unlock a day whose raw text already expired.
+    UndoBlocked,
 }
 
 impl fmt::Display for Error {
@@ -116,6 +118,7 @@ impl fmt::Display for Error {
             Self::Tracking(e) => e.fmt(f),
             Self::Empty => write!(f, "start must be before end"),
             Self::NotACard => write!(f, "not a sort card"),
+            Self::UndoBlocked => write!(f, "cannot unlock: raw text already expired"),
         }
     }
 }
@@ -132,7 +135,7 @@ impl std::error::Error for Error {
         match self {
             Self::Core(e) => Some(e),
             Self::Tracking(e) => Some(e),
-            Self::Empty | Self::NotACard => None,
+            Self::Empty | Self::NotACard | Self::UndoBlocked => None,
         }
     }
 }
