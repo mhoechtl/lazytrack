@@ -77,7 +77,8 @@ fn setup_watcher_is_idempotent() {
     let out = setup(&dir, &[]);
     assert!(out.status.success(), "{out:?}");
     let text = std::fs::read_to_string(&unit).unwrap();
-    assert!(text.contains("ExecStart=%h/.local/bin/lazytrack watch"));
+    let exe = env!("CARGO_BIN_EXE_lazytrack");
+    assert!(text.contains(&format!("ExecStart={exe} watch\n")), "{text}");
     assert!(text.contains("Restart=always"));
     assert!(log(&dir).contains("--user daemon-reload"));
     assert!(log(&dir).contains("--user enable --now lazytrack-watch.service"));

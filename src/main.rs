@@ -215,6 +215,9 @@ fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
         Command::Setup {
             what: SetupWhat::Watcher { remove },
         } => setup::cmd::watcher(remove)?,
+        Command::Setup {
+            what: SetupWhat::Claude { remove },
+        } => setup::cmd::claude(remove)?,
         Command::Event { .. } | Command::Update | Command::Watch | Command::Doctor => {}
     }
     Ok(false)

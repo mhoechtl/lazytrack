@@ -127,6 +127,13 @@ pub enum SetupWhat {
         #[arg(long)]
         remove: bool,
     },
+    /// Install the Claude Code plugin and deny Claude reading lazytrack's data dir
+    /// (`permissions.deny` in ~/.claude/settings.json; a backup is written first).
+    Claude {
+        /// Uninstall the plugin and drop the deny rule instead.
+        #[arg(long)]
+        remove: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
