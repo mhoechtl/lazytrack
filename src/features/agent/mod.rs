@@ -7,7 +7,9 @@ pub mod service;
 pub mod store;
 pub mod view;
 
+pub use logic::session_rows;
+
 pub use model::{
-    Agent, AssignFn, Assignment, LaneRow, RedactFn, Rules, Session, SessionFacts, StoredTurn, Turn,
-    TurnSource,
+    Agent, AssignFn, Assignment, LaneRow, RedactFn, Rules, Session, SessionFacts, SessionRow,
+    StoredTurn, Turn, TurnSource,
 };
