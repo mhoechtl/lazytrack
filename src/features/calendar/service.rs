@@ -56,6 +56,7 @@ pub fn add(
     input: &str,
     window: (Day, Day),
     frozen: &dyn Fn(Day) -> bool,
+    tz: &TimeZone,
 ) -> Result<Added> {
     let (kind, url, userinfo_stripped) = logic::normalize_url(input)?;
     let now = ctx.clock.now();
@@ -63,7 +64,7 @@ pub fn add(
     let conn = ctx.db.conn_mut();
     data_dir(conn)?;
     let id = store::insert_source(conn, kind, &SecretUrl::new(url), now.utc.as_millisecond())?;
-    let outcome = sync(conn, Some(id), window, frozen, now, cutoff)?
+    let outcome = sync(conn, Some(id), window, frozen, now, cutoff, tz)?
         .into_iter()
         .next()
         .unwrap_or(SyncOutcome {
@@ -119,17 +120,19 @@ pub fn sync(
     frozen: &dyn Fn(Day) -> bool,
     now: Instant,
     cutoff: Cutoff,
+    tz: &TimeZone,
 ) -> Result<Vec<SyncOutcome>> {
-    let dir = fetch::cache_dir(&data_dir(conn)?)?;
+    // An unusable cache dir is a per-source status, not an error: file sources
+    // still sync.
+    let dir = fetch::cache_dir(&data_dir(conn)?);
     let sources = match id {
         Some(id) => store::source(conn, id)?.into_iter().collect(),
         None => store::sources(conn)?,
     };
     let days = open_days(window, frozen);
-    let tz = TimeZone::system();
     sources
         .iter()
-        .map(|s| sync_one(conn, &dir, s, window, &days, &tz, now, cutoff))
+        .map(|s| sync_one(conn, dir.as_deref(), s, window, &days, tz, now, cutoff))
         .collect()
 }
 
@@ -143,6 +146,7 @@ pub fn spawn_sync_if_due(
     frozen_days: BTreeSet<Day>,
     now: Instant,
     cutoff: Cutoff,
+    tz: TimeZone,
 ) -> Option<JoinHandle<Result<Vec<SyncOutcome>>>> {
     if SYNCING
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -151,8 +155,8 @@ pub fn spawn_sync_if_due(
         return None;
     }
     let guard = SyncGuard;
-    let db = crate::core::db::open(&db_path).ok()?;
-    if !stamp_if_due(db.conn(), now).ok()? {
+    let mut db = crate::core::db::open(&db_path).ok()?;
+    if !stamp_if_due(db.conn_mut(), now).ok()? {
         return None;
     }
     drop(db);
@@ -166,23 +170,28 @@ pub fn spawn_sync_if_due(
             &|d| frozen_days.contains(&d),
             now,
             cutoff,
+            &tz,
         )
     }))
 }
 
-/// Stamps `last_attempt_ms` on every source when any is due. True when due.
-fn stamp_if_due(conn: &Connection, now: Instant) -> Result<bool> {
+/// Stamps `last_attempt_ms` on every source when any is due. True when due. The
+/// check and the stamp run under one write lock (`BEGIN IMMEDIATE`), so of two
+/// processes only one sees the sources due.
+fn stamp_if_due(conn: &mut Connection, now: Instant) -> Result<bool> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let now_ms = now.utc.as_millisecond();
     let every = i64::try_from(SYNC_EVERY.as_millis()).unwrap_or(i64::MAX);
-    let sources = store::sources(conn)?;
+    let sources = store::sources(&tx)?;
     let due = sources
         .iter()
         .any(|s| s.last_attempt_ms.is_none_or(|t| now_ms - t >= every));
     if due {
         for s in &sources {
-            store::set_last_attempt(conn, s.id, now_ms)?;
+            store::set_last_attempt(&tx, s.id, now_ms)?;
         }
     }
+    tx.commit()?;
     Ok(due)
 }
 
@@ -199,16 +208,16 @@ fn open_days(window: (Day, Day), frozen: &dyn Fn(Day) -> bool) -> Vec<Day> {
     out
 }
 
-/// The content to parse and the status it implies, or the status when there is none.
-enum Content {
-    Text(String, SyncStatus),
-    None(SyncStatus),
-}
+/// Parsed rows and the guessed owner address.
+type Rows = (Vec<NewEvent>, Option<String>);
+
+/// What reading a source gave: its status and, when usable, its rows.
+type Outcome = (SyncStatus, Option<Rows>);
 
 #[allow(clippy::too_many_arguments)]
 fn sync_one(
     conn: &mut Connection,
-    dir: &Path,
+    dir: Option<&Path>,
     src: &Source,
     window: (Day, Day),
     days: &[Day],
@@ -217,8 +226,6 @@ fn sync_one(
     cutoff: Cutoff,
 ) -> Result<SyncOutcome> {
     let now_ms = now.utc.as_millisecond();
-    let cache = fetch::cache_path(dir, src.id);
-    let tmp = dir.join(format!("{}.tmp", src.id));
     let mut state = FetchState {
         etag: src.etag.clone(),
         last_modified: src.last_modified.clone(),
@@ -226,52 +233,33 @@ fn sync_one(
         last_ok_ms: src.last_ok_ms,
         last_status: None,
     };
-    let content = match src.kind {
-        SourceKind::File => match read_bounded(Path::new(src.url.expose())) {
-            Some(t) => Content::Text(t, SyncStatus::Fetched),
-            None => Content::None(SyncStatus::Offline),
-        },
-        SourceKind::Url => match fetch::fetch(src, &tmp) {
-            FetchResult::Fresh {
-                etag,
-                last_modified,
-            } => match read_bounded(&tmp) {
-                Some(t) => {
-                    state.etag = etag;
-                    state.last_modified = last_modified;
-                    Content::Text(t, SyncStatus::Fetched)
-                }
-                None => Content::None(SyncStatus::ParseError),
-            },
-            FetchResult::NotModified => cached(&cache, SyncStatus::NotModified),
-            FetchResult::Failed => cached(&cache, SyncStatus::Cached),
-        },
-    };
-    let (status, events) = match content {
-        Content::None(status) => (status, None),
-        Content::Text(text, status) => match events_of(&text, window, tz, cutoff) {
-            Some(evs) => (status, Some(evs)),
+    let parse = |text: Option<String>, status| match text {
+        None => (SyncStatus::Offline, None),
+        Some(t) => match events_of(&t, window, tz, cutoff) {
+            Some(rows) => (status, Some(rows)),
             None => (SyncStatus::ParseError, None),
         },
     };
-    // A new body replaces the cache only once it parsed; a bad one keeps the old.
-    if status == SyncStatus::Fetched && src.kind == SourceKind::Url && events.is_some() {
-        std::fs::rename(&tmp, &cache)?;
-    } else {
-        let _ = std::fs::remove_file(&tmp);
-        if src.kind == SourceKind::Url && status != SyncStatus::NotModified {
-            // Validators belong to the cache we kept, not to a body we dropped.
-            state.etag.clone_from(&src.etag);
-            state.last_modified.clone_from(&src.last_modified);
-        }
+    let (status, rows) = match (src.kind, dir) {
+        (SourceKind::File, _) => parse(
+            read_bounded(Path::new(src.url.expose())),
+            SyncStatus::Fetched,
+        ),
+        (SourceKind::Url, None) => (SyncStatus::CacheError, None),
+        (SourceKind::Url, Some(dir)) => sync_url(dir, src, &mut state, &parse),
+    };
+    if status == SyncStatus::Offline && src.kind == SourceKind::Url {
+        // No cache to revalidate: the next fetch must ask for the full body.
+        state.etag = None;
+        state.last_modified = None;
     }
-    if status.reached() && events.is_some() {
+    if status.reached() && rows.is_some() {
         state.last_ok_ms = Some(now_ms);
     }
     state.last_status = Some(status.code().to_owned());
     let tx = conn.transaction()?;
     let mut stored = 0;
-    if let Some((evs, owner)) = &events {
+    if let Some((evs, owner)) = &rows {
         store::replace_events(&tx, src.id, days, evs)?;
         store::set_owner_email(&tx, src.id, owner.as_deref())?;
         stored = evs.iter().filter(|e| days.contains(&e.day)).count();
@@ -285,11 +273,44 @@ fn sync_one(
     })
 }
 
-/// The cache's content after a 304 or a failed fetch, or `Offline` without one.
-fn cached(cache: &Path, status: SyncStatus) -> Content {
-    match read_bounded(cache) {
-        Some(t) => Content::Text(t, status),
-        None => Content::None(SyncStatus::Offline),
+/// Fetches a URL source into its cache dir. A new body replaces the cache (and its
+/// validators go into `state`) only once it parsed; otherwise the old cache and
+/// validators stay. Without a cache file no validators are sent.
+fn sync_url(
+    dir: &Path,
+    src: &Source,
+    state: &mut FetchState,
+    parse: &dyn Fn(Option<String>, SyncStatus) -> Outcome,
+) -> Outcome {
+    let cache = fetch::cache_path(dir, src.id);
+    let tmp = dir.join(format!("{}.tmp", src.id));
+    let _cleanup = fetch::TempFiles(vec![tmp.clone()]);
+    let mut req = src.clone();
+    if !cache.is_file() {
+        req.etag = None;
+        req.last_modified = None;
+    }
+    match fetch::fetch(&req, &tmp) {
+        FetchResult::Fresh {
+            etag,
+            last_modified,
+        } => {
+            let Some(text) = read_bounded(&tmp) else {
+                return (SyncStatus::ParseError, None);
+            };
+            let read = parse(Some(text), SyncStatus::Fetched);
+            if read.1.is_none() {
+                return read;
+            }
+            if std::fs::rename(&tmp, &cache).is_err() {
+                return (SyncStatus::CacheError, None);
+            }
+            state.etag = etag;
+            state.last_modified = last_modified;
+            read
+        }
+        FetchResult::NotModified => parse(read_bounded(&cache), SyncStatus::NotModified),
+        FetchResult::Failed => parse(read_bounded(&cache), SyncStatus::Cached),
     }
 }
 

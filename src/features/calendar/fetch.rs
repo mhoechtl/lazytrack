@@ -5,9 +5,9 @@
 //! it can echo the URL. Files are created 0600 before curl opens them, so a feed body
 //! is never readable by others, even briefly.
 
-use std::fs::{DirBuilder, File, OpenOptions};
+use std::fs::{DirBuilder, File, OpenOptions, Permissions};
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -34,11 +34,34 @@ pub enum FetchResult {
     Failed,
 }
 
-/// The feed cache dir under the data dir, created 0700.
-pub(crate) fn cache_dir(data_dir: &Path) -> std::io::Result<PathBuf> {
+/// The feed cache dir under the data dir, created and then set to 0700. `None`
+/// when it is a symlink, not a directory, or owned by someone other than the owner
+/// of the data dir.
+pub(crate) fn cache_dir(data_dir: &Path) -> Option<PathBuf> {
     let dir = data_dir.join("calendar");
-    DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
-    Ok(dir)
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .ok()?;
+    let meta = std::fs::symlink_metadata(&dir).ok()?;
+    let owner = std::fs::metadata(data_dir).ok()?.uid();
+    if !meta.file_type().is_dir() || meta.uid() != owner {
+        return None;
+    }
+    std::fs::set_permissions(&dir, Permissions::from_mode(0o700)).ok()?;
+    Some(dir)
+}
+
+/// Removes its files when dropped, so no exit path leaves a body or header dump.
+pub(crate) struct TempFiles(pub(crate) Vec<PathBuf>);
+
+impl Drop for TempFiles {
+    fn drop(&mut self) {
+        for p in &self.0 {
+            let _ = std::fs::remove_file(p);
+        }
+    }
 }
 
 /// The cache file of a source.
@@ -46,12 +69,16 @@ pub(crate) fn cache_path(dir: &Path, id: i64) -> PathBuf {
     dir.join(format!("{id}.ics"))
 }
 
-/// Creates (or truncates) `path` with mode 0600.
+/// Creates `path` empty with mode 0600, replacing whatever was there. `create_new`
+/// (`O_EXCL`) refuses to follow a symlink planted after the removal.
 pub(crate) fn create_private(path: &Path) -> std::io::Result<File> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
     OpenOptions::new()
-        .create(true)
+        .create_new(true)
         .write(true)
-        .truncate(true)
         .mode(0o600)
         .open(path)
 }
@@ -92,9 +119,8 @@ pub(crate) fn command(loopback: bool, dest: &Path, headers: &Path) -> Command {
 /// header dump sits next to `dest` and is deleted before this returns.
 pub fn fetch(src: &Source, dest: &Path) -> FetchResult {
     let headers = dest.with_extension("headers");
-    let result = run(src, dest, &headers);
-    let _ = std::fs::remove_file(&headers);
-    result
+    let _cleanup = TempFiles(vec![headers.clone()]);
+    run(src, dest, &headers)
 }
 
 fn run(src: &Source, dest: &Path, headers: &Path) -> FetchResult {
@@ -133,8 +159,6 @@ fn run(src: &Source, dest: &Path, headers: &Path) -> FetchResult {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
-
     use super::*;
 
     fn tmp(name: &str) -> PathBuf {
@@ -150,23 +174,105 @@ mod tests {
     #[test]
     fn curl_argv_has_no_url() {
         let url = "https://cal.example/secret-token/feed.ics";
-        let c = command(false, Path::new("/d/1.ics.tmp"), Path::new("/d/1.headers"));
+        let c = command(false, Path::new("/d/1.tmp"), Path::new("/d/1.headers"));
         let argv: Vec<String> = std::iter::once(c.get_program())
             .chain(c.get_args())
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        assert_eq!(argv[1], "-q");
-        assert!(argv.windows(2).any(|w| w == ["--config", "-"]));
-        assert!(!argv.iter().any(|a| a == "-A" || a.contains("lazytrack")));
-        for a in &argv {
-            assert!(!a.contains("cal.example"), "{a}");
-            assert!(!a.contains("secret-token"), "{a}");
-        }
-        assert!(argv.windows(2).any(|w| w == ["--proto", "=https"]));
-        assert!(argv.windows(2).any(|w| w == ["--proto-redir", "=https"]));
-        assert!(logic::curl_config(url, None, None).contains("secret-token"));
+        let max = MAX_FEED_BYTES.to_string();
+        let expected = [
+            "curl",
+            "-q",
+            "--config",
+            "-",
+            "-o",
+            "/d/1.tmp",
+            "-D",
+            "/d/1.headers",
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--location",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--max-time",
+            "30",
+            "--max-redirs",
+            "5",
+            "--max-filesize",
+            &max,
+            "--write-out",
+            "%{http_code}",
+        ];
+        assert_eq!(argv, expected);
+        let config = logic::curl_config(url, Some("\"e\""), None);
+        assert!(config.contains(url), "stdin carries the URL");
+        assert!(config.contains("If-None-Match"));
         let lo = command(true, Path::new("/d/x"), Path::new("/d/h"));
-        assert!(lo.get_args().any(|a| a == "=https,http"));
+        let lo: Vec<_> = lo.get_args().collect();
+        assert!(lo.windows(2).any(|w| w == ["--proto", "=https,http"]));
+        assert!(lo.windows(2).any(|w| w == ["--proto-redir", "=https,http"]));
+    }
+
+    #[test]
+    fn existing_cache_dir_is_tightened_to_0700() {
+        let data = tmp("loose");
+        let dir = data.join("calendar");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(cache_dir(&data).unwrap(), dir);
+        assert_eq!(mode(&dir), 0o700);
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn symlinked_cache_dir_is_refused() {
+        let data = tmp("symlink");
+        let elsewhere = data.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, data.join("calendar")).unwrap();
+        assert!(cache_dir(&data).is_none());
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn private_file_replaces_a_loose_one() {
+        let data = tmp("replace");
+        std::fs::create_dir_all(&data).unwrap();
+        let p = data.join("1.headers");
+        std::fs::write(&p, "old").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        create_private(&p).unwrap();
+        assert_eq!(mode(&p), 0o600);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "");
+        // A symlink in the way is replaced, its target untouched.
+        let target = data.join("target");
+        std::fs::write(&target, "keep").unwrap();
+        std::fs::remove_file(&p).unwrap();
+        std::os::unix::fs::symlink(&target, &p).unwrap();
+        create_private(&p).unwrap();
+        assert!(
+            !std::fs::symlink_metadata(&p)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn temp_files_go_on_drop() {
+        let data = tmp("guard");
+        std::fs::create_dir_all(&data).unwrap();
+        let (a, b) = (data.join("1.tmp"), data.join("1.headers"));
+        std::fs::write(&a, "x").unwrap();
+        std::fs::write(&b, "x").unwrap();
+        drop(TempFiles(vec![a.clone(), b.clone()]));
+        assert!(!a.exists() && !b.exists());
+        std::fs::remove_dir_all(&data).unwrap();
     }
 
     #[test]

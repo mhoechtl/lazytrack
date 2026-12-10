@@ -124,6 +124,8 @@ pub enum SyncStatus {
     Cached,
     /// The content is not usable iCalendar; stored events are unchanged.
     ParseError,
+    /// The cache dir or file could not be used safely; stored events are unchanged.
+    CacheError,
 }
 
 impl SyncStatus {
@@ -136,6 +138,7 @@ impl SyncStatus {
             Self::Offline => "offline",
             Self::Cached => "cached",
             Self::ParseError => "parse_error",
+            Self::CacheError => "cache_error",
         }
     }
 
