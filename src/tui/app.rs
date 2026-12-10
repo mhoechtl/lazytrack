@@ -489,6 +489,9 @@ fn switch_tab(ctx: &mut Ctx, app: &mut App, tab: usize) {
     {
         view::update(&mut app.today, Msg::Failed(format!("scrub failed: {e}")));
     }
+    if tab == SORT && app.tab != SORT {
+        app.sort.answered = 0;
+    }
     app.tab = tab;
     reload(ctx, app);
 }
