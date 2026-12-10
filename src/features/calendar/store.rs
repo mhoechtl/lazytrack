@@ -102,6 +102,26 @@ pub fn set_fetch_state(conn: &Connection, id: i64, st: &FetchState) -> Result<()
     Ok(())
 }
 
+/// Records the start of a sync attempt, before any fetch, so a second process
+/// seldom starts the same sync.
+pub fn set_last_attempt(conn: &Connection, id: i64, ms: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE calendar_sources SET last_attempt_ms = ?2 WHERE id = ?1",
+        params![id, ms],
+    )?;
+    Ok(())
+}
+
+/// Stored events of one source.
+pub fn count_events(conn: &Connection, source_id: i64) -> Result<usize> {
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM calendar_events WHERE source_id = ?1",
+        [source_id],
+        |r| r.get(0),
+    )?;
+    Ok(usize::try_from(n).unwrap_or_default())
+}
+
 /// Replace the source's events of `days` with those of `events` that fall on them.
 /// Events on other days are ignored, and other days' rows are never touched: the key
 /// includes `day`, and the insert never replaces. Incoming duplicates of a key keep the

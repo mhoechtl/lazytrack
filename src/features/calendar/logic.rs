@@ -1,20 +1,45 @@
 //! Pure calendar decisions: which feed address is accepted, how it is shown and
 //! handed to curl, whose calendar it is, and which occurrences count as meetings.
 //! No I/O and no clock here.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by the calendar sync service")
-)]
-
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
+use jiff::ToSpan;
+
 use super::SourceKind;
 use super::ics::{Occurrence, PartStat, Status};
+use crate::core::time::Day;
 
 /// Share of events (per mille) an address must appear in to count as the owner.
 /// Below it no address is trusted and PARTSTAT is ignored.
 pub(crate) const OWNER_DOMINANCE_PERMILLE: usize = 500;
+
+/// How many days before today a sync may reach back, however old the oldest
+/// unlocked day is.
+pub const SYNC_BACK_MAX_DAYS: i64 = 14;
+
+/// Days a sync replaces: from the oldest unlocked day (at most
+/// `SYNC_BACK_MAX_DAYS` back, never after today) to tomorrow, both included.
+#[must_use]
+pub fn sync_window(today: Day, oldest_unlocked: Option<Day>) -> (Day, Day) {
+    let floor = today.0.saturating_sub(SYNC_BACK_MAX_DAYS.days());
+    let start = oldest_unlocked.map_or(today.0, |d| d.0.min(today.0).max(floor));
+    (Day(start), Day(today.0.saturating_add(1.day())))
+}
+
+/// Whether the URL's host is loopback, the only host plain http may reach.
+#[must_use]
+pub fn is_loopback_url(url: &str) -> bool {
+    let Some((_, rest)) = split_scheme(url) else {
+        return false;
+    };
+    let Some(rest) = rest.strip_prefix("//") else {
+        return false;
+    };
+    let (authority, _) = split_authority(rest);
+    let (hostport, _) = strip_userinfo(authority);
+    host_port(hostport).is_some_and(|(h, _)| is_loopback(h))
+}
 
 /// Why a calendar address was refused. Carries no input text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -715,5 +740,34 @@ mod tests {
             &[(ME, PartStat::Declined)],
         );
         assert_eq!(keep(&o, Some(ME)), Some(false));
+    }
+
+    fn d(s: &str) -> Day {
+        Day(s.parse().unwrap())
+    }
+
+    #[test]
+    fn sync_window_starts_at_oldest_unlocked_bounded() {
+        let today = d("2026-12-10");
+        assert_eq!(sync_window(today, None), (today, d("2026-12-11")));
+        assert_eq!(
+            sync_window(today, Some(d("2026-12-07"))),
+            (d("2026-12-07"), d("2026-12-11"))
+        );
+        assert_eq!(
+            sync_window(today, Some(d("2026-01-01"))),
+            (d("2026-11-26"), d("2026-12-11"))
+        );
+        assert_eq!(sync_window(today, Some(d("2026-12-12"))).0, today);
+    }
+
+    #[test]
+    fn loopback_url_hosts() {
+        assert!(is_loopback_url("http://127.0.0.1:8080/x"));
+        assert!(is_loopback_url("http://[::1]/x"));
+        assert!(is_loopback_url("http://u:p@LOCALHOST/x"));
+        assert!(!is_loopback_url("http://127.0.0.1.evil.example/x"));
+        assert!(!is_loopback_url("https://example.com/127.0.0.1"));
+        assert!(!is_loopback_url("/tmp/x.ics"));
     }
 }

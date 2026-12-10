@@ -4,10 +4,6 @@
 //!
 //! A feed is untrusted input: its size, component count, recurrence density and
 //! attendee lists are bounded here before they can cost memory or CPU.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by the calendar sync service")
-)]
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -83,6 +79,10 @@ pub(crate) struct Parsed {
     /// A series hit `SERIES_CAP` (or the total limit) and lost instances.
     pub(crate) truncated: bool,
     /// The given zone has no IANA name the crate knows; floating times used UTC.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "diagnostic for the doctor check, not wired yet")
+    )]
     pub(crate) tz_fallback: bool,
 }
 

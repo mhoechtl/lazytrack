@@ -111,9 +111,76 @@ impl fmt::Debug for Meeting {
     }
 }
 
+/// What one sync of one source did. Stored as `last_status` via [`SyncStatus::code`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncStatus {
+    /// New content read (a 200, or a file source read).
+    Fetched,
+    /// The server answered 304; the cache was used.
+    NotModified,
+    /// The fetch failed and there was no cache; stored events are unchanged.
+    Offline,
+    /// The fetch failed; events were rebuilt from the cache of an earlier fetch.
+    Cached,
+    /// The content is not usable iCalendar; stored events are unchanged.
+    ParseError,
+}
+
+impl SyncStatus {
+    /// Short fixed code for `calendar_sources.last_status`.
+    #[must_use]
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Fetched => "fetched",
+            Self::NotModified => "not_modified",
+            Self::Offline => "offline",
+            Self::Cached => "cached",
+            Self::ParseError => "parse_error",
+        }
+    }
+
+    /// The fetch reached the source (its content is current).
+    #[must_use]
+    pub fn reached(self) -> bool {
+        matches!(self, Self::Fetched | Self::NotModified)
+    }
+}
+
+/// Result of syncing one source: counts and a status, no text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SyncOutcome {
+    pub source_id: i64,
+    /// Events stored for the replaced days.
+    pub events: usize,
+    pub status: SyncStatus,
+}
+
+/// What `calendar add` did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Added {
+    pub outcome: SyncOutcome,
+    /// `user:pass@` was removed from the address before storing it.
+    pub userinfo_stripped: bool,
+}
+
+/// A source as `calendar list` shows it. `url` is already redacted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceView {
+    pub id: i64,
+    pub kind: SourceKind,
+    pub url: String,
+    pub last_ok_ms: Option<i64>,
+    pub last_status: Option<String>,
+    pub events: usize,
+}
+
 /// Every failure the calendar feature can report. Variants carry ids, never text.
 pub enum Error {
     Core(crate::core::error::Error),
+    /// The address given to `calendar add` was refused.
+    Url(super::logic::UrlError),
+    /// The database is in memory, so there is no data dir for the feed cache.
+    NoDataDir,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -122,6 +189,8 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Core(e) => e.fmt(f),
+            Self::Url(e) => e.fmt(f),
+            Self::NoDataDir => f.write_str("calendar cache needs a database file"),
         }
     }
 }
@@ -137,6 +206,8 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Core(e) => Some(e),
+            Self::Url(e) => Some(e),
+            Self::NoDataDir => None,
         }
     }
 }
@@ -144,6 +215,18 @@ impl std::error::Error for Error {
 impl From<crate::core::error::Error> for Error {
     fn from(e: crate::core::error::Error) -> Self {
         Self::Core(e)
+    }
+}
+
+impl From<super::logic::UrlError> for Error {
+    fn from(e: super::logic::UrlError) -> Self {
+        Self::Url(e)
+    }
+}
+
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Self {
+        Self::Core(e.into())
     }
 }
 
