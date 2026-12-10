@@ -1,4 +1,4 @@
-//! Focused windows reach attribution through rules (plan 03 Task 3, spec S3/S4).
+//! Focused windows reach attribution through rules.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use lazytrack::compose;

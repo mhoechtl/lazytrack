@@ -86,7 +86,7 @@ pub struct Rule {
     /// Regex that pulls the note out of a branch name for sessions this rule placed,
     /// instead of [`DEFAULT_NOTE_REGEX`](super::logic::DEFAULT_NOTE_REGEX).
     pub note_regex: Option<String>,
-    /// A window hit of this rule ranks below a context hint (spec S3 rank 7). Privacy
+    /// A window hit of this rule ranks below a context hint (rank 7). Privacy
     /// flags apply regardless.
     pub fallback: bool,
     /// Left out of every view and of `rules edit`; still matches.
@@ -200,7 +200,7 @@ impl Diff {
     }
 }
 
-/// What one sort card stands for (spec S6): a web-app domain, else an app class.
+/// What one sort card stands for: a web-app domain, else an app class.
 /// Never holds a title; lives in memory only.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum InstanceKey {

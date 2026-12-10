@@ -125,7 +125,7 @@ pub fn window_glob_regex(glob: &str) -> Option<String> {
     Some(re)
 }
 
-/// Instance key of a focused window (spec S6): its domain when it has one, else its
+/// Instance key of a focused window: its domain when it has one, else its
 /// app class. A redacted window (no app) has none. Never built from a title.
 #[must_use]
 pub fn instance_key(app: Option<&str>, domain: Option<&str>) -> Option<InstanceKey> {
@@ -173,7 +173,7 @@ pub fn compile_title(pattern: &str) -> Option<Regex> {
     ci_regex(pattern)
 }
 
-/// Rank of a window kind in spec S2 order: higher is more specific.
+/// Rank of a window kind order: higher is more specific.
 fn window_rank(kind: RuleKind) -> u8 {
     match kind {
         RuleKind::AppTitle => 3,
@@ -265,7 +265,7 @@ impl Matcher {
         })
     }
 
-    /// The topic rule for a window (spec S2): `app_title` > `domain` > `app` >
+    /// The topic rule for a window: `app_title` > `domain` > `app` >
     /// `workspace`, then longer pattern, newer `confirmed_at`, higher id. A non-fallback
     /// hit beats every fallback one. Rules without an active topic are skipped.
     #[must_use]
@@ -295,7 +295,7 @@ impl Matcher {
     }
 
     /// The Blocked or Hobby (`non_work`) rule hitting this window, lowest id: it masks
-    /// the foreground (spec S3).
+    /// the foreground.
     #[must_use]
     pub fn non_work_window(&self, s: &WindowSubject<'_>) -> Option<i64> {
         self.matching_window(s, true)
@@ -339,7 +339,7 @@ impl Matcher {
     }
 
     /// Whether rule `rule_id` is a Blocked or Hobby (`non_work`) rule: a redacted window
-    /// keeps only this id, so its mask is looked up by id (spec S3).
+    /// keeps only this id, so its mask is looked up by id.
     #[must_use]
     pub fn is_non_work(&self, rule_id: i64) -> bool {
         self.rules
@@ -347,7 +347,7 @@ impl Matcher {
             .any(|(r, _, _)| r.id == rule_id && r.non_work)
     }
 
-    /// Whether rule `rule_id` is a fallback rule (spec S2).
+    /// Whether rule `rule_id` is a fallback rule.
     #[must_use]
     pub fn is_fallback(&self, rule_id: i64) -> bool {
         self.rules

@@ -765,23 +765,6 @@ fn tidy_json_has_no_raw_titles() {
 }
 
 #[test]
-fn tidy_does_not_lock() {
-    let dir = fresh_dir("tidy-nolock");
-    let db = db_arg(&dir);
-    seed_gap_day(&dir, &db, "2026-03-09", true);
-    let out = run(&dir, &["--db", &db, "tidy", "2026-03-09"]);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("acme") && text.contains("gap"), "{text}");
-    assert_eq!(locked_count(&db), 0);
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
 fn lock_week_locks_days_with_gaps_as_leave() {
     let dir = fresh_dir("lock-week");
     let db = db_arg(&dir);

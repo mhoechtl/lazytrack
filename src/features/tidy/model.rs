@@ -64,14 +64,14 @@ pub struct TidyInput {
     pub day: Day,
     pub blocks: Vec<Block>,
     pub breaks: Vec<(Instant, Instant)>,
-    /// Detected idle spans (plan 03 `away_intervals`).
+    /// Detected idle spans (`away_intervals`).
     pub away: Vec<(Instant, Instant)>,
-    /// Agent-only rows per Claude session (plan 01 `agent::session_rows`).
+    /// Agent-only rows per Claude session (`agent::session_rows`).
     pub sessions: Vec<SessionRow>,
     pub branch_notes: Vec<(Instant, Instant, UserText)>,
     pub notes: Vec<Note>,
     pub names: Vec<(i64, UserText)>,
-    /// Tentative meetings `(start, end, topic)` (plan 05); empty before it lands.
+    /// Tentative meetings `(start, end, topic)`.
     pub guesses: Vec<(Instant, Instant, i64)>,
     pub round_minutes: u32,
     pub min_minutes: u32,

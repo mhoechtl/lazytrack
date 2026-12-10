@@ -154,7 +154,7 @@ pub fn intervals(events: &[TimerEvent], now: Instant) -> Vec<TimerInterval> {
 /// same bound that cuts a timer.
 pub const HINT_AWAY_END: SignedDuration = SignedDuration::from_mins(30);
 
-/// Context hint spans up to `now`, sorted by start (spec S5). A hint ends at the first
+/// Context hint spans up to `now`, sorted by start. A hint ends at the first
 /// of: another hint, a `HintEnd`, any timer `Start`, a break (start or recorded), the
 /// start of an away span of at least [`HINT_AWAY_END`], the next day cutoff. A stop
 /// does not end it, and nothing resumes it. Empty spans are dropped.

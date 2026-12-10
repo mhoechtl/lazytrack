@@ -6,10 +6,10 @@ use crate::core::time::{Day, Instant};
 pub type TopicKey = Option<i64>;
 
 /// Where an automatic foreground claim comes from. Ids are the source row (meeting,
-/// rule, hint). [`FgSource::rank`] is the one precedence table (spec S3).
+/// rule, hint). [`FgSource::rank`] is the one precedence table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FgSource {
-    /// Firm meeting with a resolved topic (plan 05).
+    /// Firm meeting with a resolved topic.
     Meeting(i64),
     /// Specific window or session rule (`fallback = false`).
     Rule(i64),
@@ -21,7 +21,7 @@ pub enum FgSource {
     Sandwich,
     /// Focus with nothing above it: claims on `TopicKey::None`.
     Unsorted,
-    /// Tentative meeting (plan 05): only slices with nothing else and no mask.
+    /// Tentative meeting: only slices with nothing else and no mask.
     TentativeMeeting(i64),
 }
 

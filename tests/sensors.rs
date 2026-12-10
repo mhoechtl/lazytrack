@@ -517,7 +517,7 @@ fn unlisted_sensor_dir_ignored() {
     assert_eq!(count(db.conn(), "SELECT count(*) FROM sensor_offsets"), 0);
 }
 
-// --- Task 10: compose wiring and the interfaces attribution reads ---
+// --- Compose wiring and the interfaces attribution reads ---
 
 use lazytrack::compose;
 use lazytrack::core::config::Config;

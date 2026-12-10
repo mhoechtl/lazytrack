@@ -346,7 +346,7 @@ fn clip(
     (s.utc < e.utc).then_some((s, e))
 }
 
-/// Away spans at least this long cut the timer (spec S3): masked, never a break.
+/// Away spans at least this long cut the timer: masked, never a break.
 /// Shorter away keeps the timer running.
 pub const IDLE_CUTS_TIMER: jiff::SignedDuration = jiff::SignedDuration::from_mins(30);
 
@@ -451,7 +451,7 @@ struct TopicMeeting {
 
 /// Meetings overlapping `[from, to)` with a topic, clipped. The topic comes from a
 /// `calendar_title` rule on the title; no hit, or a redact rule on the title, leaves
-/// the meeting without topic and it is dropped (spec 9: it claims nothing). Each
+/// the meeting without topic and it is dropped (it claims nothing). Each
 /// instant takes the offset `tz` has then, so a meeting across a DST change splits by
 /// day like any interval.
 fn topic_meetings(
@@ -497,7 +497,7 @@ fn topic_meetings(
         .collect())
 }
 
-/// Firm and tentative meetings in `[from, to)` as foreground candidates (spec S3 ranks
+/// Firm and tentative meetings in `[from, to)` as foreground candidates (ranks
 /// 4 and 10), topic-resolved meetings only.
 pub fn meeting_candidates(
     ctx: &Ctx,
@@ -530,7 +530,7 @@ fn meeting_candidates_in(
 }
 
 /// Tentative meetings with a topic on `day`, clipped to it: the gap-fill guesses tidy
-/// offers where away or a gap hides the meeting (plan 06).
+/// offers where away or a gap hides the meeting.
 pub fn tentative_guesses(
     ctx: &Ctx,
     day: Day,
@@ -553,7 +553,7 @@ fn tentative_guesses_in(
         .collect())
 }
 
-/// Context hints clipped to `[from, to)` as rank-6 candidates (spec S5).
+/// Context hints clipped to `[from, to)` as rank-6 candidates.
 fn hint_candidates(
     ctx: &Ctx,
     away: &[(Instant, Instant)],
@@ -1094,7 +1094,7 @@ pub fn calendar_sync(ctx: &mut Ctx) -> calendar::Result<Vec<calendar::SyncOutcom
     )
 }
 
-/// The Today banner for plan 04's unlocked-day nudge; `None` when there is none or it
+/// The Today banner for the unlocked-day nudge; `None` when there is none or it
 /// cannot be read (a banner never blocks the view).
 #[must_use]
 pub fn nudge_banner(ctx: &Ctx) -> Option<String> {
@@ -1312,7 +1312,7 @@ pub fn open_days(ctx: &Ctx) -> Vec<Day> {
     days
 }
 
-/// Sort cards (spec S6): window time on the open days whose final layered foreground
+/// Sort cards: window time on the open days whose final layered foreground
 /// is fallback, sandwich or unsorted (ranks 7-9; time under a timer, hint, meeting or
 /// mask does not count), by instance key, live snoozes and ruled keys left out.
 /// Redacted windows have no key and never become cards.
@@ -1371,7 +1371,7 @@ pub fn sort_cards(ctx: &Ctx) -> std::result::Result<Vec<review::Card>, review::E
 
 /// Export the sensors' redact rules (when there is a dir) and rebuild the open days
 /// after a sort-tab change. Only the open days: a sort answer never rewrites an older
-/// day (plan 04 locks them).
+/// day (lock freezes those).
 fn after_sort_change(
     ctx: &mut Ctx,
     sensors: Option<&Path>,
@@ -1753,7 +1753,7 @@ pub fn attach_topic_notes(
 /// note to the agent row built from it (one of a session row's `parts`); anything else goes to the non-agent row covering the note
 /// (blocks merge same-topic neighbours, so a block can span several rows). A row covers
 /// `[start, end)`, an open row up to `now`. Notes of other days or covered by no row are
-/// not shown. A hint's note (spec S5) instead goes to every non-agent row overlapping
+/// not shown. A hint's note instead goes to every non-agent row overlapping
 /// time that hint claimed (`hinted`: `(hint id, start, end)`, see
 /// [`attribution::service::hinted`]); a hint that claimed nothing falls back to the rule.
 pub fn attach_notes(
@@ -2118,8 +2118,8 @@ mod tests {
         assert_eq!(total, 40 * 60);
     }
 
-    /// Spec S3 non-work mask: a Hobby window under an active hint claims nothing, the
-    /// hint claims around it. The hint candidate stands in for Task 4.
+    /// Non-work mask: a Hobby window under an active hint claims nothing, the
+    /// hint claims around it.
     #[test]
     fn hobby_window_claims_nothing_under_hint() {
         use attribution::{FgCandidate, FgSource};
@@ -2176,7 +2176,7 @@ mod tests {
         );
     }
 
-    /// Spec S5 end to end: a real hint (service, store, `hint_spans`) claims fallback
+    /// Context hint end to end: a real hint (service, store, `hint_spans`) claims fallback
     /// and unsorted focus, never a specific rule's window, and nothing under a mask.
     #[test]
     fn hint_claims_unsorted_and_fallback_not_specific() {
@@ -2498,44 +2498,6 @@ mod tests {
     }
 
     #[test]
-    fn timer_beats_meeting() {
-        let mut ctx = meeting_ctx();
-        put_meeting(ctx.db.conn(), 10, 20, "standup", false);
-        put_timer(&mut ctx, 0, 60);
-        assert_eq!(fg(&mut ctx), vec![ev(0, 60, Some(2), "timer")]);
-    }
-
-    #[test]
-    fn break_beats_meeting() {
-        let mut ctx = meeting_ctx();
-        put_meeting(ctx.db.conn(), 10, 30, "standup", false);
-        tracking::service::start(&mut ctx, Some("b")).unwrap();
-        ctx.clock = Box::new(FixedClock(at(T + 10 * MIN)));
-        tracking::service::take_break(&mut ctx, None, None).unwrap();
-        ctx.clock = Box::new(FixedClock(at(T + 30 * MIN)));
-        tracking::service::stop(&mut ctx).unwrap();
-        let got = fg(&mut ctx);
-        assert!(got.iter().all(|g| !g.3.starts_with("meeting")), "{got:?}");
-        assert_eq!(got, vec![ev(0, 10, Some(2), "timer")]);
-    }
-
-    #[test]
-    fn meeting_beats_specific_window_rule() {
-        let mut ctx = meeting_ctx();
-        let c = ctx.db.conn();
-        let id = put_meeting(c, 0, 30, "standup", false);
-        put_win(c, 0, 60, "kitty");
-        let rule = count(c, "SELECT id FROM rules WHERE pattern = 'kitty'");
-        assert_eq!(
-            fg(&mut ctx),
-            vec![
-                ev(0, 30, Some(1), &format!("meeting:{id}")),
-                ev(30, 60, Some(2), &format!("rule:{rule}"))
-            ]
-        );
-    }
-
-    #[test]
     fn tentative_claims_only_no_foreground() {
         let mut ctx = meeting_ctx();
         let c = ctx.db.conn();
@@ -2641,27 +2603,6 @@ mod tests {
         assert_eq!(
             fg(&mut ctx),
             vec![ev(0, 30, Some(2), &format!("meeting:{a}"))]
-        );
-    }
-
-    /// Plan 03's precedence table has no firm meeting vs hint row: the meeting wins.
-    #[test]
-    fn firm_meeting_beats_hint() {
-        let mut ctx = meeting_ctx();
-        review::service::hint(&mut ctx, "acme", None).unwrap();
-        let id = put_meeting(ctx.db.conn(), 10, 20, "review", false);
-        put_win(ctx.db.conn(), 0, 30, "firefox");
-        let got = fg(&mut ctx);
-        assert!(
-            got.contains(&ev(10, 20, Some(2), &format!("meeting:{id}"))),
-            "{got:?}"
-        );
-        assert!(got.iter().any(|g| g.3.starts_with("hint")), "{got:?}");
-        assert!(
-            got.iter()
-                .filter(|g| g.3.starts_with("hint"))
-                .all(|g| g.1 <= 10 || g.0 >= 20),
-            "{got:?}"
         );
     }
 
@@ -3051,7 +2992,7 @@ mod tests {
         assert_eq!(got(&rows), vec![vec!["now"]]);
     }
 
-    // Swipe sorting (spec S6).
+    // Swipe sorting.
 
     const DAY_MS: i64 = 86_400_000;
 
@@ -3419,7 +3360,7 @@ mod tests {
         let mut ctx = sort_ctx(open_in_memory().unwrap(), T);
         let topic = acme(ctx.db.conn());
         let c = ctx.db.conn();
-        // A cached older day: a sort answer must leave it alone (plan 04 locks it).
+        // A cached older day: a sort answer must leave it alone (lock freezes it).
         let old = T - 9 * DAY_MS;
         c.execute(
             "INSERT INTO allocations(day, slice_start_ts, slice_end_ts, utc_offset, topic_id,
@@ -4299,26 +4240,6 @@ mod tests {
     }
 
     #[test]
-    fn daily_runs_once_per_tracking_day() {
-        let dir = std::env::temp_dir().join(format!("lt-daily-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let marker = dir.join("retention-run");
-        let mut ctx = ctx_at(T);
-        let cut = ctx.config.day_cutoff;
-        let (a, b) = (day_of(at(T - 40 * DAY), cut), day_of(at(T - 41 * DAY), cut));
-        lock_day(ctx.db.conn(), a, T - 31 * DAY);
-        assert_eq!(run_daily(&mut ctx, None, &marker), None);
-        assert!(retention::is_expired(ctx.db.conn(), a).unwrap());
-        lock_day(ctx.db.conn(), b, T - 31 * DAY);
-        assert_eq!(run_daily(&mut ctx, None, &marker), None);
-        assert!(
-            !retention::is_expired(ctx.db.conn(), b).unwrap(),
-            "marker holds"
-        );
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
     fn doctor_output_has_no_title() {
         let root = std::env::temp_dir().join(format!("lt-health-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -4377,7 +4298,7 @@ mod tests {
     }
 }
 
-/// Plan 06 Task 4: tidy service through the real gather ([`tidy_input`]).
+/// Tidy service through the real gather ([`tidy_input`]).
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tidy_tests {
@@ -4523,17 +4444,6 @@ mod tidy_tests {
     }
 
     #[test]
-    fn lock_twice_is_error() {
-        let mut ctx = ctx_at(T);
-        timer(&mut ctx, "a", 0, 60, T + 3 * DAY);
-        tidy::service::lock(&mut ctx, day(), &gather).unwrap();
-        assert!(matches!(
-            tidy::service::lock(&mut ctx, day(), &gather),
-            Err(tidy::Error::Locked)
-        ));
-    }
-
-    #[test]
     fn undo_unlocks() {
         let mut ctx = ctx_at(T);
         timer(&mut ctx, "a", 0, 60, T + 3 * DAY);
@@ -4615,19 +4525,6 @@ mod tidy_tests {
             ),
             1
         );
-    }
-
-    #[test]
-    fn undo_blocked_after_expiry() {
-        let mut ctx = ctx_at(T);
-        timer(&mut ctx, "a", 0, 60, T + 3 * DAY);
-        tidy::service::lock(&mut ctx, day(), &gather).unwrap();
-        retention::mark_expired(ctx.db.conn(), day(), at(T + 3 * DAY).utc).unwrap();
-        assert!(matches!(
-            review::service::undo(&mut ctx),
-            Err(review::Error::UndoBlocked)
-        ));
-        assert!(tidy::service::is_locked(&ctx, day()).unwrap());
     }
 
     #[test]

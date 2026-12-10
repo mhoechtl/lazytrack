@@ -47,7 +47,7 @@ pub struct Override {
     pub batch: i64,
 }
 
-/// One swipe answer for a sort card (spec S6).
+/// One swipe answer for a sort card.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Answer {
     /// A rule on `topic`; `fallback` ranks it below a context hint.
