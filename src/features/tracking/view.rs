@@ -707,6 +707,10 @@ fn row_key(state: &mut State, key: char) -> Effect {
         state.message = Some("no row selected".to_owned());
         return Effect::None;
     };
+    if row.auto.is_some() {
+        state.message = Some("auto-tracked time: not editable".to_owned());
+        return Effect::None;
+    }
     let start = row.start;
     let now = state.today.as_ref().map_or(row.start, |t| t.now);
     if row.agent {
@@ -838,14 +842,18 @@ fn timeline(t: &Today, width: u16) -> Vec<ListItem<'static>> {
         .iter()
         .map(|r| {
             let end = r.end.map_or_else(|| "now  ".to_owned(), hhmm);
-            let name = r
-                .what
-                .as_ref()
-                .map_or(if r.agent { "unsorted" } else { "break" }, |t| {
-                    t.name.as_str()
-                });
+            let name = r.what.as_ref().map_or(
+                if r.agent || r.auto.is_some() {
+                    "unsorted"
+                } else {
+                    "break"
+                },
+                |t| t.name.as_str(),
+            );
             let what = if r.agent {
                 format!("agent: {name}")
+            } else if let Some(n @ 1..) = r.auto {
+                format!("{name} +{n} short")
             } else {
                 name.to_owned()
             };
@@ -854,7 +862,7 @@ fn timeline(t: &Today, width: u16) -> Vec<ListItem<'static>> {
                 |s| format_elapsed(SignedDuration::from_secs(s)),
             );
             let dim = Style::default().add_modifier(Modifier::DIM);
-            let style = if r.what.is_none() || r.agent {
+            let style = if r.what.is_none() || r.agent || r.auto.is_some() {
                 dim
             } else {
                 Style::default()
@@ -1101,6 +1109,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn edit_keys_on_an_auto_row_do_nothing() {
+        let mut s = loaded(1, None, None);
+        if let Some(t) = s.today.as_mut() {
+            t.rows[0].auto = Some(0);
+        }
+        s.selected = Some(0);
+        for k in ['a', 'e', 'd', 'm', 'c'] {
+            assert_eq!(update(&mut s, key(KeyCode::Char(k))), Effect::None);
+            assert!(!s.is_typing(), "{k} opened an input");
+            assert!(s.message.is_some());
+        }
+    }
+
     fn key(c: KeyCode) -> Msg {
         Msg::Key(KeyEvent::new(c, KeyModifiers::NONE))
     }
@@ -1119,6 +1141,7 @@ mod tests {
                     seconds: None,
                     active_seconds: None,
                     parts: vec![],
+                    auto: None,
                 }
             })
             .collect();

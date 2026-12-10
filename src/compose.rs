@@ -985,6 +985,7 @@ mod tests {
             seconds: None,
             active_seconds: None,
             parts: Vec::new(),
+            auto: None,
         }];
         attach_topic_notes(&mut rows, &notes, day, at(T + 120 * MIN));
         assert_eq!(rows[0].notes, ["ABC-1", "42"]);
@@ -1302,6 +1303,7 @@ mod tests {
             seconds: None,
             active_seconds: None,
             parts: Vec::new(),
+            auto: None,
         }
     }
 

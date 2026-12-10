@@ -337,6 +337,7 @@ fn load_today(ctx: &Ctx) -> Result<service::Today, String> {
             seconds: None,
             active_seconds: None,
             parts: Vec::new(),
+            auto: None,
         })
         .collect();
     // One row per Claude session for agent-only time, next to the breaks it overlaps.
@@ -360,11 +361,13 @@ fn load_today(ctx: &Ctx) -> Result<service::Today, String> {
                 seconds: Some(r.seconds),
                 active_seconds: Some(r.active_seconds),
                 parts: r.parts,
+                auto: None,
             }),
     );
+    rows.extend(auto_rows(&blocks, &spans, &name));
     rows.sort_by_key(|r| (r.start.utc, r.agent));
     if running
-        && let Some(last) = rows.iter_mut().rev().find(|r| !r.agent)
+        && let Some(last) = rows.iter_mut().rev().find(|r| !r.agent && r.auto.is_none())
         && last.end.is_some_and(|e| e.utc == today.now.utc)
     {
         last.end = None;
@@ -376,6 +379,44 @@ fn load_today(ctx: &Ctx) -> Result<service::Today, String> {
     compose::attach_topic_notes(&mut rows, &branch, day, today.now);
     today.rows = rows;
     Ok(today)
+}
+
+/// Rows for foreground time that rules or a hint attributed outside every timer span
+/// (the timer owns overlap), folded by [`attribution::display_blocks`]. Labels are topic
+/// names or "unsorted", never window text. Display only: not editable (`auto`).
+fn auto_rows(
+    blocks: &[attribution::Block],
+    spans: &[review::Span],
+    name: &dyn Fn(Slot) -> Option<Topic>,
+) -> Vec<TodayRow> {
+    let outside: Vec<attribution::Block> = blocks
+        .iter()
+        .filter(|b| !b.agent_only)
+        .filter(|b| {
+            !spans.iter().any(|s| {
+                s.what != Slot::Break && s.start.utc < b.end.utc && b.start.utc < s.end.utc
+            })
+        })
+        .cloned()
+        .collect();
+    attribution::display_blocks(
+        &outside,
+        attribution::ABSORB_MAX_S,
+        attribution::MIN_BLOCK_S,
+    )
+    .into_iter()
+    .map(|d| TodayRow {
+        what: d.block.topic.and_then(|id| name(Slot::Topic(TopicId(id)))),
+        agent: false,
+        start: d.block.start,
+        end: Some(d.block.end),
+        notes: Vec::new(),
+        seconds: Some(d.block.share_seconds + d.absorbed_s),
+        active_seconds: None,
+        parts: Vec::new(),
+        auto: Some(if d.absorbed_s == 0 { d.short_count } else { 0 }),
+    })
+    .collect()
 }
 
 fn span_at(
@@ -639,5 +680,58 @@ mod tests {
         assert!(t.due(1_000 + 2 * every + 5));
         // A clock set back does not stall ingest for the size of the jump.
         assert!(t.due(0));
+    }
+
+    fn at(s: i64) -> crate::core::time::Instant {
+        crate::core::time::Instant {
+            utc: jiff::Timestamp::from_second(1_800_000_000 + s).unwrap(),
+            offset: jiff::tz::Offset::UTC,
+        }
+    }
+
+    fn blk(topic: i64, s: i64, e: i64) -> attribution::Block {
+        attribution::Block {
+            day: crate::core::time::day_of(at(s), crate::core::time::DEFAULT_DAY_CUTOFF),
+            start: at(s),
+            end: at(e),
+            topic: Some(topic),
+            share_seconds: e - s,
+            agent_only: false,
+        }
+    }
+
+    fn named(slot: Slot) -> Option<Topic> {
+        match slot {
+            Slot::Topic(id) => Some(Topic {
+                id,
+                name: format!("t{}", id.0),
+            }),
+            Slot::Break => None,
+        }
+    }
+
+    #[test]
+    fn auto_rows_absorb_a_short_interruption_into_one_row() {
+        let blocks = [blk(1, 0, 600), blk(2, 605, 645), blk(1, 650, 1200)];
+        let rows = auto_rows(&blocks, &[], &named);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].auto, Some(0));
+        assert_eq!(rows[0].seconds, Some(1190));
+        assert_eq!(rows[0].what.as_ref().map(|t| t.name.as_str()), Some("t1"));
+        // Totals come from the raw blocks, untouched.
+        assert_eq!(blocks.iter().map(|b| b.share_seconds).sum::<i64>(), 1190);
+    }
+
+    #[test]
+    fn auto_rows_skip_time_a_timer_span_owns() {
+        let span = review::Span {
+            what: Slot::Topic(TopicId(9)),
+            start: at(0),
+            end: at(700),
+        };
+        let blocks = [blk(1, 100, 400), blk(1, 800, 1200)];
+        let rows = auto_rows(&blocks, &[span], &named);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].start, at(800));
     }
 }

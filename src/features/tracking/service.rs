@@ -595,6 +595,10 @@ pub struct TodayRow {
     pub active_seconds: Option<i64>,
     /// Agent-only blocks a session row covers; `d` drops these. Empty otherwise.
     pub parts: Vec<(Instant, Instant)>,
+    /// Foreground time attributed from window rules or a hint, outside every timer span
+    /// (spec S4 display rows, not editable spans). `Some(n)`: `n` folded "+N short"
+    /// blocks when this is a remainder row, else `Some(0)`. `None` for span and agent rows.
+    pub auto: Option<u32>,
 }
 
 /// Everything the Today view shows, read in one go.
@@ -655,6 +659,7 @@ pub fn today(ctx: &Ctx) -> Result<Today, Error> {
             seconds: None,
             active_seconds: None,
             parts: Vec::new(),
+            auto: None,
         })
         .collect();
     Ok(Today {

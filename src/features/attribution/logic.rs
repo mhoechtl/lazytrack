@@ -1404,19 +1404,17 @@ mod tests {
                 .map(|r| r.block.share_seconds + r.absorbed_s)
                 .sum();
             assert_eq!(raw, shown);
-            let agent = |v: i64, f: bool| {
-                v + rows
-                    .iter()
-                    .filter(|r| r.block.agent_only == f)
-                    .map(|r| r.block.share_seconds)
-                    .sum::<i64>()
-            };
+            let agent: i64 = rows
+                .iter()
+                .filter(|r| r.block.agent_only)
+                .map(|r| r.block.share_seconds)
+                .sum();
             let raw_agent: i64 = b
                 .iter()
                 .filter(|x| x.agent_only)
                 .map(|x| x.share_seconds)
                 .sum();
-            assert_eq!(agent(0, true), raw_agent);
+            assert_eq!(agent, raw_agent);
             // Without absorbing or folding, rows are the blocks.
             let same = display_blocks(&b, 0, 0);
             assert_eq!(same.len(), b.len());
