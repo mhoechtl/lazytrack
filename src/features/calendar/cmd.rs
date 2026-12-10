@@ -1,5 +1,5 @@
-//! Printing for `lazytrack calendar`. Ids, counts, redacted addresses and status codes
-//! only: never a feed path or an event title.
+//! Printing for `lazytrack calendar`. Ids, counts, status codes and a feed's host (a
+//! file source shows as `file`) only: never a feed path, file name or event title.
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
 use super::model::{Added, Result, SyncOutcome, SyncStatus};
@@ -25,7 +25,8 @@ pub fn added(a: &Added) -> bool {
     false
 }
 
-/// `calendar list`: `id  kind  address  last sync  events  status`, tab separated.
+/// `calendar list`: `id  kind  host  last sync  events  status`, tab separated; the
+/// host column of a file source is just `file`.
 pub fn list(ctx: &Ctx) -> Result<()> {
     let offset = ctx.clock.now().offset;
     for s in service::list(ctx)? {

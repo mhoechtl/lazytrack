@@ -673,3 +673,77 @@ fn add_offline_url_saves_source_and_exits_nonzero() {
     assert!(listed.contains("offline"), "{listed}");
     assert!(!listed.contains(SECRET), "{listed}");
 }
+
+#[test]
+fn list_hides_file_path() {
+    let mut env = Env::new("list-file");
+    let path = env.root.join("private-name.ics");
+    write(&path, &two_days());
+    calendar::add(
+        &mut env.ctx,
+        path.to_str().unwrap(),
+        window(),
+        &open,
+        &TimeZone::UTC,
+        &keep,
+    )
+    .unwrap();
+    let listed = calendar::list(&env.ctx).unwrap();
+    assert_eq!(listed[0].url, "file");
+}
+
+#[test]
+fn add_canonicalizes_file_path() {
+    let mut env = Env::new("canon");
+    std::fs::create_dir_all(env.root.join("sub")).unwrap();
+    let path = env.root.join("cal.ics");
+    write(&path, &two_days());
+    let roundabout = env.root.join("sub").join("..").join("cal.ics");
+    let id = calendar::add(
+        &mut env.ctx,
+        roundabout.to_str().unwrap(),
+        window(),
+        &open,
+        &TimeZone::UTC,
+        &keep,
+    )
+    .unwrap()
+    .outcome
+    .source_id;
+    let src = calendar::source(env.ctx.db.conn(), id).unwrap().unwrap();
+    assert_eq!(
+        Path::new(src.url.expose()),
+        std::fs::canonicalize(&path).unwrap()
+    );
+}
+
+/// Events and validators are committed before the cache rename; a failed rename
+/// keeps the events but drops the validators, so the next fetch asks for the body.
+#[test]
+fn cache_rename_failure_keeps_events_clears_validators() {
+    let mut env = Env::new("rename-fail");
+    let srv = Server::start(two_days());
+    let id = calendar::add(
+        &mut env.ctx,
+        &srv.url(),
+        window(),
+        &open,
+        &TimeZone::UTC,
+        &keep,
+    )
+    .unwrap()
+    .outcome
+    .source_id;
+    // A non-empty directory where the cache file goes: the rename cannot replace it.
+    let cache = env.cache(id);
+    std::fs::remove_file(&cache).unwrap();
+    std::fs::create_dir_all(cache.join("block")).unwrap();
+    srv.set_body(feed(&[("a", "20261209T120000", "Standup A")]));
+    let out = env.sync(&open);
+    assert_eq!(out[0].status, SyncStatus::CacheError);
+    assert_eq!(env.titles(), ["Standup A"]);
+    let src = calendar::source(env.ctx.db.conn(), id).unwrap().unwrap();
+    assert_eq!(src.etag, None);
+    assert_eq!(src.last_modified, None);
+    assert_eq!(src.last_status.as_deref(), Some("cache_error"));
+}

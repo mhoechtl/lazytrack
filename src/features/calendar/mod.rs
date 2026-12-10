@@ -15,8 +15,10 @@ pub use model::{
     Added, Error, FetchState, Meeting, NewEvent, Result, SecretUrl, Source, SourceKind, SourceView,
     SyncOutcome, SyncStatus,
 };
-pub use service::{Redact, SYNC_EVERY, add, list, remove, spawn_sync_if_due, sync};
+pub use service::{
+    Redact, SYNC_EVERY, SYNC_LEASE, add, is_due, list, remove, spawn_sync_if_due, sync,
+};
 pub use store::{
-    delete_source, events_between, insert_source, replace_events, set_fetch_state, set_owner_email,
-    source, sources,
+    delete_source, events_between, insert_source, replace_events, scrub_titles, set_fetch_state,
+    set_owner_email, source, sources,
 };

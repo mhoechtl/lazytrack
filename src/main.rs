@@ -144,14 +144,11 @@ fn report_cmd(
     Ok(())
 }
 
-/// Calendar feeds sync in the background; the TUI starts its own sync so it can
-/// refresh when it ends, and `calendar` commands sync in the foreground. A CLI run
-/// does not wait: an unfinished sync is retried by the next run.
+/// The background calendar sync of the startup block (see
+/// [`Command::syncs_calendar_in_background`]). A CLI run does not wait for it; a sync
+/// cut short by the process exiting is retried once its lease runs out.
 fn calendar_in_background(ctx: &Ctx, command: Option<&Command>) {
-    if !matches!(
-        command,
-        None | Some(Command::Sort | Command::Calendar { .. })
-    ) {
+    if command.is_some_and(Command::syncs_calendar_in_background) {
         drop(rules::calendar_sync_if_due(ctx));
     }
 }

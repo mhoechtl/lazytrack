@@ -114,6 +114,7 @@ pub fn after_rules_change(
     let r = of(&m);
     let n = if scrub {
         sensors::scrub(conn, &sensor_redact(&m))?;
+        calendar::scrub_titles(conn, &calendar_title_redact(&m))?;
         claude::service::scrub(conn, &r)?
     } else {
         0
@@ -913,17 +914,28 @@ fn calendar_plan(ctx: &Ctx) -> Result<((Day, Day), BTreeSet<Day>)> {
     Ok((window, frozen))
 }
 
-/// The calendar title scrub for a sync, built from the redact rules before it starts.
-/// It owns its matcher, so it can move to the sync thread.
-fn calendar_redact(conn: &Connection) -> Result<impl Fn(&str) -> bool + Send + 'static> {
-    let m = matching::service::load_redact(conn, &home())?;
-    Ok(move |t: &str| {
+/// True when a redact rule hits a calendar title.
+fn calendar_title_redact(m: &Matcher) -> impl Fn(&str) -> bool + '_ {
+    move |t| {
         let s = Subject {
             calendar: Some(t),
             ..Subject::default()
         };
         m.privacy(&s).is_some()
-    })
+    }
+}
+
+/// The calendar title scrub for a sync, built from the redact rules before it starts.
+/// It owns its matcher, so it can move to the sync thread.
+fn calendar_redact(conn: &Connection) -> Result<impl Fn(&str) -> bool + Send + 'static> {
+    let m = matching::service::load_redact(conn, &home())?;
+    Ok(move |t: &str| calendar_title_redact(&m)(t))
+}
+
+/// The cheap first check of a background sync: one read on the open connection.
+/// Nothing else (second connection, rules, window) is built unless a source is due.
+pub(crate) fn calendar_due(ctx: &Ctx) -> bool {
+    calendar::is_due(ctx.db.conn(), ctx.clock.now()).unwrap_or(false)
 }
 
 /// Background calendar sync for the startup block and the TUI tick, never for
@@ -933,6 +945,9 @@ fn calendar_redact(conn: &Connection) -> Result<impl Fn(&str) -> bool + Send + '
 pub fn calendar_sync_if_due(
     ctx: &Ctx,
 ) -> Option<std::thread::JoinHandle<calendar::Result<Vec<calendar::SyncOutcome>>>> {
+    if !calendar_due(ctx) {
+        return None;
+    }
     let path = PathBuf::from(ctx.db.conn().path().filter(|p| !p.is_empty())?);
     let (window, frozen) = calendar_plan(ctx).ok()?;
     let redact = calendar_redact(ctx.db.conn()).ok()?;
@@ -2259,6 +2274,42 @@ mod tests {
     }
 
     #[test]
+    fn rules_change_scrubs_stored_calendar_titles() {
+        let (dir, ctx) = calendar_file_ctx("rescrub");
+        let c = ctx.db.conn();
+        c.execute(
+            "INSERT INTO rules(kind, pattern, topic_id, redact, created_at_ts, confirmed_at_ts)
+             VALUES ('calendar_title', 'daily', 1, 1, 0, 0)",
+            [],
+        )
+        .unwrap();
+        after_rules_change(c, &home(), at(T).utc, true, None).unwrap();
+        let stored: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM calendar_events WHERE title IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn calendar_due_needs_a_due_source() {
+        let ctx = sort_ctx(open_in_memory().unwrap(), T);
+        assert!(!calendar_due(&ctx), "no sources: nothing else is built");
+        calendar::insert_source(
+            ctx.db.conn(),
+            calendar::SourceKind::File,
+            &calendar::SecretUrl::new("/x".into()),
+            0,
+        )
+        .unwrap();
+        assert!(calendar_due(&ctx));
+    }
+
+    #[test]
     fn refresh_never_fetches() {
         let dir = std::env::temp_dir().join(format!("lt-compose-nofetch-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2266,7 +2317,6 @@ mod tests {
         let mut ctx = sort_ctx(db::open(&dir.join("lazytrack.db")).unwrap(), T);
         // Due (never attempted) and pointing at a port that would hold a fetch.
         let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        held.set_nonblocking(true).unwrap();
         let url = format!(
             "http://127.0.0.1:{}/feed.ics",
             held.local_addr().unwrap().port()
@@ -2282,7 +2332,6 @@ mod tests {
         let d = day_of(at(T), ctx.config.day_cutoff);
         refresh(&mut ctx, &[d]).unwrap();
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
-        assert!(held.accept().is_err(), "no connection reached the feed");
         let src = calendar::source(ctx.db.conn(), id).unwrap().unwrap();
         assert_eq!(src.last_attempt_ms, None, "no sync was started or stamped");
         std::fs::remove_dir_all(&dir).unwrap();

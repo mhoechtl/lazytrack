@@ -25,6 +25,12 @@ use crate::core::time::{Cutoff, Day, Instant, day_of, day_span_any_offset};
 /// How long after the last attempt a background sync is due.
 pub const SYNC_EVERY: jiff::SignedDuration = jiff::SignedDuration::from_mins(30);
 
+/// How long a started sync holds off other processes. The attempt is stamped as if
+/// made `SYNC_EVERY - SYNC_LEASE` ago, so a process that dies mid-sync (a CLI run
+/// does not wait for its sync) is retried after the lease; a finished sync stamps
+/// the real time.
+pub const SYNC_LEASE: jiff::SignedDuration = jiff::SignedDuration::from_mins(2);
+
 /// Most days one sync replaces; a guard against a malformed window.
 const MAX_WINDOW_DAYS: usize = 64;
 
@@ -62,7 +68,14 @@ pub fn add(
     tz: &TimeZone,
     redact: &Redact,
 ) -> Result<Added> {
-    let (kind, url, userinfo_stripped) = logic::normalize_url(input)?;
+    let (kind, mut url, userinfo_stripped) = logic::normalize_url(input)?;
+    if kind == SourceKind::File {
+        // A later sync may run from another directory.
+        url = std::fs::canonicalize(&url)?
+            .into_os_string()
+            .into_string()
+            .map_err(|_| Error::Url(logic::UrlError::Invalid))?;
+    }
     let now = ctx.clock.now();
     let cutoff = ctx.config.day_cutoff;
     let conn = ctx.db.conn_mut();
@@ -91,7 +104,11 @@ pub fn list(ctx: &Ctx) -> Result<Vec<SourceView>> {
             Ok(SourceView {
                 id: s.id,
                 kind: s.kind,
-                url: logic::redact_url(s.url.expose()),
+                // A file name can be text the user chose: show the kind only.
+                url: match s.kind {
+                    SourceKind::File => "file".to_owned(),
+                    SourceKind::Url => logic::redact_url(s.url.expose()),
+                },
                 last_ok_ms: s.last_ok_ms,
                 last_status: s.last_status,
                 events: store::count_events(conn, s.id)?,
@@ -175,6 +192,8 @@ pub fn spawn_sync_if_due(
         return None;
     }
     let guard = SyncGuard;
+    // A database that does not open here would not open in the thread either; the
+    // next tick or run tries again.
     let mut db = crate::core::db::open(&db_path).ok()?;
     if !stamp_if_due(db.conn_mut(), now).ok()? {
         return None;
@@ -198,22 +217,32 @@ pub fn spawn_sync_if_due(
 
 /// Stamps `last_attempt_ms` on every source when any is due. True when due. The
 /// check and the stamp run under one write lock (`BEGIN IMMEDIATE`), so of two
-/// processes only one sees the sources due.
-fn stamp_if_due(conn: &mut Connection, now: Instant) -> Result<bool> {
+/// processes only one sees the sources due. The stamp is a [`SYNC_LEASE`].
+pub(crate) fn stamp_if_due(conn: &mut Connection, now: Instant) -> Result<bool> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let now_ms = now.utc.as_millisecond();
-    let every = i64::try_from(SYNC_EVERY.as_millis()).unwrap_or(i64::MAX);
+    let every = every_ms();
+    let lease = i64::try_from(SYNC_LEASE.as_millis()).unwrap_or(0);
     let sources = store::sources(&tx)?;
     let due = sources
         .iter()
         .any(|s| s.last_attempt_ms.is_none_or(|t| now_ms - t >= every));
     if due {
         for s in &sources {
-            store::set_last_attempt(&tx, s.id, now_ms)?;
+            store::set_last_attempt(&tx, s.id, now_ms - every + lease)?;
         }
     }
     tx.commit()?;
     Ok(due)
+}
+
+fn every_ms() -> i64 {
+    i64::try_from(SYNC_EVERY.as_millis()).unwrap_or(i64::MAX)
+}
+
+/// Whether some source is due for a background sync. One read, nothing else built.
+pub fn is_due(conn: &Connection, now: Instant) -> Result<bool> {
+    Ok(store::any_due(conn, now.utc.as_millisecond(), every_ms())?)
 }
 
 /// Days in `window` (both ends included) that are not frozen.
@@ -247,6 +276,9 @@ fn sync_one(
     cutoff: Cutoff,
 ) -> Result<SyncOutcome> {
     let now_ms = now.utc.as_millisecond();
+    let tmp = dir.map(|d| d.join(format!("{}.tmp", src.id)));
+    let _cleanup = fetch::TempFiles(tmp.iter().cloned().collect());
+    let tmp = tmp.unwrap_or_default();
     let mut state = FetchState {
         etag: src.etag.clone(),
         last_modified: src.last_modified.clone(),
@@ -267,7 +299,7 @@ fn sync_one(
             SyncStatus::Fetched,
         ),
         (SourceKind::Url, None) => (SyncStatus::CacheError, None),
-        (SourceKind::Url, Some(dir)) => sync_url(dir, src, &mut state, &parse),
+        (SourceKind::Url, Some(dir)) => sync_url(dir, src, &tmp, &mut state, &parse),
     };
     if status == SyncStatus::Offline && src.kind == SourceKind::Url {
         // No cache to revalidate: the next fetch must ask for the full body.
@@ -287,6 +319,20 @@ fn sync_one(
     }
     store::set_fetch_state(&tx, src.id, &state)?;
     tx.commit()?;
+    // The cache moves only after the events and validators are committed. A failed
+    // rename keeps the events but drops the validators: they describe a body the
+    // cache does not hold, so the next fetch must ask for the whole feed.
+    let mut status = status;
+    // A parsed new body is the only thing `sync_url` leaves at `tmp`.
+    if let (Some(dir), true) = (dir, tmp.is_file())
+        && std::fs::rename(&tmp, fetch::cache_path(dir, src.id)).is_err()
+    {
+        status = SyncStatus::CacheError;
+        state.etag = None;
+        state.last_modified = None;
+        state.last_status = Some(status.code().to_owned());
+        store::set_fetch_state(conn, src.id, &state)?;
+    }
     Ok(SyncOutcome {
         source_id: src.id,
         events: stored,
@@ -294,44 +340,55 @@ fn sync_one(
     })
 }
 
-/// Fetches a URL source into its cache dir. A new body replaces the cache (and its
-/// validators go into `state`) only once it parsed; otherwise the old cache and
-/// validators stay. Without a cache file no validators are sent.
+/// Fetches a URL source into `tmp`. A new body is left at `tmp` (and its validators
+/// go into `state`) only once it parsed; the caller renames it into the cache after
+/// the commit. Otherwise `tmp` is removed and the old cache and validators stay.
+/// Without a cache file no validators are sent.
 fn sync_url(
     dir: &Path,
     src: &Source,
+    tmp: &Path,
     state: &mut FetchState,
     parse: &dyn Fn(Option<String>, SyncStatus) -> Outcome,
 ) -> Outcome {
     let cache = fetch::cache_path(dir, src.id);
-    let tmp = dir.join(format!("{}.tmp", src.id));
-    let _cleanup = fetch::TempFiles(vec![tmp.clone()]);
     let mut req = src.clone();
     if !cache.is_file() {
         req.etag = None;
         req.last_modified = None;
     }
-    match fetch::fetch(&req, &tmp) {
+    let out = fetch_into(&req, &cache, tmp, state, parse);
+    if out.1.is_none() || out.0 != SyncStatus::Fetched {
+        drop(std::fs::remove_file(tmp));
+    }
+    out
+}
+
+fn fetch_into(
+    req: &Source,
+    cache: &Path,
+    tmp: &Path,
+    state: &mut FetchState,
+    parse: &dyn Fn(Option<String>, SyncStatus) -> Outcome,
+) -> Outcome {
+    match fetch::fetch(req, tmp) {
         FetchResult::Fresh {
             etag,
             last_modified,
         } => {
-            let Some(text) = read_bounded(&tmp) else {
+            let Some(text) = read_bounded(tmp) else {
                 return (SyncStatus::ParseError, None);
             };
             let read = parse(Some(text), SyncStatus::Fetched);
             if read.1.is_none() {
                 return read;
             }
-            if std::fs::rename(&tmp, &cache).is_err() {
-                return (SyncStatus::CacheError, None);
-            }
             state.etag = etag;
             state.last_modified = last_modified;
             read
         }
-        FetchResult::NotModified => parse(read_bounded(&cache), SyncStatus::NotModified),
-        FetchResult::Failed => parse(read_bounded(&cache), SyncStatus::Cached),
+        FetchResult::NotModified => parse(read_bounded(cache), SyncStatus::NotModified),
+        FetchResult::Failed => parse(read_bounded(cache), SyncStatus::Cached),
     }
 }
 
@@ -385,4 +442,43 @@ fn events_of(
         })
         .collect();
     Some((events, owner))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    fn at(ms: i64) -> Instant {
+        Instant {
+            utc: jiff::Timestamp::from_millisecond(ms).unwrap(),
+            offset: jiff::tz::Offset::UTC,
+        }
+    }
+
+    #[test]
+    fn stamp_writes_a_short_lease() {
+        let mut db = crate::core::db::open_in_memory().unwrap();
+        let c = db.conn_mut();
+        let id = store::insert_source(
+            c,
+            SourceKind::Url,
+            &SecretUrl::new("https://example.invalid/x".into()),
+            0,
+        )
+        .unwrap();
+        let every = i64::try_from(SYNC_EVERY.as_millis()).unwrap();
+        let lease = i64::try_from(SYNC_LEASE.as_millis()).unwrap();
+        assert!(lease < every);
+        let t0 = 10 * every;
+        assert!(is_due(c, at(t0)).unwrap());
+        assert!(stamp_if_due(c, at(t0)).unwrap());
+        let src = store::source(c, id).unwrap().unwrap();
+        assert_eq!(src.last_attempt_ms, Some(t0 - every + lease));
+        // A process that died mid-sync is retried once the lease ran out.
+        assert!(!is_due(c, at(t0 + lease - 1)).unwrap());
+        assert!(!stamp_if_due(c, at(t0 + lease - 1)).unwrap());
+        assert!(is_due(c, at(t0 + lease)).unwrap());
+        assert!(stamp_if_due(c, at(t0 + lease)).unwrap());
+    }
 }

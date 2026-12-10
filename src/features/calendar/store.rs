@@ -161,6 +161,36 @@ pub fn replace_events(
     Ok(())
 }
 
+/// Whether some source's last attempt is unset or at least `every_ms` before `now_ms`.
+pub fn any_due(conn: &Connection, now_ms: i64, every_ms: i64) -> crate::core::error::Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM calendar_sources \
+         WHERE last_attempt_ms IS NULL OR ?1 - last_attempt_ms >= ?2)",
+        [now_ms, every_ms],
+        |r| r.get(0),
+    )?)
+}
+
+/// Sets to NULL every stored title `redact` hits. Returns how many.
+pub fn scrub_titles(
+    conn: &Connection,
+    redact: &dyn Fn(&str) -> bool,
+) -> crate::core::error::Result<usize> {
+    let mut st = conn.prepare("SELECT id, title FROM calendar_events WHERE title IS NOT NULL")?;
+    let hit: Vec<i64> = st
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .filter(|(_, t)| redact(t))
+        .map(|(id, _)| id)
+        .collect();
+    let mut up = conn.prepare("UPDATE calendar_events SET title = NULL WHERE id = ?1")?;
+    for id in &hit {
+        up.execute([id])?;
+    }
+    Ok(hit.len())
+}
+
 /// Events of every source overlapping `[from_ms, to_ms)`, earliest start first, then id.
 pub fn events_between(
     conn: &Connection,
