@@ -10,7 +10,8 @@ use lazytrack::core::ctx::Ctx;
 use lazytrack::core::db;
 use lazytrack::core::time::{SystemClock, day_of};
 use lazytrack::features::{
-    calendar, claude, health, matching, report, review, setup, spool, tidy, tracking, update,
+    calendar, claude, health, matching, report, retention, review, setup, spool, tidy, tracking,
+    update,
 };
 
 fn main() -> std::process::ExitCode {
@@ -257,6 +258,9 @@ fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             matching::cmd::edit(&mut ctx, &|conn, scrub| {
                 rules::after_rules_change(conn, &home, now, scrub, dirs.sensors.as_deref())
             })?;
+            // A new redact rule scrubbed text; move it out of the `-wal` file too. A
+            // busy WAL is left to SQLite's own checkpoint.
+            drop(retention::checkpoint(ctx.db.conn()));
         }
         Command::Calendar { command } => return calendar_cmd(&mut ctx, command),
         Command::Topic {
