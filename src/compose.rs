@@ -524,16 +524,22 @@ pub fn tentative_guesses(
     ctx: &Ctx,
     day: Day,
 ) -> Result<Vec<(Instant, Instant, tracking::TopicId)>> {
+    tentative_guesses_in(ctx, day, &jiff::tz::TimeZone::system())
+}
+
+fn tentative_guesses_in(
+    ctx: &Ctx,
+    day: Day,
+    tz: &jiff::tz::TimeZone,
+) -> Result<Vec<(Instant, Instant, tracking::TopicId)>> {
     let Some((from, to)) = day_window(ctx, &[day])? else {
         return Ok(Vec::new());
     };
-    Ok(
-        topic_meetings(ctx, from, to, &jiff::tz::TimeZone::system())?
-            .into_iter()
-            .filter(|t| t.tentative)
-            .map(|t| (t.start, t.end, tracking::TopicId(t.topic)))
-            .collect(),
-    )
+    Ok(topic_meetings(ctx, from, to, tz)?
+        .into_iter()
+        .filter(|t| t.tentative)
+        .map(|t| (t.start, t.end, tracking::TopicId(t.topic)))
+        .collect())
 }
 
 /// Context hints clipped to `[from, to)` as rank-6 candidates (spec S5).
@@ -2163,7 +2169,12 @@ mod tests {
         put_win(c, 0, 60, "firefox");
         assert_eq!(fg(&mut ctx), vec![ev(0, 60, None, "focus")]);
         assert_eq!(
-            tentative_guesses(&ctx, day_of(at(T), ctx.config.day_cutoff)).unwrap(),
+            tentative_guesses_in(
+                &ctx,
+                day_of(at(T), ctx.config.day_cutoff),
+                &jiff::tz::TimeZone::UTC
+            )
+            .unwrap(),
             vec![]
         );
     }
@@ -2209,13 +2220,102 @@ mod tests {
         put_meeting(c, 0, 30, "standup", true);
         put_meeting(c, 30, 60, "review", false);
         put_meeting(c, 60, 90, "lunch", true);
-        let got: Vec<(i64, i64, i64)> =
-            tentative_guesses(&ctx, day_of(at(T), ctx.config.day_cutoff))
-                .unwrap()
-                .iter()
-                .map(|(s, e, t)| (s.utc.as_millisecond(), e.utc.as_millisecond(), t.0))
-                .collect();
+        let got: Vec<(i64, i64, i64)> = tentative_guesses_in(
+            &ctx,
+            day_of(at(T), ctx.config.day_cutoff),
+            &jiff::tz::TimeZone::UTC,
+        )
+        .unwrap()
+        .iter()
+        .map(|(s, e, t)| (s.utc.as_millisecond(), e.utc.as_millisecond(), t.0))
+        .collect();
         assert_eq!(got, vec![(T, T + 30 * MIN, 1)]);
+    }
+
+    #[test]
+    fn same_start_meetings_lower_event_id_wins() {
+        let mut ctx = meeting_ctx();
+        let c = ctx.db.conn();
+        let a = put_meeting(c, 0, 30, "review", false);
+        c.execute(
+            "INSERT INTO calendar_events(source_id, uid, start_ms, end_ms, title, tentative, day)
+             VALUES (1, 'tie', ?1, ?2, 'standup', 0, '2026-03-10')",
+            (T, T + 30 * MIN),
+        )
+        .unwrap();
+        assert!(c.last_insert_rowid() > a);
+        assert_eq!(
+            fg(&mut ctx),
+            vec![ev(0, 30, Some(2), &format!("meeting:{a}"))]
+        );
+    }
+
+    /// Plan 03's precedence table has no firm meeting vs hint row: the meeting wins.
+    #[test]
+    fn firm_meeting_beats_hint() {
+        let mut ctx = meeting_ctx();
+        review::service::hint(&mut ctx, "acme", None).unwrap();
+        let id = put_meeting(ctx.db.conn(), 10, 20, "review", false);
+        put_win(ctx.db.conn(), 0, 30, "firefox");
+        let got = fg(&mut ctx);
+        assert!(
+            got.contains(&ev(10, 20, Some(2), &format!("meeting:{id}"))),
+            "{got:?}"
+        );
+        assert!(got.iter().any(|g| g.3.starts_with("hint")), "{got:?}");
+        assert!(
+            got.iter()
+                .filter(|g| g.3.starts_with("hint"))
+                .all(|g| g.1 <= 10 || g.0 >= 20),
+            "{got:?}"
+        );
+    }
+
+    /// The exact day boundary of [`meeting_across_dst_splits_by_day`]: the cutoff
+    /// 04:00 CET is 03:00Z, so Oct 24 gets 2.5 h and Oct 25 0.5 h.
+    #[test]
+    #[ignore = "pre-existing: attribution::cutoffs_inside uses start offset at DST (see report)"]
+    fn meeting_across_dst_splits_at_local_cutoff() {
+        let ctx = meeting_ctx();
+        let ms = |s: &str| s.parse::<jiff::Timestamp>().unwrap().as_millisecond();
+        let (s, e) = (ms("2026-10-25T00:30:00Z"), ms("2026-10-25T03:30:00Z"));
+        ctx.db
+            .conn()
+            .execute(
+                "INSERT INTO calendar_events(source_id, uid, start_ms, end_ms, title, tentative, day)
+                 VALUES (1, 'dst', ?1, ?2, 'standup', 0, '2026-10-24')",
+                (s, e),
+            )
+            .unwrap();
+        let tz = jiff::tz::TimeZone::get("Europe/Vienna").unwrap();
+        let (from, to) = (
+            jiff::Timestamp::from_millisecond(s - 60 * MIN).unwrap(),
+            jiff::Timestamp::from_millisecond(e + 60 * MIN).unwrap(),
+        );
+        let c = meeting_candidates_in(&ctx, from, to, &tz).unwrap()[0];
+        let fg = [attribution::Interval {
+            start: c.start,
+            end: c.end,
+            topic: c.topic,
+            evidence: attribution::FgEvidence::Auto(c.source),
+        }];
+        let w = attribution::Weights {
+            foreground: 1,
+            background: 1,
+        };
+        let allocs = attribution::logic::allocate(&fg, &[], &[], &[], w, ctx.config.day_cutoff);
+        let got: Vec<(jiff::civil::Date, i64, i64)> = allocs
+            .iter()
+            .map(|a| (a.day.0, a.share_seconds, a.slice_end.utc.as_millisecond()))
+            .collect();
+        let cut = ms("2026-10-25T03:00:00Z");
+        assert_eq!(
+            got,
+            vec![
+                (jiff::civil::date(2026, 10, 24), 9000, cut),
+                (jiff::civil::date(2026, 10, 25), 1800, e)
+            ]
+        );
     }
 
     /// Review Focus 4: a meeting across the October DST change and the day cutoff in
