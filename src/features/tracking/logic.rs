@@ -150,12 +150,13 @@ pub fn intervals(events: &[TimerEvent], now: Instant) -> Vec<TimerInterval> {
     out
 }
 
-/// Away longer than this ends an open hint at the away start (decision: 30 min).
+/// Away at least this long ends an open hint at the away start (decision: 30 min), the
+/// same bound that cuts a timer.
 pub const HINT_AWAY_END: SignedDuration = SignedDuration::from_mins(30);
 
 /// Context hint spans up to `now`, sorted by start (spec S5). A hint ends at the first
 /// of: another hint, a `HintEnd`, any timer `Start`, a break (start or recorded), the
-/// start of an away span longer than [`HINT_AWAY_END`], the next day cutoff. A stop
+/// start of an away span of at least [`HINT_AWAY_END`], the next day cutoff. A stop
 /// does not end it, and nothing resumes it. Empty spans are dropped.
 #[must_use]
 pub fn hint_spans(
@@ -198,7 +199,7 @@ pub fn hint_spans(
                 h.end = c;
             }
             if let Some(&(a, _)) = away.iter().find(|&&(a, b)| {
-                a.utc.duration_until(b.utc) > HINT_AWAY_END
+                a.utc.duration_until(b.utc) >= HINT_AWAY_END
                     && a.utc < h.end.utc
                     && b.utc > h.start.utc
             }) {
@@ -583,6 +584,9 @@ mod tests {
         assert_eq!(spans(&evs, &short, D + 60 * M), vec![(1, D, D + 60 * M)]);
         let long = [(D + 10 * M, D + 41 * M)];
         assert_eq!(spans(&evs, &long, D + 60 * M), vec![(1, D, D + 10 * M)]);
+        // Exactly 30 min ends it, as it cuts a timer.
+        let exact = [(D + 10 * M, D + 40 * M)];
+        assert_eq!(spans(&evs, &exact, D + 60 * M), vec![(1, D, D + 10 * M)]);
     }
 
     #[test]
