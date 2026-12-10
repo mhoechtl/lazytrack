@@ -29,6 +29,8 @@ pub struct State {
     pub selected: usize,
     /// The topic picker over a gap row; Enter with an empty filter takes the guess.
     pub picking: Option<TextInput>,
+    /// Highlighted row of the picker ([`picker_rows`]); back to the best match on edit.
+    pub pick_row: usize,
     pub message: Option<String>,
     /// Topic names for the picker, set by the app.
     pub topics: Vec<String>,
@@ -69,6 +71,7 @@ impl State {
             day,
             selected: 0,
             picking: None,
+            pick_row: 0,
             message: None,
             topics: Vec::new(),
             guesses: Vec::new(),
@@ -117,6 +120,7 @@ fn on_key(state: &mut State, key: KeyEvent) -> Effect {
         KeyCode::Char('u') => Effect::Undo,
         KeyCode::Char('t') if state.is_gap(i) => {
             state.picking = Some(TextInput::default());
+            state.pick_row = 0;
             Effect::None
         }
         KeyCode::Char('b') if state.is_gap(i) => Effect::FillGap {
@@ -163,7 +167,9 @@ fn on_picker(state: &mut State, key: KeyEvent) -> Effect {
             let name = if typed.is_empty() {
                 state.guesses.get(state.selected).cloned().flatten()
             } else {
-                Some(best_match(&state.topics, typed).unwrap_or(typed).to_owned())
+                picker_rows(&state.topics, typed)
+                    .get(state.pick_row)
+                    .map(|r| r.name().to_owned())
             };
             if let Some(name) = name {
                 Effect::FillGap {
@@ -176,12 +182,80 @@ fn on_picker(state: &mut State, key: KeyEvent) -> Effect {
                 Effect::None
             }
         }
+        KeyCode::Up | KeyCode::Down => {
+            let n = picker_rows(&state.topics, &input.text).len();
+            state.pick_row = match key.code {
+                // Up from the best match wraps to the last row: the new name, if offered.
+                KeyCode::Up if state.pick_row == 0 => n.saturating_sub(1),
+                KeyCode::Up => state.pick_row - 1,
+                _ => (state.pick_row + 1).min(n.saturating_sub(1)),
+            };
+            state.picking = Some(input);
+            Effect::None
+        }
         _ => {
-            input.key(key);
+            if input.key(key) {
+                state.pick_row = 0;
+            }
             state.picking = Some(input);
             Effect::None
         }
     }
+}
+
+/// One row of the gap topic picker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PickRow<'a> {
+    Topic(&'a str),
+    /// The typed name as a new topic; offered when no topic matches it exactly.
+    New(&'a str),
+}
+
+impl PickRow<'_> {
+    fn name(&self) -> &str {
+        match self {
+            Self::Topic(n) | Self::New(n) => n,
+        }
+    }
+}
+
+/// The picker's rows as one line: the highlighted one in brackets, a new name as
+/// `+ create <name>`. Shows at most five topics, plus the new name, which Up reaches.
+fn pick_hint(topics: &[String], typed: &str, highlighted: usize) -> String {
+    let rows = picker_rows(topics, typed);
+    let last = rows.len().saturating_sub(1);
+    rows.iter()
+        .enumerate()
+        .filter(|(i, r)| *i < 5 || (*i == last && matches!(r, PickRow::New(_))))
+        .map(|(i, r)| {
+            let label = match r {
+                PickRow::Topic(n) => (*n).to_owned(),
+                PickRow::New(n) => format!("+ create {n}"),
+            };
+            if i == highlighted {
+                format!("[{label}]")
+            } else {
+                label
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+/// The picker's rows for `typed`: matching topics, best first, then the typed name as a
+/// new topic unless one matches it exactly. Same shape as the Today picker.
+fn picker_rows<'a>(topics: &'a [String], typed: &'a str) -> Vec<PickRow<'a>> {
+    let typed = typed.trim();
+    let mut rows: Vec<PickRow<'a>> = matches(topics, typed)
+        .into_iter()
+        .map(PickRow::Topic)
+        .collect();
+    let q = crate::core::fold_name(typed);
+    let exact = topics.iter().any(|t| crate::core::fold_name(t) == q);
+    if !typed.is_empty() && !exact {
+        rows.push(PickRow::New(typed));
+    }
+    rows
 }
 
 /// Topics matching `typed`: exact first, then prefix, then substring (case folded).
@@ -205,10 +279,6 @@ fn matches<'a>(topics: &'a [String], typed: &str) -> Vec<&'a str> {
         .collect();
     ranked.sort_by_key(|r| r.0);
     ranked.into_iter().map(|r| r.1).collect()
-}
-
-fn best_match<'a>(topics: &'a [String], typed: &str) -> Option<&'a str> {
-    matches(topics, typed).into_iter().next()
 }
 
 /// The status line after a lock. Today says once that data may still arrive; no prompt.
@@ -341,12 +411,14 @@ pub fn draw(state: &State, frame: &mut Frame, area: Rect) {
     sum_lines.extend(totals(state));
     frame.render_widget(Paragraph::new(sum_lines), sum);
     let foot_lines = if let Some(input) = &state.picking {
-        let hits = matches(&state.topics, &input.text).into_iter().take(5);
         let guess = state.guesses.get(state.selected).cloned().flatten();
-        let hint = if input.text.is_empty() {
+        let hint = if input.text.trim().is_empty() {
             guess.map_or_else(String::new, |g| format!("  Enter = {g}"))
         } else {
-            format!("  {}", hits.collect::<Vec<_>>().join(" · "))
+            format!(
+                "  {}",
+                pick_hint(&state.topics, &input.text, state.pick_row)
+            )
         };
         vec![
             Line::raw(format!("topic: {}{hint}", input.text)),
@@ -485,6 +557,59 @@ mod tests {
                 with: GapFill::Topic("Beta".to_owned())
             }
         );
+    }
+
+    fn fill(s: &mut State, keys: &[KeyCode]) -> Effect {
+        update(s, key(KeyCode::Char('t')));
+        for &k in keys {
+            update(s, key(k));
+        }
+        update(s, key(KeyCode::Enter))
+    }
+
+    fn filled(name: &str) -> Effect {
+        Effect::FillGap {
+            row: 1,
+            with: GapFill::Topic(name.to_owned()),
+        }
+    }
+
+    #[test]
+    fn typed_name_inside_another_topic_can_be_created() {
+        let mut s = state();
+        s.topics = vec!["devops".to_owned(), "acme-dev".to_owned()];
+        s.selected = 1;
+        // The picker lists the matches, then the typed name as a new topic.
+        assert_eq!(
+            picker_rows(&s.topics, "dev"),
+            vec![
+                PickRow::Topic("devops"),
+                PickRow::Topic("acme-dev"),
+                PickRow::New("dev")
+            ]
+        );
+        let chars = |t: &str| t.chars().map(KeyCode::Char).collect::<Vec<_>>();
+        let with = |t: &str, more: &[KeyCode]| [chars(t), more.to_vec()].concat();
+        let (up, down) = (KeyCode::Up, KeyCode::Down);
+        // Enter takes the highlighted row: the best match first, the new name after Up.
+        assert_eq!(fill(&mut s, &chars("dev")), filled("devops"));
+        assert_eq!(fill(&mut s, &with("dev", &[up])), filled("dev"));
+        assert_eq!(fill(&mut s, &with("dev", &[down, down])), filled("dev"));
+        assert_eq!(fill(&mut s, &with("dev", &[down])), filled("acme-dev"));
+        // Editing the text resets the highlight to the best match.
+        let edited = [with("de", &[up]), chars("v")].concat();
+        assert_eq!(fill(&mut s, &edited), filled("devops"));
+        assert_eq!(
+            pick_hint(&s.topics, "dev", 2),
+            "devops · acme-dev · [+ create dev]"
+        );
+        // An exact match (case folded) offers no "create" row.
+        assert_eq!(
+            picker_rows(&s.topics, "DEVOPS"),
+            vec![PickRow::Topic("devops")]
+        );
+        // No match at all: the typed name is the only row.
+        assert_eq!(fill(&mut s, &chars("zq")), filled("zq"));
     }
 
     #[test]
