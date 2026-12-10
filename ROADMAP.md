@@ -26,6 +26,8 @@ Your day fills itself in from the windows you use, without starting a timer.
 - **Window watcher.** A background service records which window has focus and for how long. Windows you mark private are redacted before anything is written to disk.
 - **Away detection.** Idle, screen lock and suspend become breaks on their own. A video playing with no input still counts as away, and a night with the laptop asleep is not booked to the last window.
 - **Window rules.** Focused time is sorted into topics by app, web app, window title or workspace. A short check of chat or mail between two stretches of the same work stays with that work.
+- **Sort by swipe.** Unmatched apps and web apps come up as cards: one key says Work, Hobby or Blocked, and the answer becomes a rule. Blocked is redacted at once; nothing opens the sorter by itself, and Today shows a one-line banner when cards wait.
+- **Context hint.** `lazytrack hint <topic>` (or `h`) names what you are doing for time no rule matches. It ends on its own and never beats a rule or the timer.
 - **Inbox.** Whatever lazytrack could not sort is one list, biggest first, cleared with one key per item. Each answer can become a rule, so the list shrinks day by day. Skipped days resolve to the best guess instead of piling up.
 
 Done when a day with no manual input is mostly sorted and the leftovers take under a minute.

@@ -182,7 +182,8 @@ One line in the shell rc, added by `lazytrack setup`: on each prompt, append `{t
 4. Results are stored as `allocations(slice_start, slice_end, topic_id, share, agent_only, evidence)`. Blocks and entries are built from allocations.
 
 Implementation choices (code: [`src/features/attribution/logic.rs`](src/features/attribution/logic.rs), inputs gathered in [`src/compose.rs`](src/compose.rs)):
-- **Unsorted.** A turn whose session has no topic claims as unsorted; it is never dropped or given a made-up topic.
+- **Unsorted.** A turn whose session has no topic claims as unsorted, and so does focus no rule matched; neither is dropped or given a made-up topic.
+- **Away.** Detected away time takes the foreground away; see Masks in section 7.
 - **Overrides last.** Per slice, oldest first: a topic override gives the whole slice to that topic and drops agent time; a timer override (`start --at`, insert) sets the foreground topic and keeps agent time; delete empties it; a break override removes only the foreground, so agent time becomes agent-only; `drop_agent` (the `d` key on an agent-only row) removes only agent time. Leftover seconds go to the foreground topic.
 - **Claims per turn, shown per session.** Attribution claims per turn; the Today view groups a session's agent-only blocks into one row ([`session_rows`](src/features/agent/logic.rs)), and `d` on it drops each of those blocks. A session paused while a timer runs on another topic claims only its turn time.
 - **Rebuilt, never stale.** Allocations and blocks for today and yesterday are rebuilt after every ingest, and a report or the Today view rebuilds its days before reading. Nothing to run by hand.
@@ -231,29 +232,34 @@ Columns live in [`migrations/`](migrations/); the layering and open decisions in
 
 **Rule kinds and priority, highest first**
 
-| Priority | Kind | Example |
-|---|---|---|
-| 1 | override (user time range), manual timer, break | "09:00–10:30 is Acme" |
-| 2 | note | `lazytrack note acme review` |
-| 3 | `cwd` / `git_remote` (shell or Claude) | `~/code/acme-*` |
-| 4 | `app` + `title_regex` | Figma window with "acme" in the title |
-| 5 | `domain` (web-app class; URL later) | `chrome-linear.app__…` |
-| 6 | `app` alone | Slack |
-| 7 | `workspace` | workspace 3 |
-| 8 | inheritance, then fallback topic | |
+Per slice, the foreground claimant is the highest present layer. The order is `FgSource::rank` in [`src/features/attribution/model.rs`](src/features/attribution/model.rs); ranks 1 to 3 live in `allocate`.
 
-Within a kind, the longer pattern wins, then the most recently confirmed rule.
+| Layer | Example |
+|---|---|
+| override, explicit break, manual timer | "09:00–10:30 is Acme" |
+| firm meeting (with a topic) | a call with no input |
+| specific rule: `cwd` / `git_remote`, `app` + `title_regex`, `domain`, `app`, `workspace` | `~/code/acme-*`, Figma with "acme" in the title |
+| hint (`lazytrack hint`, `h` in the TUI) | "doing Acme review" |
+| fallback rule | Slack, mail |
+| sandwich | a short Slack visit between two Acme stretches |
+| unsorted focus | nothing above matched |
+| tentative meeting (with a topic) | only where no foreground exists at all |
+
+**Masks.** Away and a non-work window (Hobby or Blocked rule) leave no foreground below the firm meeting; agent time inside becomes `agent_only`. A long idle gap also masks the manual timer for its span (see `IDLE_CUTS_TIMER` in [`src/features/attribution/logic.rs`](src/features/attribution/logic.rs)).
+
+Within a layer, the longer pattern wins, then the most recently confirmed rule.
 
 **The hard cases**
 
 - **Chat, email, generic tabs:** short visits (under a threshold) between two stretches of the same topic inherit that topic ("sandwich"). Longer unmatched stretches go to a configurable fallback topic (e.g. "Internal") and are flagged, instead of flooding the inbox.
 - **Same app for several clients:** `app` + `title_regex`.
 - **Terminals:** shell hook cwd; Claude session cwd.
-- **Meetings and away:** inbox item with a guess; calendar sensor after V1.
+- **Context hint:** `lazytrack hint <topic>` gives unmatched time a topic until it ends; it never beats a specific rule or the timer.
+- **Meetings and away:** a gap with a guess; calendar sensor after V1.
 
 **Learning and upkeep**
 
-- Labelling an inbox item offers rule scopes (this app / this app + a word from the title / this repo). No exact-title rules, they overfit.
+- Answering a sort card (Work, Hobby, Blocked, later) creates a rule for the app or web app. Rule scopes offered elsewhere (this app / this app + a word from the title / this repo). No exact-title rules, they overfit.
 - Before a rule is saved, the TUI shows how many open blocks would change.
 - Rules track hits and last-hit date; unused rules and rules pointing at archived Toggl projects are flagged in the Rules tab.
 
@@ -292,7 +298,7 @@ trait Tracker {
 
 ## 10. TUI and CLI
 
-**Panes:** `Days` │ `Blocks (timeline)` │ `Evidence` + key-hint bar. **Tabs:** Inbox · Today · Week · Rules
+**Panes:** `Days` │ `Blocks (timeline)` │ `Evidence` + key-hint bar. **Tabs:** Sort · Today · Week · Rules
 
 | Key | Action |
 |---|---|
