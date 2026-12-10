@@ -177,8 +177,24 @@ pub fn largest_remainder(weights: &[i64], total_units: i64) -> Vec<i64> {
         .collect()
 }
 
-/// Drop topics under `min_minutes`, then round per day: the day total goes to the
-/// nearest unit and units go to topics by [`largest_remainder`].
+/// Round seconds to `unit` per day: the day total goes to the nearest unit; each
+/// entry gets `seconds / unit` floored, and the leftover units go one each to the
+/// largest `seconds % unit`, ties to the earliest index. Result in units; `unit > 0`.
+#[must_use]
+pub fn round_units(seconds: &[i64], unit: i64) -> Vec<i64> {
+    let total: i64 = seconds.iter().sum();
+    let target = (total + unit / 2) / unit;
+    let mut units: Vec<i64> = seconds.iter().map(|s| s / unit).collect();
+    let short = usize::try_from(target - units.iter().sum::<i64>()).unwrap_or(0);
+    let mut order: Vec<usize> = (0..seconds.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(seconds[i] % unit));
+    for i in order.into_iter().take(short) {
+        units[i] += 1;
+    }
+    units
+}
+
+/// Drop topics under `min_minutes`, then round per day with [`round_units`].
 /// `round_minutes == 0` leaves times exact. `tracked_seconds` and breaks stay exact.
 #[must_use]
 pub fn round(report: &DayReport, round_minutes: u32, min_minutes: u32) -> DayReport {
@@ -192,8 +208,7 @@ pub fn round(report: &DayReport, round_minutes: u32, min_minutes: u32) -> DayRep
     let unit = i64::from(round_minutes) * 60;
     if unit > 0 {
         let seconds: Vec<i64> = topics.iter().map(|t| t.seconds).collect();
-        let total: i64 = seconds.iter().sum();
-        let units = largest_remainder(&seconds, (total + unit / 2) / unit);
+        let units = round_units(&seconds, unit);
         for (t, u) in topics.iter_mut().zip(units) {
             t.seconds = u * unit;
         }
@@ -518,6 +533,18 @@ mod tests {
     fn largest_remainder_sums_to_total() {
         assert_eq!(largest_remainder(&[1, 1, 1], 1000), vec![334, 333, 333]);
         assert_eq!(largest_remainder(&[0, 0], 5), vec![0, 0]);
+    }
+
+    /// Pins the per-unit rule: floors of `seconds / unit`, leftovers by `seconds % unit`.
+    #[test]
+    fn rounding_split_pinned() {
+        let r = round(&total(&[("a", 1), ("b", 1), ("c", 6)]), 5, 0);
+        let got: Vec<(&str, i64)> = r
+            .topics
+            .iter()
+            .map(|t| (t.topic.as_str(), t.seconds))
+            .collect();
+        assert_eq!(got, [("a", 300), ("c", 300), ("b", 0)]);
     }
 
     #[test]

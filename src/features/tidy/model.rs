@@ -23,19 +23,20 @@ pub struct UserText(String);
 impl UserText {
     /// A topic name.
     #[must_use]
-    pub fn topic(name: &str) -> Self {
+    pub(crate) fn topic(name: &str) -> Self {
         Self(name.to_owned())
     }
 
     /// A note the user wrote.
     #[must_use]
-    pub fn note(note: &Note) -> Self {
+    pub(crate) fn note(note: &Note) -> Self {
         Self(note.text.clone())
     }
 
     /// An already-derived branch note (D38, the text reports show), never a raw branch.
     #[must_use]
-    pub fn branch_note(text: &str) -> Self {
+    #[allow(dead_code)] // fed by the tidy service (plan 06 Task 4)
+    pub(crate) fn branch_note(text: &str) -> Self {
         Self(text.to_owned())
     }
 

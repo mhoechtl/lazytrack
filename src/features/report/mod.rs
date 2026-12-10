@@ -8,5 +8,5 @@ pub mod model;
 pub mod service;
 pub mod view;
 
-pub use logic::largest_remainder;
+pub use logic::{largest_remainder, round_units};
 pub use model::{DayReport, Error, Format, Range, TopicNote, TopicTotal};

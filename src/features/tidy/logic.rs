@@ -8,8 +8,8 @@ use super::model::{Row, RowKind, TidyDay, TidyInput, TopicShare, UserText};
 use crate::core::time::Instant;
 use crate::features::attribution::logic::note_owner;
 use crate::features::attribution::{ABSORB_MAX_S, Block};
-use crate::features::report::largest_remainder;
 use crate::features::report::logic::UNSORTED;
+use crate::features::report::{largest_remainder, round_units};
 
 /// Most rows one topic keeps (D13 daily cap); closer rows merge first.
 pub const MAX_ROWS_PER_TOPIC: usize = 4;
@@ -93,9 +93,30 @@ fn absorber(rows: &[Row], b: &Block, breaks: &[(Instant, Instant)]) -> Option<us
 /// Steps 1-2: foreground blocks into rows, merging runs and absorbing short interruptions.
 fn foreground_rows(input: &TidyInput, name: &dyn Fn(Option<i64>) -> UserText) -> Vec<Row> {
     let mut fgs: Vec<&Block> = input.blocks.iter().filter(|b| !b.agent_only).collect();
-    fgs.sort_by_key(|b| (b.start.utc, order_key(b.topic)));
+    // Densest first at one start, so the foreground claimant covers a concurrent
+    // background share of the same slices rather than the other way round.
+    fgs.sort_by_key(|b| (b.start.utc, Reverse(density(b)), order_key(b.topic)));
     let mut rows: Vec<Row> = Vec::new();
     for b in fgs {
+        let kind = RowKind::Topic {
+            id: b.topic,
+            name: name(b.topic),
+        };
+        // A concurrent background share (another topic's agent turn under the timer)
+        // folds into the row covering it: no own row, seconds stay with its topic.
+        // When it runs past that row, its own row starts at the row's end.
+        if let Some(cover) = rows
+            .iter()
+            .filter(|r| {
+                !is_topic_row(r, b.topic) && r.start.utc <= b.start.utc && b.start.utc < r.end.utc
+            })
+            .max_by_key(|r| r.end.utc)
+        {
+            if b.end.utc > cover.end.utc {
+                rows.push(row(cover.end, b.end, kind, b.share_seconds));
+            }
+            continue;
+        }
         if let Some(k) = absorber(&rows, b, &input.breaks) {
             rows.truncate(k + 1);
             let r = &mut rows[k];
@@ -105,13 +126,16 @@ fn foreground_rows(input: &TidyInput, name: &dyn Fn(Option<i64>) -> UserText) ->
             r.exact_seconds += b.share_seconds;
             continue;
         }
-        let kind = RowKind::Topic {
-            id: b.topic,
-            name: name(b.topic),
-        };
         rows.push(row(b.start, b.end, kind, b.share_seconds));
     }
     rows
+}
+
+/// Share seconds per wall-clock millisecond, scaled; the timer's block is denser
+/// than a background share of the same slices.
+fn density(b: &Block) -> i128 {
+    let len = b.start.utc.duration_until(b.end.utc).as_millis().max(1);
+    i128::from(b.share_seconds) * 1_000_000 / len
 }
 
 /// Step 3: merge each topic's closest pair of rows (ties: earliest) until it has at most
@@ -256,26 +280,21 @@ fn gap_rows(rows: &[Row]) -> Vec<Row> {
     out
 }
 
-/// Step 8: each note to the row owning its time ([`note_owner`] over topic rows),
-/// branch notes to the row owning their start; several join with `; `.
+/// Step 8: each note to the row showing the block that owns its time ([`note_owner`]
+/// over the input blocks), branch notes by their start; several join with `; `.
 fn attach_notes(input: &TidyInput, rows: &mut [Row]) {
-    let owners: Vec<usize> = (0..rows.len())
-        .filter(|&k| topic_of(&rows[k]).is_some())
-        .collect();
-    let blocks: Vec<Block> = owners
-        .iter()
-        .map(|&k| {
-            let r = &rows[k];
-            Block {
-                day: input.day,
-                start: r.start,
-                end: r.end,
-                topic: topic_of(r).flatten(),
-                share_seconds: r.exact_seconds,
-                agent_only: matches!(r.kind, RowKind::AgentOnly { .. }),
-            }
-        })
-        .collect();
+    // Owner block from the input blocks, then the row showing it: its own topic's row
+    // covering the moment, else whichever row covers it (absorbed or folded time).
+    let row_at = |at: jiff::Timestamp| {
+        let covers = |r: &Row| r.start.utc <= at && at < r.end.utc;
+        let block = note_owner(&input.blocks, at).map(|k| &input.blocks[k])?;
+        let agent = |r: &Row| matches!(r.kind, RowKind::AgentOnly { .. });
+        rows.iter()
+            .position(|r| {
+                covers(r) && topic_of(r) == Some(block.topic) && agent(r) == block.agent_only
+            })
+            .or_else(|| rows.iter().position(|r| covers(r) && topic_of(r).is_some()))
+    };
     let mut texts: Vec<(jiff::Timestamp, UserText)> = input
         .notes
         .iter()
@@ -290,8 +309,8 @@ fn attach_notes(input: &TidyInput, rows: &mut [Row]) {
     texts.sort_by_key(|(at, _)| *at);
     let mut per_row: Vec<Vec<UserText>> = vec![Vec::new(); rows.len()];
     for (at, text) in texts {
-        if let Some(o) = note_owner(&blocks, at) {
-            let list = &mut per_row[owners[o]];
+        if let Some(k) = row_at(at) {
+            let list = &mut per_row[k];
             if !list.contains(&text) {
                 list.push(text);
             }
@@ -302,7 +321,7 @@ fn attach_notes(input: &TidyInput, rows: &mut [Row]) {
     }
 }
 
-/// Steps 4-5: rounded topic totals (largest remainder, day total to the nearest unit),
+/// Steps 4-5: rounded topic totals ([`round_units`], the report rule),
 /// each topic's total spread over its rows, and permille. Topics are never dropped.
 /// A topic whose time was all absorbed has no row; its seconds live only in `topics`.
 fn shares(
@@ -319,9 +338,9 @@ fn shares(
     }
     exact.sort_by_key(|&(k, s)| (Reverse(s), order_key(k)));
     let weights: Vec<i64> = exact.iter().map(|e| e.1).collect();
-    let total: i64 = weights.iter().sum();
+    // Unit 0 means exact: one-second units round nothing.
     let unit = (i64::from(input.round_minutes) * 60).max(1);
-    let units = largest_remainder(&weights, (total + unit / 2) / unit);
+    let units = round_units(&weights, unit);
     let permille = largest_remainder(&weights, 1000);
     let mut out = Vec::new();
     for (k, &(id, exact_seconds)) in exact.iter().enumerate() {
@@ -406,6 +425,7 @@ mod tests {
     use super::*;
     use crate::core::time::Day;
     use crate::features::agent::SessionRow;
+    use crate::features::attribution::ABSORB_MAX_S;
     use crate::features::tracking::Note;
     use jiff::civil::date;
 
@@ -640,6 +660,41 @@ mod tests {
     }
 
     #[test]
+    fn background_share_folds_into_covering_row() {
+        let d = tidy(&input(vec![fg(B, 0, H), fg(A, 10 * MIN, 20 * MIN)]));
+        assert_eq!(d.rows.len(), 1);
+        assert!(is_topic_row(&d.rows[0], Some(B)));
+        assert_eq!(share(&d, Some(A)).exact_seconds, 10 * MIN);
+        let d = tidy(&input(vec![fg(B, 0, H), fg(A, 50 * MIN, H + 10 * MIN)]));
+        let spans: Vec<(i64, i64)> = d
+            .rows
+            .iter()
+            .map(|r| (sec(r.start) - T, sec(r.end) - T))
+            .collect();
+        assert_eq!(spans, [(0, H), (H, H + 10 * MIN)]);
+    }
+
+    #[test]
+    fn note_owned_by_input_block() {
+        // The note falls on the absorbed B block; its row is A's, which spans it.
+        let b = ABSORB_MAX_S - 1;
+        let mut inp = input(vec![
+            fg(A, 0, H),
+            fg(B, H, H + b),
+            fg(A, H + b, 2 * H),
+            fg(C, 2 * H, 3 * H),
+        ]);
+        inp.notes = vec![Note {
+            seq: 1,
+            at: i(H + 10),
+            text: "ping".to_owned(),
+            hint: None,
+        }];
+        let d = tidy(&inp);
+        assert_eq!(d.rows[0].note.as_ref().map(UserText::as_str), Some("ping"));
+    }
+
+    #[test]
     fn dst_offsets_kept() {
         let mut a = fg(A, 0, H);
         a.start = off(a.start, 1);
@@ -731,7 +786,18 @@ mod tests {
                 match rng.below(8) {
                     0 => inp.breaks.push((i(s), i(e))),
                     1 => inp.blocks.push(blk(None, s, e, false)),
-                    k => inp.blocks.push(fg((k % 3) + 1, s, e)),
+                    k => {
+                        let topic = (k % 3) + 1;
+                        inp.blocks.push(fg(topic, s, e));
+                        // Concurrent background share of another topic, inside the span.
+                        if e - s > 2 && rng.below(3) == 0 {
+                            let a = s + rng.below(u64::try_from(e - s).unwrap());
+                            let b = a + 1 + rng.below(u64::try_from(e - a).unwrap());
+                            let mut bg = fg(topic % 3 + 1, a, b);
+                            bg.share_seconds = (b - a) / 3;
+                            inp.blocks.push(bg);
+                        }
+                    }
                 }
             }
             for (s, e) in timeline(&mut rng, window, 20 * 60) {
@@ -757,22 +823,34 @@ mod tests {
             // (b) permille sums to 1000 when any time exists.
             let permille: u32 = d.topics.iter().map(|t| u32::from(t.permille)).sum();
             assert_eq!(permille, if total > 0 { 1000 } else { 0 }, "case {case}");
-            // (c) sorted; no overlaps within a kind. Capped topic rows may span other
-            // topics' rows (spec step 3), but never a break, a gap or their own topic.
+            // (c) sorted; no two non-AgentOnly rows overlap and no two AgentOnly rows
+            // overlap. One exception is unavoidable: a cap merge (spec step 3) spans the
+            // gap between two rows of a topic, so it covers other topics' rows in that
+            // gap, and two capped topics can interleave. So only Topic rows of different
+            // topics may overlap, and only when one of them hit the cap.
             assert!(
                 d.rows.windows(2).all(|w| w[0].start.utc <= w[1].start.utc),
                 "case {case}"
             );
+            let agent = |r: &Row| matches!(r.kind, RowKind::AgentOnly { .. });
+            let topic = |r: &Row| matches!(r.kind, RowKind::Topic { .. });
+            let at_cap = |r: &Row| {
+                d.rows
+                    .iter()
+                    .filter(|x| topic(x) && topic_of(x) == topic_of(r))
+                    .count()
+                    >= MAX_ROWS_PER_TOPIC
+            };
             for (x, a) in d.rows.iter().enumerate() {
                 for b in &d.rows[x + 1..] {
-                    let agent = |r: &Row| matches!(r.kind, RowKind::AgentOnly { .. });
-                    let topics = |r: &Row| matches!(r.kind, RowKind::Topic { .. });
-                    let clash = match (agent(a), agent(b)) {
-                        (true, true) => true,
-                        (false, false) => !(topics(a) && topics(b)) || topic_of(a) == topic_of(b),
-                        _ => false,
-                    };
-                    assert!(!(clash && overlap(a, b)), "case {case}: {a:?} / {b:?}");
+                    if agent(a) != agent(b) || !overlap(a, b) {
+                        continue;
+                    }
+                    let capped = topic(a)
+                        && topic(b)
+                        && topic_of(a) != topic_of(b)
+                        && (at_cap(a) || at_cap(b));
+                    assert!(capped, "case {case}: {a:?} / {b:?}");
                 }
             }
             // (d) per topic with rows, row seconds sum to the topic's seconds.
