@@ -2,7 +2,9 @@
 
 use jiff::SignedDuration;
 
-use super::model::{Error, Note, Slot, TimerEvent, TimerInterval, TimerKind, Topic, TopicId};
+use super::model::{
+    Error, HintSpan, Note, Slot, TimerEvent, TimerInterval, TimerKind, Topic, TopicId,
+};
 use crate::core::time::{Cutoff, Instant, day_of};
 
 /// Topic intervals from start/stop only (breaks not applied).
@@ -32,7 +34,9 @@ fn topic_spans(sorted: &[&TimerEvent]) -> Vec<(TopicId, Instant, Option<Instant>
                 TimerKind::Stop
                 | TimerKind::BreakStart
                 | TimerKind::BreakEnd
-                | TimerKind::Break { .. },
+                | TimerKind::Break { .. }
+                | TimerKind::Hint { .. }
+                | TimerKind::HintEnd,
                 _,
             ) => {}
         }
@@ -144,6 +148,75 @@ pub fn intervals(events: &[TimerEvent], now: Instant) -> Vec<TimerInterval> {
     out.retain(|i| i.end != Some(i.start));
     out.sort_by_key(|i| i.start.utc);
     out
+}
+
+/// Away longer than this ends an open hint at the away start (decision: 30 min).
+pub const HINT_AWAY_END: SignedDuration = SignedDuration::from_mins(30);
+
+/// Context hint spans up to `now`, sorted by start (spec S5). A hint ends at the first
+/// of: another hint, a `HintEnd`, any timer `Start`, a break (start or recorded), the
+/// start of an away span longer than [`HINT_AWAY_END`], the next day cutoff. A stop
+/// does not end it, and nothing resumes it. Empty spans are dropped.
+#[must_use]
+pub fn hint_spans(
+    events: &[TimerEvent],
+    away: &[(Instant, Instant)],
+    cutoff: Cutoff,
+    now: Instant,
+) -> Vec<HintSpan> {
+    let mut raw: Vec<HintSpan> = Vec::new();
+    let mut open: Option<HintSpan> = None;
+    for e in sorted_until(events, now) {
+        let ends = matches!(
+            e.kind,
+            TimerKind::Hint { .. }
+                | TimerKind::HintEnd
+                | TimerKind::Start(_)
+                | TimerKind::BreakStart
+                | TimerKind::Break { .. }
+        );
+        if ends && let Some(mut h) = open.take() {
+            h.end = e.at;
+            raw.push(h);
+        }
+        if let TimerKind::Hint { topic, note_id } = e.kind {
+            open = Some(HintSpan {
+                id: e.seq,
+                start: e.at,
+                end: now,
+                topic,
+                note_id,
+            });
+        }
+    }
+    raw.extend(open);
+    raw.into_iter()
+        .filter_map(|mut h| {
+            if let Some(c) = next_cutoff(h.start, cutoff)
+                && c.utc < h.end.utc
+            {
+                h.end = c;
+            }
+            if let Some(&(a, _)) = away.iter().find(|&&(a, b)| {
+                a.utc.duration_until(b.utc) > HINT_AWAY_END
+                    && a.utc < h.end.utc
+                    && b.utc > h.start.utc
+            }) {
+                h.end = if a.utc > h.start.utc { a } else { h.start };
+            }
+            (h.start.utc < h.end.utc).then_some(h)
+        })
+        .collect()
+}
+
+/// The first day cutoff strictly after `at`, in `at`'s offset.
+fn next_cutoff(at: Instant, cutoff: Cutoff) -> Option<Instant> {
+    let day = day_of(at, cutoff).0.tomorrow().ok()?;
+    let utc = at.offset.to_timestamp(day.to_datetime(cutoff.0)).ok()?;
+    Some(Instant {
+        utc,
+        offset: at.offset,
+    })
 }
 
 /// The topic whose timer is running at `now` (also while on break), with its start.
@@ -437,6 +510,103 @@ mod tests {
             start: at(s),
             end: e.map(at),
         }
+    }
+
+    const M: i64 = 60_000;
+
+    fn hint(seq: i64, ms: i64, t: TopicId) -> TimerEvent {
+        ev(
+            seq,
+            ms,
+            TimerKind::Hint {
+                topic: t,
+                note_id: None,
+            },
+        )
+    }
+
+    fn spans(evs: &[TimerEvent], away: &[(i64, i64)], now: i64) -> Vec<(i64, i64, i64)> {
+        let away: Vec<(Instant, Instant)> = away.iter().map(|&(a, b)| (at(a), at(b))).collect();
+        hint_spans(evs, &away, crate::core::time::DEFAULT_DAY_CUTOFF, at(now))
+            .iter()
+            .map(|h| {
+                (
+                    h.id,
+                    h.start.utc.as_millisecond(),
+                    h.end.utc.as_millisecond(),
+                )
+            })
+            .collect()
+    }
+
+    /// 2026-03-10 10:00 UTC.
+    const D: i64 = 1_773_136_800_000;
+
+    #[test]
+    fn hint_ends_at_next_hint() {
+        let evs = [hint(1, D, A), hint(2, D + 10 * M, B)];
+        assert_eq!(
+            spans(&evs, &[], D + 20 * M),
+            vec![(1, D, D + 10 * M), (2, D + 10 * M, D + 20 * M)]
+        );
+    }
+
+    #[test]
+    fn timer_ends_hint() {
+        let evs = [
+            hint(1, D, A),
+            ev(2, D + 5 * M, TimerKind::Start(B)),
+            ev(3, D + 9 * M, TimerKind::Stop),
+        ];
+        // Not resumed after the stop.
+        assert_eq!(spans(&evs, &[], D + 20 * M), vec![(1, D, D + 5 * M)]);
+        // A stop alone does not end it.
+        let evs = [hint(1, D, A), ev(2, D + 5 * M, TimerKind::Stop)];
+        assert_eq!(spans(&evs, &[], D + 20 * M), vec![(1, D, D + 20 * M)]);
+    }
+
+    #[test]
+    fn break_ends_hint() {
+        let evs = [hint(1, D, A), ev(2, D + 5 * M, TimerKind::BreakStart)];
+        assert_eq!(spans(&evs, &[], D + 20 * M), vec![(1, D, D + 5 * M)]);
+        let evs = [
+            hint(1, D, A),
+            ev(2, D + 7 * M, TimerKind::Break { end: at(D + 9 * M) }),
+        ];
+        assert_eq!(spans(&evs, &[], D + 20 * M), vec![(1, D, D + 7 * M)]);
+    }
+
+    #[test]
+    fn hint_ends_after_long_away() {
+        let evs = [hint(1, D, A)];
+        let short = [(D + 10 * M, D + 39 * M)];
+        assert_eq!(spans(&evs, &short, D + 60 * M), vec![(1, D, D + 60 * M)]);
+        let long = [(D + 10 * M, D + 41 * M)];
+        assert_eq!(spans(&evs, &long, D + 60 * M), vec![(1, D, D + 10 * M)]);
+    }
+
+    #[test]
+    fn hint_ends_at_cutoff() {
+        // 23:00 UTC; the next 04:00 cutoff is 5 h later.
+        let late = D + 13 * 60 * M;
+        let evs = [hint(1, late, A)];
+        assert_eq!(
+            spans(&evs, &[], late + 8 * 60 * M),
+            vec![(1, late, late + 5 * 60 * M)]
+        );
+    }
+
+    #[test]
+    fn open_hint_runs_to_now() {
+        let evs = [hint(1, D, A)];
+        assert_eq!(spans(&evs, &[], D + 3 * M), vec![(1, D, D + 3 * M)]);
+        assert_eq!(spans(&evs, &[], D - M), vec![]);
+    }
+
+    #[test]
+    fn hint_end_event_ends_hint() {
+        let evs = [hint(1, D, A), ev(2, D + 4 * M, TimerKind::HintEnd)];
+        assert_eq!(spans(&evs, &[], D + 20 * M), vec![(1, D, D + 4 * M)]);
     }
 
     #[test]

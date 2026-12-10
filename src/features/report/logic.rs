@@ -387,6 +387,7 @@ mod tests {
             at: at(base + 40 * MIN),
             seq: 0,
             text: "n".to_owned(),
+            hint: None,
         };
         let r = day_report(
             Day(date(1970, 1, 1)),
@@ -422,6 +423,7 @@ mod tests {
             at: at(base + 5 * MIN),
             seq: 0,
             text: "typed".to_owned(),
+            hint: None,
         };
         let notes = [
             tn(30, Some(1), "ABC-2"),

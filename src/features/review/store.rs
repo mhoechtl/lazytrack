@@ -120,7 +120,18 @@ pub fn delete_batch(conn: &Connection, batch: i64) -> Result<usize> {
         )?;
         0
     } else {
-        conn.execute("DELETE FROM manual_events WHERE batch_id = ?1", [batch])?
+        // A hint's note goes with it; the event references it, so it is deleted after.
+        let mut st = conn.prepare(
+            "SELECT note_id FROM manual_events WHERE batch_id = ?1 AND note_id IS NOT NULL",
+        )?;
+        let notes = st
+            .query_map([batch], |r| r.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<i64>>>()?;
+        let n = conn.execute("DELETE FROM manual_events WHERE batch_id = ?1", [batch])?;
+        for id in notes {
+            conn.execute("DELETE FROM notes WHERE id = ?1", [id])?;
+        }
+        n
     };
     let n = conn.execute("DELETE FROM overrides WHERE batch_id = ?1", [batch])? + events;
     conn.execute("DELETE FROM batches WHERE id = ?1", [batch])?;

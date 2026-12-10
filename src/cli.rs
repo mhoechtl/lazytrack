@@ -50,6 +50,18 @@ pub enum Command {
         /// Note text; several words are joined with spaces.
         text: Vec<String>,
     },
+    /// Set a context hint: unsorted and fallback window time goes to TOPIC until the
+    /// next hint, timer start, break, long away or the day cutoff.
+    Hint {
+        /// Topic name.
+        #[arg(required_unless_present = "end")]
+        topic: Option<String>,
+        /// Note for the hinted time; several words are joined with spaces.
+        note: Vec<String>,
+        /// End the active hint instead.
+        #[arg(long, conflicts_with_all = ["topic", "note"])]
+        end: bool,
+    },
     /// Print topic totals per day: today (default), yesterday, week or YYYY-MM-DD.
     Report {
         /// today, yesterday, week or a date like 2026-03-09.

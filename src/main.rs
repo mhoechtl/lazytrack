@@ -108,6 +108,19 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Command::Note { at, text } => {
             tracking::cmd::note(&mut ctx, at.as_deref(), &text.join(" "))?;
         }
+        Command::Hint { topic, note, end } => {
+            if end {
+                tracking::cmd::hint(false, &review::service::end_hint(&mut ctx)?);
+            } else {
+                let note = note.join(" ");
+                let t = review::service::hint(
+                    &mut ctx,
+                    topic.as_deref().unwrap_or(""),
+                    Some(note.as_str()),
+                )?;
+                tracking::cmd::hint(true, &t);
+            }
+        }
         Command::Report { range, format } => {
             let format = match format {
                 FormatArg::Md => report::Format::Md,

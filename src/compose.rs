@@ -16,7 +16,7 @@ use crate::features::matching::{self, Matcher, Subject, WindowSubject};
 use crate::features::sensors::{self, WindowFacts};
 use crate::features::spool::{self, SpoolLine};
 use crate::features::tracking::service::TodayRow;
-use crate::features::tracking::{Note, Slot};
+use crate::features::tracking::{self, Note, Slot};
 use crate::features::{attribution, report, review};
 use crate::sensorlog;
 
@@ -448,6 +448,42 @@ pub fn meeting_candidates(
     Ok(Vec::new())
 }
 
+/// Context hints clipped to `[from, to)` as rank-6 candidates (spec S5).
+fn hint_candidates(
+    ctx: &Ctx,
+    away: &[(Instant, Instant)],
+    from: jiff::Timestamp,
+    to: jiff::Timestamp,
+) -> Result<Vec<Assembled>> {
+    let spans =
+        tracking::service::hints(ctx.db.conn(), away, ctx.config.day_cutoff, ctx.clock.now())?;
+    Ok(spans
+        .into_iter()
+        .filter_map(|h| {
+            let (start, end) = clip(h.start, h.end, from, to)?;
+            Some(Assembled {
+                c: attribution::FgCandidate {
+                    start,
+                    end,
+                    topic: Some(h.topic.0),
+                    source: attribution::FgSource::Hint(h.id),
+                },
+                key: None,
+                window: false,
+            })
+        })
+        .collect())
+}
+
+/// The active hint's topic at now, away spans applied (Today header, `h` modal).
+pub fn active_hint(ctx: &Ctx) -> Result<Option<tracking::Topic>> {
+    let now = ctx.clock.now();
+    let conn = ctx.db.conn();
+    let from = now.utc - jiff::SignedDuration::from_hours(48);
+    let away = sensors::away_intervals(conn, from.as_millisecond(), now.utc.as_millisecond())?;
+    tracking::service::active_hint(conn, &away, ctx.config.day_cutoff, now)
+}
+
 /// Every automatic foreground candidate in `[from, to)` after the sandwich (spec
 /// S4), sorted by start, plus the non-work mask spans and the rules that hit. New
 /// sources (hint) join the list before the sandwich so they can be its sides.
@@ -458,8 +494,11 @@ fn auto_candidates(
     to: jiff::Timestamp,
 ) -> Result<Focus> {
     let conn = ctx.db.conn();
-    let intervals = sensors::focus_intervals(conn, from.as_millisecond(), to.as_millisecond())?;
+    let (from_ms, to_ms) = (from.as_millisecond(), to.as_millisecond());
+    let intervals = sensors::focus_intervals(conn, from_ms, to_ms)?;
     let mut f = focus(m, &intervals);
+    let away = sensors::away_intervals(conn, from_ms, to_ms)?;
+    f.candidates.extend(hint_candidates(ctx, &away, from, to)?);
     f.candidates.extend(
         meeting_candidates(ctx, from, to)?
             .into_iter()
@@ -702,11 +741,13 @@ pub fn attach_topic_notes(
 /// note to the agent row built from it (one of a session row's `parts`); anything else goes to the non-agent row covering the note
 /// (blocks merge same-topic neighbours, so a block can span several rows). A row covers
 /// `[start, end)`, an open row up to `now`. Notes of other days or covered by no row are
-/// not shown.
+/// not shown. A hint's note (spec S5) instead goes to every row overlapping time that
+/// hint claimed (`hinted`: `(hint id, start, end)`, see [`attribution::service::hinted`]).
 pub fn attach_notes(
     rows: &mut [TodayRow],
     blocks: &[attribution::Block],
     notes: &[Note],
+    hinted: &[(i64, Instant, Instant)],
     day: Day,
     cutoff: Cutoff,
     now: Instant,
@@ -718,6 +759,18 @@ pub fn attach_notes(
         .collect();
     sorted.sort_by_key(|n| (n.at.utc, n.seq));
     for n in sorted {
+        if let Some(h) = n.hint {
+            let spans: Vec<_> = hinted.iter().filter(|x| x.0 == h).collect();
+            for r in rows.iter_mut() {
+                let (rs, re) = (r.start.utc, r.end.unwrap_or(now).utc);
+                if spans.iter().any(|&&(_, s, e)| s.utc < re && rs < e.utc)
+                    && !r.notes.contains(&n.text)
+                {
+                    r.notes.push(n.text.clone());
+                }
+            }
+            continue;
+        }
         let at = n.at.utc;
         let owner = attribution::logic::note_owner(blocks.iter().copied(), at)
             .and_then(|i| blocks.get(i))
@@ -1050,6 +1103,106 @@ mod tests {
         );
     }
 
+    /// Spec S5 end to end: a real hint (service, store, `hint_spans`) claims fallback
+    /// and unsorted focus, never a specific rule's window, and nothing under a mask.
+    #[test]
+    fn hint_claims_unsorted_and_fallback_not_specific() {
+        let mut ctx = Ctx {
+            db: open_in_memory().unwrap(),
+            clock: Box::new(FixedClock(at(T))),
+            config: Config::default(),
+        };
+        ctx.db
+            .conn()
+            .execute_batch(
+                "INSERT INTO topics(name, created_at_ts) VALUES ('beta', 0);
+                 INSERT INTO rules(kind, pattern, topic_id, created_at_ts, confirmed_at_ts)
+                   VALUES ('app', 'kitty', 1, 0, 0);
+                 INSERT INTO rules(kind, pattern, topic_id, fallback, created_at_ts, confirmed_at_ts)
+                   VALUES ('app', 'mail', 1, 1, 0, 0);
+                 INSERT INTO rules(kind, pattern, non_work, created_at_ts, confirmed_at_ts)
+                   VALUES ('app', 'steam', 1, 0, 0);",
+            )
+            .unwrap();
+        let acme = review::service::hint(&mut ctx, "acme", None).unwrap().id.0;
+        ctx.clock = Box::new(FixedClock(at(T + 50 * MIN)));
+        let (m, _) = matching::service::load(ctx.db.conn(), "/home/u").unwrap();
+        let win = |s: i64, e: i64, app: &str| sensors::FocusInterval {
+            start: at(s),
+            end: at(e),
+            app: Some(app.to_owned()),
+            title: Some("t".to_owned()),
+            domain: None,
+            workspace: None,
+            redact_rule_id: None,
+        };
+        let mut f = focus(
+            &m,
+            &[
+                win(T, T + 10 * MIN, "kitty"),
+                win(T + 10 * MIN, T + 20 * MIN, "mail"),
+                win(T + 20 * MIN, T + 30 * MIN, "firefox"),
+                win(T + 30 * MIN, T + 40 * MIN, "steam"),
+            ],
+        );
+        let (from, to) = (at(T - MIN).utc, at(T + 50 * MIN).utc);
+        f.candidates
+            .extend(hint_candidates(&ctx, &[], from, to).unwrap());
+        let cands: Vec<attribution::FgCandidate> = f.candidates.iter().map(|a| a.c).collect();
+        let got = attribution::logic::layer_foreground(&[], &cands, &[], &f.non_work);
+        let topic_at = |ms: i64| {
+            got.iter()
+                .find(|i| i.start.utc.as_millisecond() <= ms && ms < i.end.utc.as_millisecond())
+                .map(|i| i.topic)
+        };
+        assert_eq!(topic_at(T + 5 * MIN), Some(Some(1)), "specific rule wins");
+        assert_eq!(
+            topic_at(T + 15 * MIN),
+            Some(Some(acme)),
+            "hint beats fallback"
+        );
+        assert_eq!(
+            topic_at(T + 25 * MIN),
+            Some(Some(acme)),
+            "hint claims unsorted"
+        );
+        assert_eq!(
+            topic_at(T + 35 * MIN),
+            None,
+            "nothing under the non-work mask"
+        );
+    }
+
+    /// Spec S5: a hint's note goes to the rows its hint claimed, not to the row at
+    /// its timestamp; a plain note keeps the timestamp rule.
+    #[test]
+    fn hint_note_attaches_to_hinted_blocks_only() {
+        let mut rows = vec![
+            row(T, Some(T + 30 * MIN), false),
+            row(T + 30 * MIN, Some(T + 60 * MIN), false),
+        ];
+        let hinted_note = Note {
+            hint: Some(5),
+            ..note(1, T + 40 * MIN, "hinted")
+        };
+        let notes = [hinted_note, note(2, T + 45 * MIN, "plain")];
+        let hinted = [
+            (5, at(T + 5 * MIN), at(T + 20 * MIN)),
+            (6, at(T + 40 * MIN), at(T + 50 * MIN)),
+        ];
+        let cutoff = Config::default().day_cutoff;
+        attach_notes(
+            &mut rows,
+            &[],
+            &notes,
+            &hinted,
+            day_of(at(T), cutoff),
+            cutoff,
+            at(T + 60 * MIN),
+        );
+        assert_eq!(got(&rows), vec![vec!["hinted"], vec!["plain"]]);
+    }
+
     fn count(c: &Connection, sql: &str) -> i64 {
         c.query_row(sql, [], |r| r.get(0)).unwrap()
     }
@@ -1157,12 +1310,21 @@ mod tests {
             seq,
             at: at(ms),
             text: text.to_owned(),
+            hint: None,
         }
     }
 
     fn attach(rows: &mut [TodayRow], blocks: &[attribution::Block], notes: &[Note], now: i64) {
         let cutoff = Config::default().day_cutoff;
-        attach_notes(rows, blocks, notes, day_of(at(T), cutoff), cutoff, at(now));
+        attach_notes(
+            rows,
+            blocks,
+            notes,
+            &[],
+            day_of(at(T), cutoff),
+            cutoff,
+            at(now),
+        );
     }
 
     fn got(rows: &[TodayRow]) -> Vec<Vec<&str>> {

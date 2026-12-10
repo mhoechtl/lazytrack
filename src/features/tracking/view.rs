@@ -20,6 +20,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("S", "stop"),
     ("b", "break"),
     ("n", "note"),
+    ("h", "hint"),
     ("i", "insert"),
     ("a", "reassign"),
     ("e", "edit"),
@@ -66,6 +67,16 @@ pub enum Mode {
         id: TopicId,
         name: String,
         into: String,
+    },
+    /// Context hint modal (`h`): topic list filtered by `input`, then a note field
+    /// (Tab). With a hint active the list starts with "End hint", preselected.
+    Hint {
+        input: String,
+        note: TextInput,
+        selected: usize,
+        end_preselected: bool,
+        /// Keys go to the note field (after Tab).
+        on_note: bool,
     },
     /// End the running timer: Enter on empty uses `hint`.
     EndAt {
@@ -212,6 +223,12 @@ pub enum Effect {
         start: Instant,
         text: String,
     },
+    /// Set a context hint; `note: None` when the note field was empty.
+    Hint {
+        topic: String,
+        note: Option<String>,
+    },
+    EndHint,
     /// End the running timer at a typed `HH:MM`; `None` = at the hint.
     EndAt(Option<String>),
     Undo,
@@ -337,6 +354,20 @@ fn on_key(state: &mut State, key: KeyEvent) -> Effect {
             }
             KeyCode::Char('S') => Effect::Stop,
             KeyCode::Char('b') => Effect::ToggleBreak,
+            KeyCode::Char('h') => {
+                let active = state
+                    .today
+                    .as_ref()
+                    .is_some_and(|t| t.context_hint.is_some());
+                state.mode = Mode::Hint {
+                    input: String::new(),
+                    note: TextInput::default(),
+                    selected: 0,
+                    end_preselected: active,
+                    on_note: false,
+                };
+                Effect::None
+            }
             KeyCode::Char('n') => {
                 state.mode = Mode::Note {
                     input: TextInput::default(),
@@ -375,8 +406,89 @@ fn on_key(state: &mut State, key: KeyEvent) -> Effect {
                 }
             }
         },
+        Mode::Hint {
+            input,
+            note,
+            selected,
+            end_preselected,
+            on_note,
+        } => hint_key(state, input, note, selected, end_preselected, on_note, key),
         other => edit_key(state, other, key),
     }
+}
+
+/// One row of the hint modal list.
+enum HintRow<'a> {
+    End,
+    Pick(Row<'a>),
+}
+
+/// "End hint" first while a hint is active and nothing is typed, then the picker rows.
+fn hint_rows<'a>(today: Option<&'a Today>, input: &'a str, end: bool) -> Vec<HintRow<'a>> {
+    let mut rows = Vec::new();
+    if end && input.trim().is_empty() {
+        rows.push(HintRow::End);
+    }
+    rows.extend(picker_rows(today, input).into_iter().map(HintRow::Pick));
+    rows
+}
+
+/// Keys in the hint modal: typing filters (or edits the note after Tab), Enter
+/// confirms the selected row, Esc cancels without change.
+fn hint_key(
+    state: &mut State,
+    mut input: String,
+    mut note: TextInput,
+    mut selected: usize,
+    end: bool,
+    mut on_note: bool,
+    key: KeyEvent,
+) -> Effect {
+    match key.code {
+        KeyCode::Esc => return Effect::None,
+        KeyCode::Enter => {
+            let text = note.text.trim();
+            let note = (!text.is_empty()).then(|| text.to_owned());
+            return match hint_rows(state.today.as_ref(), &input, end).get(selected) {
+                Some(HintRow::End) => Effect::EndHint,
+                Some(HintRow::Pick(Row::Topic(t))) => Effect::Hint {
+                    topic: t.name.clone(),
+                    note,
+                },
+                Some(HintRow::Pick(Row::New(n))) => Effect::Hint {
+                    topic: (*n).to_owned(),
+                    note,
+                },
+                None => Effect::None,
+            };
+        }
+        KeyCode::Tab => on_note = !on_note,
+        KeyCode::Up if !on_note => selected = selected.saturating_sub(1),
+        KeyCode::Down if !on_note => {
+            let len = hint_rows(state.today.as_ref(), &input, end).len();
+            selected = (selected + 1).min(len.saturating_sub(1));
+        }
+        _ if on_note => {
+            note.key(key);
+        }
+        KeyCode::Char(c) => {
+            input.push(c);
+            selected = 0;
+        }
+        KeyCode::Backspace => {
+            input.pop();
+            selected = 0;
+        }
+        _ => {}
+    }
+    state.mode = Mode::Hint {
+        input,
+        note,
+        selected,
+        end_preselected: end,
+        on_note,
+    };
+    Effect::None
 }
 
 fn reassign_key(
@@ -663,6 +775,17 @@ fn header(today: Option<&Today>) -> Line<'static> {
     let Some(t) = today else {
         return Line::raw("Loading…");
     };
+    let mut line = status_line(t);
+    if let Some(h) = &t.context_hint {
+        line.spans.push(Span::styled(
+            format!("  hint: {}", h.name),
+            Style::default().add_modifier(Modifier::DIM),
+        ));
+    }
+    line
+}
+
+fn status_line(t: &Today) -> Line<'static> {
     match &t.status {
         Some(Status::Running { topic, since, .. }) => Line::from(vec![
             Span::styled(
@@ -807,6 +930,22 @@ pub fn draw(state: &State, frame: &mut Frame, area: Rect) {
             " Reassign (Tab = fill, F2 = rename, Enter on empty = break) ",
         ),
         Mode::Note { input } => draw_input(frame, area, input, " Note "),
+        Mode::Hint {
+            input,
+            note,
+            selected,
+            end_preselected,
+            on_note,
+        } => draw_hint(
+            state,
+            frame,
+            area,
+            input,
+            note,
+            *selected,
+            *end_preselected,
+            *on_note,
+        ),
         Mode::EditTime { input } => draw_input(frame, area, input, " Edit HH:MM-HH:MM "),
         Mode::Cut { input } => draw_input(frame, area, input, " Cut at HH:MM "),
         Mode::Insert { input } => draw_input(frame, area, input, " Insert HH:MM-HH:MM topic "),
@@ -851,6 +990,65 @@ fn draw_input(frame: &mut Frame, area: Rect, input: &TextInput, title: &str) {
                 .title(title.to_owned()),
         ),
         r,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_hint(
+    state: &State,
+    frame: &mut Frame,
+    area: Rect,
+    input: &str,
+    note: &TextInput,
+    selected: usize,
+    end: bool,
+    on_note: bool,
+) {
+    let r = centred(area, 50, 15);
+    frame.render_widget(Clear, r);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(" Hint (Tab = note, Enter = set, Esc = cancel) ");
+    let inner = block.inner(r);
+    frame.render_widget(block, r);
+    let [line, note_line, rest] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(0),
+    ])
+    .areas(inner);
+    let cursor = |on: bool| if on { "▏" } else { "" };
+    frame.render_widget(
+        Paragraph::new(format!("> {input}{}", cursor(!on_note))),
+        line,
+    );
+    let at = note.byte_at(note.cursor);
+    let (before, after) = note.text.split_at(at);
+    let note_text = if on_note {
+        format!("note: {before}▏{after}")
+    } else {
+        format!("note: {}", note.text)
+    };
+    frame.render_widget(
+        Paragraph::new(note_text).style(Style::default().add_modifier(Modifier::DIM)),
+        note_line,
+    );
+    let items: Vec<ListItem> = hint_rows(state.today.as_ref(), input, end)
+        .into_iter()
+        .map(|row| match row {
+            HintRow::End => ListItem::new("End hint"),
+            HintRow::Pick(Row::Topic(t)) => ListItem::new(t.name.clone()),
+            HintRow::Pick(Row::New(n)) => ListItem::new(format!("+ new \"{n}\"")),
+        })
+        .collect();
+    let mut list = ListState::default();
+    if !items.is_empty() && (end || !input.trim().is_empty()) {
+        list.select(Some(selected.min(items.len() - 1)));
+    }
+    frame.render_stateful_widget(
+        List::new(items).highlight_style(Style::default().add_modifier(Modifier::REVERSED)),
+        rest,
+        &mut list,
     );
 }
 
@@ -932,9 +1130,77 @@ mod tests {
                 recent: vec![],
                 now: at(100_000),
                 end_hint: hint,
+                context_hint: None,
             }),
         );
         s
+    }
+
+    fn with_topics(mut s: State, active: bool) -> State {
+        let acme = Topic {
+            id: TopicId(1),
+            name: "acme".to_owned(),
+        };
+        if let Some(t) = s.today.as_mut() {
+            t.topics = vec![acme.clone()];
+            t.context_hint = active.then_some(acme);
+        }
+        s
+    }
+
+    #[test]
+    fn h_opens_modal_without_typing_in_normal_mode() {
+        let mut s = with_topics(loaded(1, None, None), false);
+        assert_eq!(update(&mut s, key(KeyCode::Char('h'))), Effect::None);
+        assert!(matches!(s.mode, Mode::Hint { ref input, .. } if input.is_empty()));
+        for c in "ac".chars() {
+            update(&mut s, key(KeyCode::Char(c)));
+        }
+        update(&mut s, key(KeyCode::Tab));
+        for c in "review".chars() {
+            update(&mut s, key(KeyCode::Char(c)));
+        }
+        assert_eq!(
+            update(&mut s, key(KeyCode::Enter)),
+            Effect::Hint {
+                topic: "acme".to_owned(),
+                note: Some("review".to_owned())
+            }
+        );
+        // An empty note sets none.
+        update(&mut s, key(KeyCode::Char('h')));
+        update(&mut s, key(KeyCode::Char('a')));
+        assert_eq!(
+            update(&mut s, key(KeyCode::Enter)),
+            Effect::Hint {
+                topic: "acme".to_owned(),
+                note: None
+            }
+        );
+    }
+
+    #[test]
+    fn h_with_active_hint_preselects_end() {
+        let mut s = with_topics(loaded(1, None, None), true);
+        update(&mut s, key(KeyCode::Char('h')));
+        assert!(matches!(
+            s.mode,
+            Mode::Hint {
+                end_preselected: true,
+                selected: 0,
+                ..
+            }
+        ));
+        assert_eq!(update(&mut s, key(KeyCode::Enter)), Effect::EndHint);
+    }
+
+    #[test]
+    fn esc_in_hint_modal_changes_nothing() {
+        let mut s = with_topics(loaded(1, None, None), true);
+        update(&mut s, key(KeyCode::Char('h')));
+        update(&mut s, key(KeyCode::Char('a')));
+        assert_eq!(update(&mut s, key(KeyCode::Esc)), Effect::None);
+        assert!(matches!(s.mode, Mode::Normal));
     }
 
     #[test]

@@ -268,6 +268,31 @@ pub fn insert(ctx: &mut Ctx, start: Instant, end: Instant, name: &str) -> Result
 }
 
 /// Remove the newest edit. `false` when there is nothing to undo.
+/// Set a context hint (TUI `h`, `lazytrack hint`) as its own undo batch.
+pub fn hint(
+    ctx: &mut Ctx,
+    topic: &str,
+    note: Option<&str>,
+) -> Result<tracking::Topic, tracking::Error> {
+    let now = ctx.clock.now();
+    let tx = ctx.db.conn_mut().transaction()?;
+    let batch = store::new_batch(&tx, now.utc)?;
+    let t = tracking::service::hint_in(&tx, topic, note, now, batch)?;
+    tx.commit()?;
+    Ok(t)
+}
+
+/// End the active hint as its own undo batch.
+pub fn end_hint(ctx: &mut Ctx) -> Result<tracking::Topic, tracking::Error> {
+    let now = ctx.clock.now();
+    let cutoff = ctx.config.day_cutoff;
+    let tx = ctx.db.conn_mut().transaction()?;
+    let batch = store::new_batch(&tx, now.utc)?;
+    let t = tracking::service::end_hint_in(&tx, now, cutoff, batch)?;
+    tx.commit()?;
+    Ok(t)
+}
+
 pub fn undo(ctx: &mut Ctx) -> Result<bool, Error> {
     let tx = ctx.db.conn_mut().transaction()?;
     let Some(latest) = store::latest_batch(&tx)? else {

@@ -6,7 +6,7 @@ use super::logic;
 use super::model::{Block, Inputs, Weights};
 use super::store;
 use crate::core::error::Result;
-use crate::core::time::{Cutoff, Day};
+use crate::core::time::{Cutoff, Day, Instant};
 
 /// Recompute `days` from `input` and replace their rows in one transaction.
 /// Days for which `is_approved` is true are left untouched.
@@ -44,6 +44,20 @@ pub fn clear(conn: &Connection) -> Result<()> {
 /// Stored blocks of days `from..=to`, ordered by start.
 pub fn blocks(conn: &Connection, from: Day, to: Day) -> Result<Vec<Block>> {
     store::blocks(conn, from, to)
+}
+
+/// `(hint id, start, end)` of day `day`'s allocations a hint claimed (evidence
+/// token `hint:<id>`), ordered by start.
+pub fn hinted(conn: &Connection, day: Day) -> Result<Vec<(i64, Instant, Instant)>> {
+    Ok(store::allocations_with(conn, day, "hint:")?
+        .into_iter()
+        .flat_map(|(s, e, ev)| {
+            ev.split(',')
+                .filter_map(|t| t.strip_prefix("hint:")?.parse().ok())
+                .map(|id| (id, s, e))
+                .collect::<Vec<_>>()
+        })
+        .collect())
 }
 
 #[cfg(test)]

@@ -311,6 +311,7 @@ fn reload(ctx: &mut Ctx, app: &mut App) {
 fn load_today(ctx: &Ctx) -> Result<service::Today, String> {
     let mut today = service::today(ctx).map_err(|e| e.to_string())?;
     today.status = review::service::status(ctx).map_err(|e| e.to_string())?;
+    today.context_hint = compose::active_hint(ctx).map_err(|e| e.to_string())?;
     let spans = review::service::rows(ctx).map_err(|e| e.to_string())?;
     let cutoff = ctx.config.day_cutoff;
     let day = day_of(today.now, cutoff);
@@ -369,7 +370,8 @@ fn load_today(ctx: &Ctx) -> Result<service::Today, String> {
         last.end = None;
     }
     let notes = service::notes(ctx.db.conn()).map_err(|e| e.to_string())?;
-    compose::attach_notes(&mut rows, &blocks, &notes, day, cutoff, today.now);
+    let hinted = attribution::service::hinted(ctx.db.conn(), day).map_err(|e| e.to_string())?;
+    compose::attach_notes(&mut rows, &blocks, &notes, &hinted, day, cutoff, today.now);
     let branch = compose::branch_notes(ctx, &[day]).map_err(|e| e.to_string())?;
     compose::attach_topic_notes(&mut rows, &branch, day, today.now);
     today.rows = rows;
@@ -507,6 +509,10 @@ fn run_effect(ctx: &mut Ctx, effect: Effect) -> Msg {
             Breaked::Recorded { .. } => "break recorded".to_owned(),
         }),
         Effect::Note(t) => service::note(ctx, None, &t).map(|_| "note saved".to_owned()),
+        Effect::Hint { topic, note } => {
+            review::service::hint(ctx, &topic, note.as_deref()).map(|t| format!("hint: {}", t.name))
+        }
+        Effect::EndHint => review::service::end_hint(ctx).map(|t| format!("hint {} ended", t.name)),
         Effect::RenameTopic { id, name, merge } => return rename_effect(ctx, id, &name, merge),
         other => {
             return match edit_effect(ctx, other) {
