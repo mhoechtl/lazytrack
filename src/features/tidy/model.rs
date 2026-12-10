@@ -213,6 +213,8 @@ pub enum Error {
     UndoBlocked,
     /// A locked day's stored copy cannot be read back.
     Frozen,
+    /// The tidied days could not be written as JSON.
+    Json,
     /// The range argument is not a day.
     Range(report::Error),
 }
@@ -232,6 +234,7 @@ impl fmt::Display for Error {
             Self::Locked => write!(f, "day is already locked"),
             Self::UndoBlocked => write!(f, "cannot unlock: raw text already expired"),
             Self::Frozen => write!(f, "locked day cannot be read"),
+            Self::Json => write!(f, "tidied days cannot be written as JSON"),
             Self::Range(e) => e.fmt(f),
         }
     }

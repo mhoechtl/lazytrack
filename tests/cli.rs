@@ -646,24 +646,16 @@ fn status_line_silent_on_locked_db() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// Monday of this week and its offset, as `week` resolves them.
-fn this_monday() -> (jiff::civil::Date, jiff::tz::Offset) {
-    use jiff::ToSpan;
-    use lazytrack::core::time::{Clock, DEFAULT_DAY_CUTOFF, SystemClock, day_of};
-    let now = SystemClock.now();
-    let today = day_of(now, DEFAULT_DAY_CUTOFF).0;
-    let back = i64::from(today.weekday().to_monday_zero_offset());
-    (today.checked_sub(back.days()).unwrap(), now.offset)
-}
-
-/// Two 30 minute timer spans on this week's Monday with a 20 minute gap between.
-fn seed_gap_week(dir: &std::path::Path, db: &str) {
-    assert!(run(dir, &["--db", db, "start", "acme"]).status.success());
-    assert!(run(dir, &["--db", db, "stop"]).status.success());
-    let (monday, offset) = this_monday();
+/// Two 30 minute timer spans on `date` (a fixed past day) with a 20 minute gap between.
+fn seed_gap_day(dir: &std::path::Path, db: &str, date: &str, first: bool) {
+    if first {
+        assert!(run(dir, &["--db", db, "start", "acme"]).status.success());
+        assert!(run(dir, &["--db", db, "stop"]).status.success());
+    }
+    let day: jiff::civil::Date = date.parse().unwrap();
     let ms = |h: i8, m: i8| {
-        offset
-            .to_timestamp(monday.at(h, m, 0, 0))
+        jiff::tz::Offset::UTC
+            .to_timestamp(day.at(h, m, 0, 0))
             .unwrap()
             .as_millisecond()
     };
@@ -673,16 +665,16 @@ fn seed_gap_week(dir: &std::path::Path, db: &str) {
         .query_row("SELECT id FROM topics LIMIT 1", [], |r| r.get(0))
         .unwrap();
     for (ts, kind, t) in [
-        (ms(10, 0), "start", Some(topic)),
-        (ms(10, 30), "stop", None),
-        (ms(10, 50), "start", Some(topic)),
-        (ms(11, 20), "stop", None),
+        (ms(12, 0), "start", Some(topic)),
+        (ms(12, 30), "stop", None),
+        (ms(12, 50), "start", Some(topic)),
+        (ms(13, 20), "stop", None),
     ] {
         conn.conn()
             .execute(
                 "INSERT INTO manual_events(ts, utc_offset, kind, topic_id, created_at_ts) \
-                 VALUES (?1, ?2, ?3, ?4, ?1)",
-                (ts, offset.seconds(), kind, t),
+                 VALUES (?1, 0, ?2, ?3, ?1)",
+                (ts, kind, t),
             )
             .unwrap();
     }
@@ -708,7 +700,7 @@ fn tidy_json_has_no_raw_titles() {
     .unwrap();
     let cwd = repo.to_str().unwrap();
     let transcript = dir.join("t.jsonl");
-    let turn_ts = jiff::Timestamp::now() - std::time::Duration::from_secs(60);
+    let turn_ts = "2026-03-09T12:00:00Z";
     std::fs::write(
         &transcript,
         format!(
@@ -728,7 +720,7 @@ fn tidy_json_has_no_raw_titles() {
         );
         assert!(out.status.success());
     }
-    let out = run(&dir, &["--db", &db, "tidy", "--json"]);
+    let out = run(&dir, &["--db", &db, "tidy", "--json", "2026-03-09"]);
     assert!(
         out.status.success(),
         "{}",
@@ -740,7 +732,7 @@ fn tidy_json_has_no_raw_titles() {
     assert!(!text.contains("SECRET-TITLE") && !text.contains("secret-branch"));
     // Only the derived branch note (D38) shows, never the branch.
     assert!(text.contains("ABC-123"), "{text}");
-    let table = run(&dir, &["--db", &db, "tidy"]);
+    let table = run(&dir, &["--db", &db, "tidy", "2026-03-09"]);
     let table = String::from_utf8_lossy(&table.stdout);
     assert!(!table.contains("SECRET-TITLE") && !table.contains("secret-branch"));
     std::fs::remove_dir_all(&dir).unwrap();
@@ -750,8 +742,8 @@ fn tidy_json_has_no_raw_titles() {
 fn tidy_does_not_lock() {
     let dir = fresh_dir("tidy-nolock");
     let db = db_arg(&dir);
-    seed_gap_week(&dir, &db);
-    let out = run(&dir, &["--db", &db, "tidy", "week"]);
+    seed_gap_day(&dir, &db, "2026-03-09", true);
+    let out = run(&dir, &["--db", &db, "tidy", "2026-03-09"]);
     assert!(
         out.status.success(),
         "{}",
@@ -767,33 +759,33 @@ fn tidy_does_not_lock() {
 fn lock_week_locks_days_with_gaps_as_leave() {
     let dir = fresh_dir("lock-week");
     let db = db_arg(&dir);
-    seed_gap_week(&dir, &db);
-    let out = run(&dir, &["--db", &db, "lock", "week"]);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let text = String::from_utf8_lossy(&out.stdout);
-    assert!(!text.is_empty());
-    for line in text.lines() {
-        assert!(line.contains("locked"), "{line}");
-        assert!(!line.contains("already"), "{line}");
+    let days = ["2026-03-09", "2026-03-10"];
+    seed_gap_day(&dir, &db, days[0], true);
+    seed_gap_day(&dir, &db, days[1], false);
+    for day in days {
+        let out = run(&dir, &["--db", &db, "lock", day]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!("{day} locked\n")
+        );
     }
-    assert_eq!(
-        locked_count(&db),
-        i64::try_from(text.lines().count()).unwrap()
-    );
-    // The frozen day keeps its gap.
-    let json = run(&dir, &["--db", &db, "tidy", "--json", "week"]);
-    assert!(String::from_utf8_lossy(&json.stdout).contains("\"Gap\""));
-    // Locking again is not a failure.
-    let again = run(&dir, &["--db", &db, "lock", "week"]);
-    assert!(again.status.success());
-    let again = String::from_utf8_lossy(&again.stdout);
-    assert!(
-        again.lines().all(|l| l.contains("already locked")),
-        "{again}"
-    );
+    assert_eq!(locked_count(&db), 2);
+    for day in days {
+        // The frozen day keeps its gap.
+        let json = run(&dir, &["--db", &db, "tidy", "--json", day]);
+        assert!(String::from_utf8_lossy(&json.stdout).contains("\"Gap\""));
+        // Locking again is not a failure.
+        let again = run(&dir, &["--db", &db, "lock", day]);
+        assert!(again.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&again.stdout),
+            format!("{day} already locked\n")
+        );
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }

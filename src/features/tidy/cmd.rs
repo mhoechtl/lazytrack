@@ -81,7 +81,7 @@ pub fn tidy(
     if json {
         println!(
             "{}",
-            serde_json::to_string_pretty(&days).map_err(|_| Error::Frozen)?
+            serde_json::to_string_pretty(&days).map_err(|_| Error::Json)?
         );
     } else {
         let tables: Vec<String> = days.iter().map(render).collect();
@@ -96,7 +96,7 @@ pub fn lock(ctx: &mut Ctx, range: Option<&str>, gather: &Gather<'_>) -> Result<(
         match service::lock(ctx, day, gather) {
             Ok((_, None)) => println!("{} locked", day.0),
             Ok((_, Some(LockNote::Today))) => {
-                println!("{} locked, today is not over; `u` unlocks", day.0);
+                println!("{} locked, today is not over", day.0);
             }
             Err(Error::Locked) => println!("{} already locked", day.0),
             Err(e) => return Err(e),
