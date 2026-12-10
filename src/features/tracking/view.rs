@@ -1042,7 +1042,8 @@ fn draw_hint(
         })
         .collect();
     let mut list = ListState::default();
-    if !items.is_empty() && (end || !input.trim().is_empty()) {
+    // Always highlighted: Enter picks `selected` even before anything is typed.
+    if !items.is_empty() {
         list.select(Some(selected.min(items.len() - 1)));
     }
     frame.render_stateful_widget(

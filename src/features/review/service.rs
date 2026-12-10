@@ -282,13 +282,18 @@ pub fn hint(
     Ok(t)
 }
 
-/// End the active hint as its own undo batch.
-pub fn end_hint(ctx: &mut Ctx) -> Result<tracking::Topic, tracking::Error> {
+/// End the active hint as its own undo batch. `away` (see
+/// `tracking::logic::hint_spans`) decides whether a hint is still active; an ended
+/// one gives [`tracking::Error::NoHint`] and writes nothing.
+pub fn end_hint(
+    ctx: &mut Ctx,
+    away: &[(Instant, Instant)],
+) -> Result<tracking::Topic, tracking::Error> {
     let now = ctx.clock.now();
     let cutoff = ctx.config.day_cutoff;
     let tx = ctx.db.conn_mut().transaction()?;
     let batch = store::new_batch(&tx, now.utc)?;
-    let t = tracking::service::end_hint_in(&tx, now, cutoff, batch)?;
+    let t = tracking::service::end_hint_in(&tx, away, now, cutoff, batch)?;
     tx.commit()?;
     Ok(t)
 }
@@ -337,6 +342,34 @@ mod tests {
             .iter()
             .map(|s| (s.start.utc.as_millisecond(), s.end.utc.as_millisecond()))
             .collect()
+    }
+
+    fn count(ctx: &Ctx, sql: &str) -> i64 {
+        ctx.db.conn().query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn undo_deletes_the_hint_and_its_note() {
+        let mut ctx = ctx_at(12 * H);
+        hint(&mut ctx, "acme", Some("review")).unwrap();
+        assert_eq!(count(&ctx, "SELECT COUNT(*) FROM notes"), 1);
+        assert!(undo(&mut ctx).unwrap());
+        assert_eq!(count(&ctx, "SELECT COUNT(*) FROM notes"), 0);
+        assert_eq!(count(&ctx, "SELECT COUNT(*) FROM manual_events"), 0);
+    }
+
+    #[test]
+    fn end_hint_after_long_away_writes_nothing() {
+        let mut ctx = ctx_at(9 * H);
+        hint(&mut ctx, "acme", None).unwrap();
+        set_now(&mut ctx, 11 * H);
+        let away = [(at(9 * H + H / 4), at(10 * H + H / 4))];
+        assert!(matches!(
+            end_hint(&mut ctx, &away),
+            Err(tracking::Error::NoHint)
+        ));
+        assert_eq!(count(&ctx, "SELECT COUNT(*) FROM manual_events"), 1);
+        assert!(end_hint(&mut ctx, &[]).is_ok());
     }
 
     #[test]

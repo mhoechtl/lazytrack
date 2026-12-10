@@ -110,7 +110,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
         Command::Hint { topic, note, end } => {
             if end {
-                tracking::cmd::hint(false, &review::service::end_hint(&mut ctx)?);
+                tracking::cmd::hint(false, &rules::end_hint(&mut ctx)?);
             } else {
                 let note = note.join(" ");
                 let t = review::service::hint(

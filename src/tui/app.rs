@@ -512,7 +512,7 @@ fn run_effect(ctx: &mut Ctx, effect: Effect) -> Msg {
         Effect::Hint { topic, note } => {
             review::service::hint(ctx, &topic, note.as_deref()).map(|t| format!("hint: {}", t.name))
         }
-        Effect::EndHint => review::service::end_hint(ctx).map(|t| format!("hint {} ended", t.name)),
+        Effect::EndHint => compose::end_hint(ctx).map(|t| format!("hint {} ended", t.name)),
         Effect::RenameTopic { id, name, merge } => return rename_effect(ctx, id, &name, merge),
         other => {
             return match edit_effect(ctx, other) {

@@ -198,11 +198,12 @@ pub fn hint_in(
 /// End the open hint at `now` inside `tx`, part of undo `batch`. Returns its topic.
 pub fn end_hint_in(
     tx: &Connection,
+    away: &[(Instant, Instant)],
     now: Instant,
     cutoff: Cutoff,
     batch: i64,
 ) -> Result<Topic, Error> {
-    let Some(h) = open_hint(&store::events(tx)?, &[], cutoff, now) else {
+    let Some(h) = open_hint(&store::events(tx)?, away, cutoff, now) else {
         return Err(Error::NoHint);
     };
     store::insert_event(tx, now, TimerKind::HintEnd, now.utc, Some(batch))?;

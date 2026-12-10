@@ -475,13 +475,24 @@ fn hint_candidates(
         .collect())
 }
 
+/// Away spans of the last 48 h, enough to cover any hint still open (it ends at the
+/// day cutoff).
+fn recent_away(ctx: &Ctx) -> Result<Vec<(Instant, Instant)>> {
+    let now = ctx.clock.now().utc;
+    let from = now - jiff::SignedDuration::from_hours(48);
+    sensors::away_intervals(ctx.db.conn(), from.as_millisecond(), now.as_millisecond())
+}
+
 /// The active hint's topic at now, away spans applied (Today header, `h` modal).
 pub fn active_hint(ctx: &Ctx) -> Result<Option<tracking::Topic>> {
-    let now = ctx.clock.now();
-    let conn = ctx.db.conn();
-    let from = now.utc - jiff::SignedDuration::from_hours(48);
-    let away = sensors::away_intervals(conn, from.as_millisecond(), now.utc.as_millisecond())?;
-    tracking::service::active_hint(conn, &away, ctx.config.day_cutoff, now)
+    let away = recent_away(ctx)?;
+    tracking::service::active_hint(ctx.db.conn(), &away, ctx.config.day_cutoff, ctx.clock.now())
+}
+
+/// End the active hint (TUI End hint, `lazytrack hint --end`), away spans applied.
+pub fn end_hint(ctx: &mut Ctx) -> std::result::Result<tracking::Topic, tracking::Error> {
+    let away = recent_away(ctx)?;
+    review::service::end_hint(ctx, &away)
 }
 
 /// Every automatic foreground candidate in `[from, to)` after the sandwich (spec
