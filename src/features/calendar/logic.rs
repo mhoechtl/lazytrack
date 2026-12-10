@@ -134,6 +134,9 @@ pub fn normalize_url(input: &str) -> Result<(SourceKind, String, bool), UrlError
     let Some((scheme, rest)) = split_scheme(input) else {
         return Ok((SourceKind::File, input.to_owned(), false));
     };
+    // A fragment is never sent; dropping it leaves nothing for a URL parser to
+    // misread as userinfo (`http://localhost#@evil.example`).
+    let rest = rest.split('#').next().unwrap_or_default();
     let rest = rest.strip_prefix("//").ok_or(UrlError::Invalid)?;
     if input.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err(UrlError::Invalid);
@@ -546,13 +549,17 @@ mod tests {
             normalize_url("http://evil.example\\@localhost/"),
             Err(UrlError::Invalid)
         );
-        // `#` ends the authority: the request goes to localhost; the fragment is kept
-        // but never sent by curl.
+        // `#` ends the authority: the request goes to localhost. The fragment is
+        // dropped, so no curl can read `localhost#` as userinfo of evil.example.
         assert_eq!(
             normalize_url("http://localhost#@evil.example"),
+            Ok((SourceKind::Url, "http://localhost".to_owned(), false))
+        );
+        assert_eq!(
+            normalize_url("https://h.example/c.ics?a=1#x@y"),
             Ok((
                 SourceKind::Url,
-                "http://localhost#@evil.example".to_owned(),
+                "https://h.example/c.ics?a=1".to_owned(),
                 false
             ))
         );

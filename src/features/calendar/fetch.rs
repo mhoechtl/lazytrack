@@ -85,6 +85,8 @@ pub(crate) fn create_private(path: &Path) -> std::io::Result<File> {
 
 /// The curl command for one fetch. The URL is not in it: it goes on stdin.
 pub(crate) fn command(loopback: bool, dest: &Path, headers: &Path) -> Command {
+    // Plain http only for the first request to a loopback feed: a redirect can name
+    // any host, so it must be https.
     let proto = if loopback { "=https,http" } else { "=https" };
     let mut c = Command::new("curl");
     // `-q` must come first: it stops curl from reading a user `.curlrc`.
@@ -96,11 +98,13 @@ pub(crate) fn command(loopback: bool, dest: &Path, headers: &Path) -> Command {
             "--fail",
             "--silent",
             "--show-error",
+            // `{}` and `[]` in a feed URL are literal, never a curl glob.
+            "--globoff",
             "--location",
             "--proto",
             proto,
             "--proto-redir",
-            proto,
+            "=https",
         ])
         .arg("--max-time")
         .arg(MAX_TIME_SECS.to_string())
@@ -192,6 +196,7 @@ mod tests {
             "--fail",
             "--silent",
             "--show-error",
+            "--globoff",
             "--location",
             "--proto",
             "=https",
@@ -213,7 +218,10 @@ mod tests {
         let lo = command(true, Path::new("/d/x"), Path::new("/d/h"));
         let lo: Vec<_> = lo.get_args().collect();
         assert!(lo.windows(2).any(|w| w == ["--proto", "=https,http"]));
-        assert!(lo.windows(2).any(|w| w == ["--proto-redir", "=https,http"]));
+        assert!(
+            lo.windows(2).any(|w| w == ["--proto-redir", "=https"]),
+            "a loopback feed never redirects to plain http"
+        );
     }
 
     #[test]
