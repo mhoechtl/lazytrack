@@ -687,4 +687,112 @@ mod tests {
         inp.guesses = vec![(i(H + 10 * MIN), i(H + 20 * MIN), B)];
         assert_eq!(gap_guess(&inp, &d.rows[g], Some(&d.rows[g - 1])), Some(B));
     }
+
+    /// Tiny deterministic generator so the property test needs no crate.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: u64) -> i64 {
+            i64::try_from(self.next() % n).unwrap()
+        }
+    }
+
+    /// Back-to-back spans with random holes over `window`: `(start, end)` relative to `T`.
+    fn timeline(rng: &mut Rng, window: i64, max_len: u64) -> Vec<(i64, i64)> {
+        let mut out = Vec::new();
+        let mut at = rng.below(30 * 60);
+        loop {
+            let len = 1 + rng.below(max_len);
+            if at + len > window {
+                return out;
+            }
+            out.push((at, at + len));
+            at += len + [0, 0, 30, 600, 1200][usize::try_from(rng.below(5)).unwrap()];
+        }
+    }
+
+    fn overlap(a: &Row, b: &Row) -> bool {
+        a.start.utc < b.end.utc && b.start.utc < a.end.utc
+    }
+
+    #[test]
+    fn property_clean_preserves_time() {
+        let window = 10 * H;
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        for case in 0..500 {
+            let mut inp = input(Vec::new());
+            inp.round_minutes = [0, 5, 15][usize::try_from(rng.below(3)).unwrap()];
+            for (s, e) in timeline(&mut rng, window, [90, 40 * 60, 90 * 60][case % 3]) {
+                match rng.below(8) {
+                    0 => inp.breaks.push((i(s), i(e))),
+                    1 => inp.blocks.push(blk(None, s, e, false)),
+                    k => inp.blocks.push(fg((k % 3) + 1, s, e)),
+                }
+            }
+            for (s, e) in timeline(&mut rng, window, 20 * 60) {
+                if rng.below(3) == 0 {
+                    let topic = Some(rng.below(4)).filter(|t| *t > 0);
+                    inp.blocks.push(blk(topic, s, e, true));
+                }
+            }
+            let d = tidy(&inp);
+            let total: i64 = inp.blocks.iter().map(|b| b.share_seconds).sum();
+            // (a) exact seconds per topic match the input.
+            for t in &d.topics {
+                let want: i64 = inp
+                    .blocks
+                    .iter()
+                    .filter(|b| b.topic == t.id)
+                    .map(|b| b.share_seconds)
+                    .sum();
+                assert_eq!(t.exact_seconds, want, "case {case}");
+            }
+            let exact: i64 = d.topics.iter().map(|t| t.exact_seconds).sum();
+            assert_eq!(exact, total, "case {case}");
+            // (b) permille sums to 1000 when any time exists.
+            let permille: u32 = d.topics.iter().map(|t| u32::from(t.permille)).sum();
+            assert_eq!(permille, if total > 0 { 1000 } else { 0 }, "case {case}");
+            // (c) sorted; no overlaps within a kind. Capped topic rows may span other
+            // topics' rows (spec step 3), but never a break, a gap or their own topic.
+            assert!(
+                d.rows.windows(2).all(|w| w[0].start.utc <= w[1].start.utc),
+                "case {case}"
+            );
+            for (x, a) in d.rows.iter().enumerate() {
+                for b in &d.rows[x + 1..] {
+                    let agent = |r: &Row| matches!(r.kind, RowKind::AgentOnly { .. });
+                    let topics = |r: &Row| matches!(r.kind, RowKind::Topic { .. });
+                    let clash = match (agent(a), agent(b)) {
+                        (true, true) => true,
+                        (false, false) => !(topics(a) && topics(b)) || topic_of(a) == topic_of(b),
+                        _ => false,
+                    };
+                    assert!(!(clash && overlap(a, b)), "case {case}: {a:?} / {b:?}");
+                }
+            }
+            // (d) per topic with rows, row seconds sum to the topic's seconds.
+            for t in &d.topics {
+                let rows: Vec<&Row> = d
+                    .rows
+                    .iter()
+                    .filter(|r| topic_of(r) == Some(t.id))
+                    .collect();
+                if !rows.is_empty() {
+                    let sum: i64 = rows.iter().map(|r| r.seconds).sum();
+                    assert_eq!(sum, t.seconds, "case {case}");
+                }
+            }
+            // (e) rounded day total is the exact total to the nearest unit.
+            let unit = i64::from(inp.round_minutes) * 60;
+            if unit > 0 {
+                let rounded: i64 = d.topics.iter().map(|t| t.seconds).sum();
+                assert_eq!(rounded, (total + unit / 2) / unit * unit, "case {case}");
+            }
+        }
+    }
 }
