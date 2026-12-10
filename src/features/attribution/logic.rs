@@ -123,8 +123,8 @@ fn split(
 ///
 /// Every boundary (floored to the second) of every input, plus each day cutoff,
 /// cuts a slice. Per slice the foreground claimant is the first covering `fg`
-/// interval (topic `None`: unsorted focus) unless a break covers it; background claimants are the topics of covering turns (same
-/// topic merges). Overrides apply last, oldest first. Shares are
+/// interval (topic `None`: unsorted focus) unless a break covers it; background
+/// claimants are the topics of covering turns (same topic merges). Overrides apply last, oldest first. Shares are
 /// `floor(len * w / W)`; leftover seconds go to the foreground topic, or with no
 /// foreground one each in ascending topic order (unsorted last).
 #[must_use]
@@ -298,7 +298,7 @@ pub fn layer_foreground(
             Interval {
                 start: at(a, *off),
                 end: at(b, *off),
-                topic: c.topic,
+                topic: c.topic.filter(|_| c.source != FgSource::Unsorted),
                 evidence: FgEvidence::Auto(c.source),
             },
             *idx,
@@ -350,50 +350,64 @@ pub fn mask_timer(timer: &[Interval], long_away: &[(Instant, Instant)]) -> Vec<I
     out
 }
 
-/// Spec S4: a run of touching `Unsorted` candidates, at most `max_secs` long in
-/// total, whose touching neighbours on both sides carry the same topic, becomes a
-/// `Sandwich` on that topic. Returns all candidates sorted by start.
+/// Spec S4: a run of `Unsorted` candidates chained end to start, at most
+/// `max_secs` long in total, becomes a `Sandwich` on topic `t` when a side
+/// candidate ending exactly at the run start and one starting exactly at the run
+/// end both carry `t`. Runs and sides must touch at whole seconds: any gap breaks
+/// a run. Sides are found by touch, not by sort order, so overlapping hints or
+/// meetings do not interfere; unsorted and tentative candidates are never sides,
+/// and the best-ranked touching side counts. Returns all candidates sorted by
+/// start; every `Unsorted` left keeps topic `None`.
 #[must_use]
 pub fn sandwich(c: &[FgCandidate], max_secs: i64) -> Vec<FgCandidate> {
     let mut all = c.to_vec();
     all.sort_by_key(|x| (x.start.utc, x.end.utc));
-    let unsorted = |x: &FgCandidate| x.source == FgSource::Unsorted;
-    let side = |x: &FgCandidate| {
-        x.topic
-            .filter(|_| !unsorted(x) && !matches!(x.source, FgSource::TentativeMeeting(_)))
-    };
-    let mut pos = 0;
-    while pos < all.len() {
-        if !unsorted(&all[pos]) {
-            pos += 1;
-            continue;
+    for x in &mut all {
+        if x.source == FgSource::Unsorted {
+            x.topic = None;
         }
+    }
+    let is_side = |x: &FgCandidate| {
+        !matches!(x.source, FgSource::Unsorted | FgSource::TentativeMeeting(_)) && x.topic.is_some()
+    };
+    let side_topic = |all: &[FgCandidate], touch: &dyn Fn(&FgCandidate) -> bool| {
+        all.iter()
+            .filter(|x| is_side(x) && touch(x))
+            .min_by_key(|x| (x.source.rank(), x.start.utc, x.source.id()))
+            .and_then(|x| x.topic)
+    };
+    let runs_of: Vec<usize> = (0..all.len())
+        .filter(|&n| all[n].source == FgSource::Unsorted)
+        .collect();
+    let mut pos = 0;
+    while pos < runs_of.len() {
         let first = pos;
-        while pos + 1 < all.len()
-            && unsorted(&all[pos + 1])
-            && sec(all[pos].end) == sec(all[pos + 1].start)
+        while pos + 1 < runs_of.len()
+            && sec(all[runs_of[pos]].end) == sec(all[runs_of[pos + 1]].start)
         {
             pos += 1;
         }
-        let last = pos;
+        let run = &runs_of[first..=pos];
         pos += 1;
-        let len: i64 = all[first..=last]
+        let len: i64 = run
             .iter()
-            .map(|x| sec(x.end) - sec(x.start))
+            .map(|&n| sec(all[n].end) - sec(all[n].start))
             .sum();
-        if len > max_secs || first == 0 || last + 1 >= all.len() {
+        let (Some(&head), Some(&tail)) = (run.first(), run.last()) else {
+            continue;
+        };
+        if len > max_secs {
             continue;
         }
-        let (left, right) = (&all[first - 1], &all[last + 1]);
-        let touching =
-            sec(left.end) == sec(all[first].start) && sec(all[last].end) == sec(right.start);
-        if let (Some(lt), Some(rt)) = (side(left), side(right))
-            && touching
+        let (from, to) = (sec(all[head].start), sec(all[tail].end));
+        let left = side_topic(&all, &|x| sec(x.end) == from);
+        let right = side_topic(&all, &|x| sec(x.start) == to);
+        if let (Some(lt), Some(rt)) = (left, right)
             && lt == rt
         {
-            for x in &mut all[first..=last] {
-                x.topic = Some(lt);
-                x.source = FgSource::Sandwich;
+            for &n in run {
+                all[n].topic = Some(lt);
+                all[n].source = FgSource::Sandwich;
             }
         }
     }
@@ -1102,6 +1116,36 @@ mod tests {
             got[1..4].iter().all(|x| (x.topic, x.source) == won),
             "{got:?}"
         );
+    }
+
+    #[test]
+    fn sandwich_sides_by_touch_not_sort_order() {
+        let get = |c: &[FgCandidate]| {
+            sandwich(c, SANDWICH_MAX_S)
+                .into_iter()
+                .find(|x| sec(x.start) == T + 60 && sec(x.end) == T + 100)
+                .map(|x| (x.topic, x.source))
+                .unwrap()
+        };
+        let won = (Some(A), FgSource::Sandwich);
+        let base = [
+            cand(Some(A), FgSource::Rule(1), T, T + 60),
+            cand(None, FgSource::Unsorted, T + 60, T + 100),
+            cand(Some(A), FgSource::Rule(1), T + 100, T + 200),
+        ];
+        let mut c = base.to_vec();
+        c.push(cand(Some(B), FgSource::TentativeMeeting(9), T, T + H));
+        assert_eq!(get(&c), won);
+        let mut c = base.to_vec();
+        c.push(cand(Some(C), FgSource::Hint(4), T - H, T + H));
+        assert_eq!(get(&c), won);
+    }
+
+    #[test]
+    fn unsorted_always_claims_none() {
+        let c = [cand(Some(A), FgSource::Unsorted, T, T + MIN)];
+        let got = layer_foreground(&[], &c, &[], &[]);
+        assert_eq!(got[0].topic, None);
     }
 
     fn blk(s: i64, e: i64, share: i64, agent_only: bool) -> Block {
