@@ -2,8 +2,10 @@
 pub mod agent;
 pub mod attribution;
 pub mod claude;
+pub mod health;
 pub mod matching;
 pub mod report;
+pub mod retention;
 pub mod review;
 pub mod sensors;
 pub mod setup;

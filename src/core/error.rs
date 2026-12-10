@@ -15,6 +15,9 @@ pub enum Error {
         name: String,
         source: rusqlite::Error,
     },
+    /// A file we edit in place is not what we expect. A fixed state message, never
+    /// the file's text.
+    Settings(&'static str),
     /// Neither the XDG variable nor `HOME` is set.
     NoHome,
     /// A database from a dev build before v0.2.0; never migrated, never touched.
@@ -42,6 +45,7 @@ impl fmt::Display for Error {
             Self::Migration { name, source } => {
                 write!(f, "migration {name} failed: {source}")
             }
+            Self::Settings(m) => write!(f, "{m}"),
             Self::NoHome => write!(
                 f,
                 "cannot locate home: neither XDG variable nor HOME is set"

@@ -6,6 +6,8 @@ mod logic;
 mod model;
 pub mod service;
 
+pub use service::expire_events;
+
 /// Spool and `events.source` name for Claude Code hook events.
 pub const SOURCE: &str = "claude";
 

@@ -50,6 +50,37 @@ pub struct Sources {
     pub notice: fn(Notice),
 }
 
+/// Settings the caller passes in; `watch` imports no config, so no default lives here.
+#[derive(Debug, Clone, Copy)]
+pub struct RunOpts {
+    /// Day files older than this many UTC days are deleted, ingested or not.
+    pub keep_days: u32,
+}
+
+/// Delete this sensor's day files older than `keep_days` (a file dated `today - keep_days`
+/// stays), whether ingested or not, and return how many went. Only
+/// `sensorlog::{list_day_files, remove_day}` run, and neither takes the writer lock, so
+/// this is safe while the [`Writer`] holds it. `remove_day` itself never removes today's.
+pub fn prune_old(
+    sensor_dir: &std::path::Path,
+    today: jiff::civil::Date,
+    keep_days: u32,
+) -> sensorlog::Result<usize> {
+    let Ok(keep) = jiff::Span::new().try_days(i64::from(keep_days)) else {
+        return Ok(0);
+    };
+    let Ok(limit) = today.checked_sub(keep) else {
+        return Ok(0);
+    };
+    let mut removed = 0;
+    for f in sensorlog::list_day_files(sensor_dir)? {
+        if f.date < limit && sensorlog::remove_day(sensor_dir, f.date, today)? {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
 /// Non-fatal conditions reported through [`Sources::notice`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Notice {
@@ -283,12 +314,14 @@ impl Drop for Running {
 
 /// Run the watcher until `sources.stop` fires (Ok) or the Wayland connection breaks.
 /// Another writer on the sensor dir gives [`sensorlog::Error::AlreadyRunning`] before
-/// anything is written.
-pub fn run(sources: Sources) -> Result<()> {
+/// anything is written. Old day files are pruned per [`RunOpts`] on start and once per
+/// UTC day; a failed prune is skipped, never fatal.
+pub fn run(sources: Sources, opts: RunOpts) -> Result<()> {
     let start = std::time::Instant::now();
     let dir = sources.sensors_dir.join(SENSOR);
     let redact_path = sources.sensors_dir.join(REDACT_FILE);
     let mut writer = Writer::open(&dir, &manifest(), now_ms())?;
+    let mut pruned_on = prune_today(&dir, opts, None);
     let running = Running(Arc::new(AtomicBool::new(true)));
     let (tx, rx) = mpsc::channel::<Msg>();
 
@@ -353,6 +386,9 @@ pub fn run(sources: Sources) -> Result<()> {
             None => rx.recv().unwrap_or_else(|_| Msg::Stop(now_ms())),
         };
         let tick = matches!(msg, Msg::Tick { .. });
+        if tick {
+            pruned_on = prune_today(&dir, opts, pruned_on);
+        }
         // Before each possible window write and each pulse (contract S6).
         if tick || matches!(msg, Msg::Hypr(..) | Msg::Seed(..) | Msg::Poll(_)) {
             redactor.reload_if_changed(&redact_path);
@@ -374,6 +410,21 @@ pub fn run(sources: Sources) -> Result<()> {
             None => {}
         }
     }
+}
+
+/// Prune once per UTC date: `done` is the date of the last prune. Returns the date now
+/// pruned for (`done` itself when it already was today).
+fn prune_today(
+    dir: &std::path::Path,
+    opts: RunOpts,
+    done: Option<jiff::civil::Date>,
+) -> Option<jiff::civil::Date> {
+    let today = sensorlog::utc_date(jiff::Timestamp::now());
+    if done == Some(today) {
+        return done;
+    }
+    let _ = prune_old(dir, today, opts.keep_days);
+    Some(today)
 }
 
 fn write_lines(writer: &mut Writer, lines: Vec<Line>) -> Result<()> {
@@ -404,6 +455,57 @@ mod tests {
             title: title.to_owned(),
             ..Seed::default()
         }
+    }
+
+    fn temp(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("lt-watch-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn watch_prune_old_respects_cap_while_holding_lock() {
+        let sensors = temp("prune");
+        let dir = sensors.join(SENSOR);
+        let mut writer = Writer::open(&dir, &manifest(), 1).unwrap();
+        std::fs::write(sensors.join(REDACT_FILE), b"r").unwrap();
+        let today: jiff::civil::Date = "2026-12-10".parse().unwrap();
+        for d in ["2026-11-09", "2026-11-10", "2026-12-09"] {
+            std::fs::write(dir.join(format!("{d}.jsonl")), b"x").unwrap();
+        }
+        assert_eq!(prune_old(&dir, today, 30).unwrap(), 1);
+        let left: Vec<String> = sensorlog::list_day_files(&dir)
+            .unwrap()
+            .into_iter()
+            .map(|f| f.name)
+            .collect();
+        assert_eq!(left, ["2026-11-10.jsonl", "2026-12-09.jsonl"]);
+        assert!(sensors.join(REDACT_FILE).exists());
+        assert!(dir.join(sensorlog::MANIFEST_FILE).exists());
+        let now: jiff::Timestamp = "2026-12-10T10:00:00Z".parse().unwrap();
+        let mut line = Line {
+            v: CONTRACT,
+            id: writer.next_id(),
+            ts_ms: now.as_millisecond(),
+            off_s: 0,
+            shape: Shape::Pulse,
+            stream: "sensor".to_owned(),
+            dur_ms: None,
+            data: Map::new(),
+            boot: String::new(),
+            redact_rule: None,
+        };
+        writer.write(&line, now).unwrap();
+        line.id = writer.next_id();
+        assert_eq!(
+            prune_old(&dir, today, 0).unwrap(),
+            2,
+            "today is never removed"
+        );
+        writer.write(&line, now).unwrap();
+        assert!(dir.join("2026-12-10.jsonl").exists());
+        std::fs::remove_dir_all(&sensors).unwrap();
     }
 
     #[test]

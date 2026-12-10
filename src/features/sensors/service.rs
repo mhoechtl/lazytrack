@@ -334,6 +334,12 @@ pub fn backlog(conn: &Connection, dir: &Path) -> Result<Vec<Backlog>> {
     Ok(out)
 }
 
+/// `(rows stored under fail-closed rule 0, all rows)` of `sensor`'s `window` events
+/// since `since_ms`: the watcher redacts everything when its rules are unreadable.
+pub fn fail_closed_share(conn: &Connection, sensor: &str, since_ms: i64) -> Result<(u64, u64)> {
+    store::fail_closed_share(conn, sensor, since_ms)
+}
+
 fn instant(ms: i64, off: i32) -> Result<Instant> {
     Ok(Instant {
         utc: jiff::Timestamp::from_millisecond(ms)?,

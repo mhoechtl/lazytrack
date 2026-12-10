@@ -177,6 +177,28 @@ pub fn session_rows(lanes: &[LaneRow], agent_only: &[AgentOnly]) -> Vec<SessionR
     rows
 }
 
+/// Whether `expired` holds for every tracking day these `(ts, utc_offset)` stamps (turn
+/// starts, events) touched. Days between them do not count. No stamps, or one out of
+/// range: `false` (keep the text).
+pub fn all_days_expired(
+    starts: &[(i64, i32)],
+    cutoff: crate::core::time::Cutoff,
+    expired: &dyn Fn(crate::core::time::Day) -> crate::core::error::Result<bool>,
+) -> crate::core::error::Result<bool> {
+    if starts.is_empty() {
+        return Ok(false);
+    }
+    for &(ts, off) in starts {
+        let Some(d) = crate::core::time::row_day(ts, off, cutoff) else {
+            return Ok(false);
+        };
+        if !expired(d)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {

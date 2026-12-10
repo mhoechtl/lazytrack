@@ -11,7 +11,7 @@ use super::error::{Error, Result};
 use super::xdg_dir;
 
 /// Wait this long on a locked database before failing.
-const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
+pub const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 /// The hook gives up on a locked database quickly; the drain redacts later anyway.
 const READ_ONLY_BUSY_TIMEOUT: Duration = Duration::from_millis(50);
 
@@ -55,6 +55,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 3,
         name: "window_rules",
         sql: include_str!("../../migrations/003_window_rules.sql"),
+    },
+    Migration {
+        version: 4,
+        name: "days",
+        sql: include_str!("../../migrations/004_days.sql"),
     },
 ];
 
@@ -364,7 +369,8 @@ mod tests {
             vec![
                 (1, "initial".to_owned()),
                 (2, "sensors".to_owned()),
-                (3, "window_rules".to_owned())
+                (3, "window_rules".to_owned()),
+                (4, "days".to_owned())
             ]
         );
         for t in [
@@ -600,6 +606,9 @@ mod tests {
         ("sensor_offsets", "file", Class::Struct),
         ("sensor_coverage", "sensor", Class::Struct),
         ("sensor_coverage", "boot_id", Class::Struct),
+        ("days", "day", Class::Struct),
+        // Frozen tidied day: user text only (topic names, notes), no raw activity.
+        ("days", "clean_json", Class::Label),
     ];
 
     #[test]

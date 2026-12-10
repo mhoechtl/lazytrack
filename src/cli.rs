@@ -32,7 +32,12 @@ pub enum Command {
     /// Stop the running timer.
     Stop,
     /// Show the running topic and elapsed time.
-    Status,
+    Status {
+        /// For a shell prompt: at most one line, at most once a day, only on a terminal,
+        /// and only when something needs attention. Silent on any error.
+        #[arg(long)]
+        line: bool,
+    },
     /// Start or end a break. The running topic resumes when it ends.
     Break {
         /// Record a finished break of this length, e.g. 30m or 1h15m.
@@ -91,6 +96,9 @@ pub enum Command {
         #[command(subcommand)]
         what: SetupWhat,
     },
+    /// Check that tracking is healthy: sensors alive, redaction working, nothing piling
+    /// up. One line per check; exit 1 when any check fails. Prints counts and states only.
+    Doctor,
     /// Update to the latest release. Replaces the binary only if install.sh put it
     /// in ~/.local/bin; for a cargo or package install, prints the command to run.
     Update,
@@ -116,6 +124,13 @@ pub enum SetupWhat {
     /// Install, enable and start the systemd user unit that runs `lazytrack watch`.
     Watcher {
         /// Stop, disable and delete the unit instead.
+        #[arg(long)]
+        remove: bool,
+    },
+    /// Install the Claude Code plugin and deny Claude reading lazytrack's data dir
+    /// (`permissions.deny` in ~/.claude/settings.json; a backup is written first).
+    Claude {
+        /// Uninstall the plugin and drop the deny rule instead.
         #[arg(long)]
         remove: bool,
     },

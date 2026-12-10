@@ -14,7 +14,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use lazytrack::sensorlog::{self, Line, Parsed, RedactRule, Shape};
-use lazytrack::watch::{self, Sources};
+use lazytrack::watch::{self, RunOpts, Sources};
 
 fn fresh_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("lt-watch-it-{name}-{}", std::process::id()));
@@ -54,6 +54,9 @@ fn setup(dir: &Path, args: &[&str]) -> std::process::Output {
         .env("XDG_CONFIG_HOME", dir.join("config"))
         .env("XDG_STATE_HOME", dir.join("state"))
         .env("XDG_RUNTIME_DIR", dir.join("run"))
+        .env_remove("HYPRLAND_INSTANCE_SIGNATURE")
+        .env_remove("WAYLAND_SOCKET")
+        .env_remove("WAYLAND_DISPLAY")
         .env("LAZYTRACK_NO_UPDATE_CHECK", "1")
         .env("FAKE_LOG", dir.join("systemctl.log"))
         .env("FAKE_MARK", dir.join("enabled"))
@@ -74,7 +77,8 @@ fn setup_watcher_is_idempotent() {
     let out = setup(&dir, &[]);
     assert!(out.status.success(), "{out:?}");
     let text = std::fs::read_to_string(&unit).unwrap();
-    assert!(text.contains("ExecStart=%h/.local/bin/lazytrack watch"));
+    let exe = env!("CARGO_BIN_EXE_lazytrack");
+    assert!(text.contains(&format!("ExecStart={exe} watch\n")), "{text}");
     assert!(text.contains("Restart=always"));
     assert!(log(&dir).contains("--user daemon-reload"));
     assert!(log(&dir).contains("--user enable --now lazytrack-watch.service"));
@@ -180,7 +184,7 @@ fn start(runtime: &Path, rules: &[RedactRule]) -> Running {
         stop: rx,
         notice: record_notice,
     };
-    let handle = thread::spawn(move || watch::run(src));
+    let handle = thread::spawn(move || watch::run(src, RunOpts { keep_days: 30 }));
     Running {
         sensors,
         stop,

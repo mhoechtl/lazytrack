@@ -12,12 +12,13 @@ use crate::core::error::Result;
 use crate::core::time::{Cutoff, Day, Instant, day_of};
 use crate::features::agent::{self, Assignment, Rules, SessionFacts};
 use crate::features::claude;
+use crate::features::health::{self, Check, Level, logic as hl};
 use crate::features::matching::{self, Matcher, Subject, WindowSubject};
 use crate::features::sensors::{self, WindowFacts};
 use crate::features::spool::{self, SpoolLine};
 use crate::features::tracking::service::TodayRow;
 use crate::features::tracking::{self, Note, Slot};
-use crate::features::{attribution, report, review};
+use crate::features::{attribution, report, retention, review};
 use crate::sensorlog;
 
 /// `$HOME`, or empty (then `~` rules match nothing).
@@ -281,7 +282,7 @@ pub fn ingest_all(ctx: &mut Ctx, dirs: &Dirs) -> Report {
 }
 
 /// Topic merge step for `tracking::service::rename`: move every reference of `from`
-/// held by other features to `into`, and drop the attribution cache (rebuilt on read).
+/// held by other features to `into`, and rewrite the attribution cache (open days rebuild on read, locked days keep it).
 pub fn merge_topic(
     conn: &Connection,
     from: crate::features::tracking::TopicId,
@@ -290,7 +291,7 @@ pub fn merge_topic(
     review::service::move_topic(conn, from, into)?;
     matching::service::move_topic(conn, from.0, into.0)?;
     agent::service::move_topic(conn, from.0, into.0)?;
-    attribution::service::clear(conn)?;
+    attribution::service::move_topic(conn, from.0, into.0)?;
     Ok(())
 }
 
@@ -627,9 +628,7 @@ fn inputs_and_hits(
     Ok((input, auto))
 }
 
-/// Rebuild attribution for `days`. No day can be approved yet, so all are rebuilt.
-// plan 04: a locked (approved) day must not be rewritten here; pass its lock check as
-// `is_approved` below instead of `|_| false`.
+/// Rebuild attribution for `days`. Locked days are frozen (D20) and left alone.
 /// Window rules that placed or masked focus get a hit, once per interval.
 pub fn refresh(ctx: &mut Ctx, days: &[Day]) -> std::result::Result<(), review::Error> {
     let Some((from, to)) = day_window(ctx, days)? else {
@@ -642,9 +641,345 @@ pub fn refresh(ctx: &mut Ctx, days: &[Day]) -> std::result::Result<(), review::E
         background: ctx.config.background_weight,
     };
     let cutoff = ctx.config.day_cutoff;
-    attribution::service::rebuild(ctx.db.conn_mut(), days, &input, w, cutoff, &|_| false)?;
+    // A failed lookup counts as unlocked: a rebuild is never skipped for a read error.
+    let locked: Vec<Day> = days
+        .iter()
+        .copied()
+        .filter(|d| retention::is_locked(ctx.db.conn(), *d).unwrap_or(false))
+        .collect();
+    attribution::service::rebuild(ctx.db.conn_mut(), days, &input, w, cutoff, &|d| {
+        locked.contains(&d)
+    })?;
     matching::service::record_window_hits(ctx.db.conn(), &hits)?;
     Ok(())
+}
+
+/// Rows changed by expiring one day: sensor events, claude events, sessions, turns.
+pub type ExpiryStats = (usize, usize, usize, usize);
+
+/// Expire the raw text of one locked day in the caller's transaction: each feature
+/// strips its own rows, then the day is marked expired. A second run changes nothing.
+fn expire_day(
+    conn: &Connection,
+    day: Day,
+    cutoff: Cutoff,
+    now: jiff::Timestamp,
+) -> retention::Result<ExpiryStats> {
+    let sensors = retention::expire_events(conn, day, cutoff)?;
+    let events = claude::expire_events(conn, day, cutoff)?;
+    let expired = |d: Day| Ok(d == day || retention::is_expired(conn, d)?);
+    let (sessions, turns) = agent::expire_text(conn, day, cutoff, &expired)?;
+    retention::mark_expired(conn, day, now)?;
+    Ok((sensors, events, sessions, turns))
+}
+
+/// Run `step` for each of `days` in its own transaction. Whatever happens, once any day
+/// committed `checkpoint` runs, so a later day's failure does not leave the committed
+/// days' text in the `-wal` file; the step's error wins over the checkpoint's.
+fn expire_days(
+    conn: &mut Connection,
+    days: &[Day],
+    step: &mut dyn FnMut(&Connection, Day) -> retention::Result<()>,
+    checkpoint: &dyn Fn(&Connection) -> retention::Result<bool>,
+) -> retention::Result<()> {
+    let mut committed = false;
+    let mut result = Ok(());
+    for &day in days {
+        let one = conn.transaction().map_err(Into::into).and_then(|tx| {
+            step(&tx, day)?;
+            tx.commit()?;
+            Ok(())
+        });
+        match one {
+            Ok(()) => committed = true,
+            Err(e) => {
+                result = Err(e);
+                break;
+            }
+        }
+    }
+    if committed {
+        let cp = checkpoint(conn);
+        if result.is_ok() {
+            cp?;
+        }
+    }
+    result
+}
+
+/// Expire the raw text of every locked day whose lock is older than
+/// `raw_retention_days`, one transaction per day, then checkpoint the WAL so the text
+/// leaves the `-wal` file too. Returns how many days expired. Unlocked days never expire.
+fn expire_locked(ctx: &mut Ctx) -> retention::Result<usize> {
+    let now = ctx.clock.now();
+    let cutoff = ctx.config.day_cutoff;
+    let due = retention::due_days(
+        ctx.db.conn(),
+        retention::retention_cutoff(now, ctx.config.raw_retention_days),
+    )?;
+    expire_days(
+        ctx.db.conn_mut(),
+        &due,
+        &mut |tx, day| expire_day(tx, day, cutoff, now.utc).map(drop),
+        &retention::checkpoint,
+    )?;
+    Ok(due.len())
+}
+
+/// Unlink the sensor day files that are fully ingested and touch only expired days.
+fn prune_sensors(ctx: &Ctx, root: &Path) -> retention::Result<usize> {
+    retention::prune_sensor_files(
+        ctx.db.conn(),
+        root,
+        sensorlog::utc_date(ctx.clock.now().utc),
+        ctx.config.day_cutoff,
+    )
+}
+
+/// [`expire_locked`], then, when `sensors` (the sensors dir) is given, the sensor day
+/// file prune. Returns how many days expired.
+pub fn expire_due(ctx: &mut Ctx, sensors: Option<&Path>) -> retention::Result<usize> {
+    let n = expire_locked(ctx)?;
+    if let Some(root) = sensors {
+        prune_sensors(ctx, root)?;
+    }
+    Ok(n)
+}
+
+/// What the daily run tells the user when it fails: fixed text, never the error (it may
+/// carry a path or raw text).
+const RETENTION_PROBLEM: &str = "retention could not run, will retry";
+
+/// Lazy retention, at most once per tracking day (marker `retention-run` in the state
+/// dir): [`expire_due`] for the locked days, then the sensor file prune. Called at the
+/// start of every command that is not a hook, the sensor, an update or `status --line`.
+/// Never fatal: a failure returns one fixed line for stderr. A failed expiry is marked
+/// too (one line a day, retried the next tracking day); a failed prune after a committed expiry
+/// still counts as done (the next day's run prunes again).
+pub fn daily(ctx: &mut Ctx, dirs: &Dirs) -> Option<&'static str> {
+    let marker = health::service::marker_path(health::service::RETENTION_MARKER).ok()?;
+    run_daily(ctx, dirs.sensors.as_deref(), &marker)
+}
+
+fn run_daily(ctx: &mut Ctx, sensors: Option<&Path>, marker: &Path) -> Option<&'static str> {
+    let today = day_of(ctx.clock.now(), ctx.config.day_cutoff);
+    if health::service::done_today(marker, today) {
+        return None;
+    }
+    if expire_locked(ctx).is_err() {
+        // Marked anyway: the line shows once a day, and the next tracking day retries.
+        let _ = health::service::once_per_day(marker, today);
+        return Some(RETENTION_PROBLEM);
+    }
+    let pruned = sensors.map_or(Ok(0), |root| prune_sensors(ctx, root));
+    // Best effort: a marker that cannot be written only means a second run today.
+    let _ = health::service::once_per_day(marker, today);
+    pruned.err().map(|_| RETENTION_PROBLEM)
+}
+
+/// Oldest unlocked work day with tracked time, and how many such days there are: days
+/// with allocations that are not locked, today and off days excluded. For the nudge.
+pub fn oldest_unlocked(ctx: &Ctx) -> Result<Option<(Day, usize)>> {
+    let today = day_of(ctx.clock.now(), ctx.config.day_cutoff);
+    let mut days = Vec::new();
+    for d in attribution::service::allocation_days(ctx.db.conn())? {
+        let off = ctx.config.off_days.contains(&d.0.weekday());
+        if d != today && !off && !retention::is_locked(ctx.db.conn(), d).map_err(retention_err)? {
+            days.push(d);
+        }
+    }
+    Ok(days.first().map(|&d| (d, days.len())))
+}
+
+/// The Today banner for plan 04's unlocked-day nudge; `None` when there is none or it
+/// cannot be read (a banner never blocks the view).
+#[must_use]
+pub fn nudge_banner(ctx: &Ctx) -> Option<String> {
+    let today = day_of(ctx.clock.now(), ctx.config.day_cutoff);
+    let oldest = oldest_unlocked(ctx).ok()?;
+    hl::Nudge::of(oldest, today).map(|n| n.banner())
+}
+
+/// Exact tracked seconds of `day` from the stored attribution blocks: no history load,
+/// no rebuild (the prompt must stay fast; ingest keeps the blocks current).
+fn tracked_seconds(ctx: &Ctx, day: Day) -> Result<i64> {
+    let blocks = attribution::service::blocks(ctx.db.conn(), day, day)?;
+    Ok(blocks.iter().map(|b| b.share_seconds).sum())
+}
+
+/// The one line of `lazytrack status --line` (empty when there is nothing to say), from
+/// the open, read-only `ctx`. A part that cannot be read is left out.
+#[must_use]
+pub fn status_line(ctx: &Ctx, dirs: &Dirs, home: &Path) -> String {
+    let today = day_of(ctx.clock.now(), ctx.config.day_cutoff);
+    let nudge = oldest_unlocked(ctx)
+        .ok()
+        .and_then(|o| hl::Nudge::of(o, today))
+        .map(|n| n.line());
+    let tracked = today.0.yesterday().ok().and_then(|y| {
+        let secs = tracked_seconds(ctx, Day(y)).ok()?;
+        let text = (secs > 0).then(|| report::logic::hm(secs));
+        // Count only: the cards cover the two open days, so the cost does not grow
+        // with the DB. A read error leaves the part out.
+        let to_sort = sort_cards(ctx).map_or(0, |c| c.len());
+        hl::summary(Day(y), &ctx.config.off_days, text.as_deref(), to_sort)
+    });
+    hl::pick_line(
+        &health(ctx, dirs, home),
+        nudge.as_deref(),
+        tracked.as_deref(),
+    )
+}
+
+fn retention_err(e: retention::Error) -> crate::core::error::Error {
+    match e {
+        retention::Error::Core(c) => c,
+        other @ retention::Error::Locked => {
+            crate::core::error::Error::Io(std::io::Error::other(other.to_string()))
+        }
+    }
+}
+
+/// A check whose input could not be read fails with a fixed text, never the error.
+fn or_fail<T>(
+    name: &str,
+    r: std::result::Result<T, impl Sized>,
+    f: impl FnOnce(T) -> Check,
+) -> Check {
+    match r {
+        Ok(v) => f(v),
+        Err(_) => Check {
+            name: name.to_owned(),
+            level: Level::Fail,
+            state: "could not be read".to_owned(),
+        },
+    }
+}
+
+fn skip(name: &str, state: &str) -> Check {
+    Check {
+        name: name.to_owned(),
+        level: Level::Skip,
+        state: state.to_owned(),
+    }
+}
+
+/// Every health check for `lazytrack doctor`, from the inputs under `dirs`, the database
+/// and `<home>/.claude`. Counts, ages and states only: no title, path or prompt reaches a
+/// check. The `calendar` check is plan 05's.
+#[must_use]
+pub fn health(ctx: &Ctx, dirs: &Dirs, home: &Path) -> Vec<Check> {
+    let conn = ctx.db.conn();
+    let now = ctx.clock.now();
+    let now_ms = now.utc.as_millisecond();
+    let today_utc = sensorlog::utc_date(now.utc);
+    let mut out = Vec::new();
+    let backlog = dirs
+        .sensors
+        .as_deref()
+        .map(|root| sensors::backlog(conn, root));
+    let mut oldest_unread: Option<i64> = None;
+    for &name in SENSORS {
+        let dir = dirs.sensors.as_deref().map(|r| r.join(name));
+        let Some(dir) = dir.filter(|d| d.is_dir()) else {
+            out.push(skip(&format!("sensor {name}"), "not installed"));
+            continue;
+        };
+        let files = sensorlog::list_day_files(&dir).unwrap_or_default();
+        let last = files
+            .last()
+            .and_then(|f| sensorlog::last_ts(&f.path).ok().flatten());
+        let unsupported =
+            matches!(&backlog, Some(Ok(b)) if b.iter().any(|b| b.sensor == name && b.unsupported));
+        out.push(hl::with_unsupported(
+            hl::sensor_check(name, last, now_ms),
+            unsupported,
+        ));
+        let since = now_ms - 24 * 3_600_000;
+        out.push(or_fail(
+            &format!("redaction {name}"),
+            sensors::fail_closed_share(conn, name, since),
+            |(r0, total)| hl::redaction_check(name, r0, total),
+        ));
+        for f in &files {
+            let read = sensors::ingested_len(conn, name, &f.name).ok().flatten();
+            if read.is_none_or(|n| n < f.len) {
+                let age = hl::days_between(f.date, today_utc);
+                oldest_unread = Some(oldest_unread.map_or(age, |o| o.max(age)));
+            }
+        }
+    }
+    if dirs.sensors.as_deref().is_some_and(Path::is_dir) {
+        out.push(hl::cap_check(oldest_unread, ctx.config.raw_retention_days));
+    }
+    let unread = match backlog {
+        Some(Ok(b)) => Ok(b.iter().map(|b| b.unread_bytes).sum()),
+        Some(Err(e)) => Err(e),
+        None => Ok(0),
+    };
+    let spool = dirs
+        .spool
+        .as_deref()
+        .map_or(Ok(0), |d| spool::service::pending(conn, d));
+    out.push(or_fail(
+        "backlog",
+        unread.and_then(|u| Ok((u, spool?))),
+        |(u, n)| hl::backlog_check(u, n),
+    ));
+    out.push(database_check(ctx));
+    out.push(hl::deny_check(
+        health::service::claude_settings(home).as_deref(),
+        &data_dir(ctx, dirs),
+        home,
+    ));
+    let due = retention::due_days(
+        conn,
+        retention::retention_cutoff(now, ctx.config.raw_retention_days),
+    );
+    out.push(or_fail("retention", due, |d| hl::retention_check(d.len())));
+    let today = day_of(now, ctx.config.day_cutoff);
+    out.push(or_fail("unlocked", oldest_unlocked(ctx), |o| {
+        hl::unlocked_check(o, today)
+    }));
+    out
+}
+
+/// The lazytrack data dir: the parent of the sensors dir, else of the database file.
+fn data_dir(ctx: &Ctx, dirs: &Dirs) -> PathBuf {
+    let from_db = || {
+        ctx.db
+            .conn()
+            .path()
+            .and_then(|p| Path::new(p).parent())
+            .map(Path::to_path_buf)
+    };
+    dirs.sensors
+        .as_deref()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .or_else(from_db)
+        .unwrap_or_default()
+}
+
+fn database_check(ctx: &Ctx) -> Check {
+    let conn = ctx.db.conn();
+    let Some(path) = conn.path().filter(|p| !p.is_empty()) else {
+        return skip("database", "in memory");
+    };
+    let expected = db::MIGRATIONS.last().map_or(0, |m| m.version);
+    let mode = health::service::file_mode(Path::new(path));
+    or_fail(
+        "database",
+        health::service::db_facts(conn),
+        |(journal, version)| match mode {
+            Some(m) => hl::db_check(m, &journal, version, expected),
+            None => Check {
+                name: "database".to_owned(),
+                level: Level::Fail,
+                state: "file not readable".to_owned(),
+            },
+        },
+    )
 }
 
 /// Today and yesterday: the days a fresh ingest can touch.
@@ -1128,6 +1463,30 @@ mod tests {
     }
 
     #[test]
+    fn refresh_skips_locked_day() {
+        let mut ctx = Ctx {
+            db: open_in_memory().unwrap(),
+            clock: Box::new(FixedClock(at(T))),
+            config: Config::default(),
+        };
+        tracking::service::start(&mut ctx, Some("b")).unwrap();
+        ctx.clock = Box::new(FixedClock(at(T + 60 * MIN)));
+        tracking::service::stop(&mut ctx).unwrap();
+        let days = open_days(&ctx);
+        let day = day_of(at(T), ctx.config.day_cutoff);
+        let c = ctx.db.conn();
+        c.execute("INSERT INTO batches(created_at_ts) VALUES (1)", [])
+            .unwrap();
+        let b = c.last_insert_rowid();
+        retention::lock(c, day, "{}", at(T).utc, b).unwrap();
+        refresh(&mut ctx, &days).unwrap();
+        let n = attribution::service::blocks(ctx.db.conn(), day, day)
+            .unwrap()
+            .len();
+        assert_eq!(n, 0, "locked day is not rebuilt");
+    }
+
+    #[test]
     fn refresh_splits_timer_and_turn_and_honours_drop_agent() {
         let mut ctx = Ctx {
             db: open_in_memory().unwrap(),
@@ -1479,6 +1838,52 @@ mod tests {
     }
 
     /// Ticket 26: a merge moves every reference and the report sums both topics.
+    #[test]
+    fn merge_keeps_locked_day_allocations_on_the_into_topic() {
+        let mut ctx = Ctx {
+            db: open_in_memory().unwrap(),
+            clock: Box::new(FixedClock(at(T))),
+            config: Config::default(),
+        };
+        tracking::service::start(&mut ctx, Some("acme")).unwrap();
+        ctx.clock = Box::new(FixedClock(at(T + 30 * MIN)));
+        tracking::service::start(&mut ctx, Some("acme corp")).unwrap();
+        ctx.clock = Box::new(FixedClock(at(T + 60 * MIN)));
+        tracking::service::stop(&mut ctx).unwrap();
+        let old = tracking::service::find_topic(ctx.db.conn(), "acme corp")
+            .unwrap()
+            .id;
+        let keep = tracking::service::find_topic(ctx.db.conn(), "acme")
+            .unwrap()
+            .id;
+        let days = open_days(&ctx);
+        refresh(&mut ctx, &days).unwrap();
+        let day = day_of(at(T), ctx.config.day_cutoff);
+        let c = ctx.db.conn();
+        c.execute("INSERT INTO batches(created_at_ts) VALUES (1)", [])
+            .unwrap();
+        retention::lock(c, day, "{}", at(T).utc, c.last_insert_rowid()).unwrap();
+        let before = attribution::service::blocks(c, day, day).unwrap().len();
+        assert!(before > 0);
+
+        let r = tracking::service::rename(&mut ctx, old, "acme", Some(&merge_topic)).unwrap();
+        assert!(matches!(r, tracking::service::Renamed::Merged { .. }));
+        refresh(&mut ctx, &days).unwrap();
+
+        let c = ctx.db.conn();
+        let blocks = attribution::service::blocks(c, day, day).unwrap();
+        assert_eq!(blocks.len(), before, "locked day keeps its blocks");
+        assert!(blocks.iter().all(|b| b.topic != Some(old.0)));
+        let on_keep: i64 = c
+            .query_row(
+                "SELECT count(*) FROM allocations WHERE day = ?1 AND topic_id = ?2",
+                (day.0.to_string(), keep.0),
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(on_keep > 0);
+    }
+
     #[test]
     fn merge_into_existing_moves_every_reference_and_sums_report() {
         let mut ctx = Ctx {
@@ -2317,5 +2722,531 @@ mod tests {
             undo_answer(&mut ctx, None).unwrap(),
             Some(review::UndoNote::Undone)
         );
+    }
+
+    const DAY: i64 = 86_400_000;
+
+    fn ctx_at(ms: i64) -> Ctx {
+        Ctx {
+            db: open_in_memory().unwrap(),
+            clock: Box::new(FixedClock(at(ms))),
+            config: Config::default(),
+        }
+    }
+
+    fn sensor_event(c: &Connection, ts: i64, title: &str, ext: &str) {
+        c.execute(
+            "INSERT INTO events(ts, utc_offset, source, kind, data_json, dedup, ext_id) \
+             VALUES (?1, 0, 'sensor:hyprland', 'window', ?2, ?3, ?4)",
+            rusqlite::params![
+                ts,
+                format!(r#"{{"app":"x","title":"{title}","domain":"h.io"}}"#),
+                crate::core::hash::event_dedup("sensor:hyprland", "window", ext),
+                ext
+            ],
+        )
+        .unwrap();
+    }
+
+    fn claude_event(c: &Connection, ts: i64, session: &str) {
+        let data = format!(
+            r#"{{"session_id":"{session}","kind":"Stop","cwd":"/secret","title":"secret"}}"#
+        );
+        c.execute(
+            "INSERT INTO events(ts, utc_offset, source, kind, stream, data_json, dedup) \
+             VALUES (?1, 0, 'claude', 'Stop', ?2, ?3, ?4)",
+            rusqlite::params![
+                ts,
+                session,
+                data,
+                crate::core::hash::event_dedup("claude", "Stop", &data)
+            ],
+        )
+        .unwrap();
+    }
+
+    fn agent_session(c: &Connection, session: &str, turn_starts: &[i64]) {
+        c.execute(
+            "INSERT INTO agent_sessions(agent, session_id, cwd, branch, git_remote, \
+               started_at_ts, ended_at_ts, active_ms, title, topic_id) \
+             VALUES ('claude', ?1, '/secret', 'secret', 'git@secret', 0, 1, 1, 'secret', 7)",
+            [session],
+        )
+        .unwrap();
+        for &t in turn_starts {
+            c.execute(
+                "INSERT INTO agent_turns(agent, session_id, start_ts, end_ts, utc_offset, \
+                   source, branch) VALUES ('claude', ?1, ?2, ?3, 0, 'hook', 'secret')",
+                rusqlite::params![session, t, t + MIN],
+            )
+            .unwrap();
+        }
+    }
+
+    fn lock_day(c: &Connection, day: Day, at_ms: i64) {
+        c.execute("INSERT INTO batches(created_at_ts) VALUES (1)", [])
+            .unwrap();
+        let b = c.last_insert_rowid();
+        retention::lock(c, day, "{}", at(at_ms).utc, b).unwrap();
+    }
+
+    fn n_rows(c: &Connection, sql: &str) -> i64 {
+        c.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    fn expire(ctx: &mut Ctx, day: Day) -> ExpiryStats {
+        let cutoff = ctx.config.day_cutoff;
+        let tx = ctx.db.conn_mut().transaction().unwrap();
+        let st = expire_day(&tx, day, cutoff, at(T).utc).unwrap();
+        tx.commit().unwrap();
+        st
+    }
+
+    #[test]
+    fn expire_day_sets_text_state_2_and_nulls_session_text() {
+        let mut ctx = ctx_at(T);
+        let day = day_of(at(T), ctx.config.day_cutoff);
+        let c = ctx.db.conn();
+        sensor_event(c, T, "secret", "a-1");
+        claude_event(c, T, "s");
+        agent_session(c, "s", &[T]);
+        sensor_event(c, T + 2 * DAY, "outside", "a-2");
+        lock_day(c, day, T);
+        assert_eq!(expire(&mut ctx, day), (1, 1, 1, 1));
+        let c = ctx.db.conn();
+        assert_eq!(
+            n_rows(
+                c,
+                "SELECT count(*) FROM events WHERE ts = 1773136800000 AND text_state <> 2"
+            ),
+            0
+        );
+        assert_eq!(
+            n_rows(
+                c,
+                "SELECT count(*) FROM events WHERE data_json LIKE '%secret%'"
+            ),
+            0
+        );
+        assert_eq!(
+            n_rows(
+                c,
+                "SELECT count(*) FROM events WHERE text_state = 0 AND data_json LIKE '%outside%'"
+            ),
+            1,
+            "outside row untouched"
+        );
+        assert_eq!(
+            n_rows(
+                c,
+                "SELECT count(*) FROM agent_sessions WHERE title IS NULL AND cwd IS NULL \
+                      AND branch IS NULL AND git_remote IS NULL AND topic_id = 7"
+            ),
+            1
+        );
+        assert_eq!(
+            n_rows(
+                c,
+                "SELECT count(*) FROM agent_turns WHERE branch IS NOT NULL"
+            ),
+            0
+        );
+        assert_eq!(
+            n_rows(
+                c,
+                "SELECT count(*) FROM days WHERE expired_at_ts IS NOT NULL"
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn session_text_kept_until_all_touched_days_expired() {
+        let mut ctx = ctx_at(T);
+        let d = day_of(at(T), ctx.config.day_cutoff);
+        let d1 = day_of(at(T + DAY), ctx.config.day_cutoff);
+        let c = ctx.db.conn();
+        agent_session(c, "s", &[T, T + DAY]);
+        lock_day(c, d, T);
+        lock_day(c, d1, T);
+        let (_, _, sessions, turns) = expire(&mut ctx, d);
+        assert_eq!((sessions, turns), (0, 1));
+        let titled = "SELECT count(*) FROM agent_sessions WHERE title IS NOT NULL";
+        assert_eq!(n_rows(ctx.db.conn(), titled), 1, "D+1 not expired yet");
+        let (_, _, sessions, turns) = expire(&mut ctx, d1);
+        assert_eq!((sessions, turns), (1, 1));
+        assert_eq!(n_rows(ctx.db.conn(), titled), 0);
+    }
+
+    #[test]
+    fn turnless_session_text_expires_with_its_event_day() {
+        let mut ctx = ctx_at(T);
+        let d = day_of(at(T), ctx.config.day_cutoff);
+        let c = ctx.db.conn();
+        agent_session(c, "s", &[]);
+        claude_event(c, T, "s");
+        lock_day(c, d, T);
+        let (_, _, sessions, turns) = expire(&mut ctx, d);
+        assert_eq!((sessions, turns), (1, 0));
+        let titled =
+            "SELECT count(*) FROM agent_sessions WHERE title IS NOT NULL OR cwd IS NOT NULL";
+        assert_eq!(n_rows(ctx.db.conn(), titled), 0);
+    }
+
+    #[test]
+    fn turnless_session_text_kept_while_another_event_day_unexpired() {
+        let mut ctx = ctx_at(T);
+        let d = day_of(at(T), ctx.config.day_cutoff);
+        let c = ctx.db.conn();
+        agent_session(c, "s", &[]);
+        claude_event(c, T, "s");
+        claude_event(c, T + DAY, "s");
+        lock_day(c, d, T);
+        let (_, _, sessions, _) = expire(&mut ctx, d);
+        assert_eq!(sessions, 0);
+    }
+
+    /// Sensor rows keep their `ext_id` dedup: no merge, so no duration is lost.
+    #[test]
+    fn expire_keeps_duplicate_rows_stripped() {
+        let mut ctx = ctx_at(T);
+        let day = day_of(at(T), ctx.config.day_cutoff);
+        let c = ctx.db.conn();
+        sensor_event(c, T, "secret a", "a-1");
+        sensor_event(c, T, "secret b", "a-2");
+        lock_day(c, day, T);
+        assert_eq!(expire(&mut ctx, day).0, 2);
+        let c = ctx.db.conn();
+        assert_eq!(n_rows(c, "SELECT count(*) FROM events"), 2, "both kept");
+        assert_eq!(
+            n_rows(
+                c,
+                "SELECT count(*) FROM events WHERE text_state = 2 AND data_json = '{\"app\":\"x\"}'"
+            ),
+            2
+        );
+    }
+
+    #[test]
+    fn session_text_expires_when_touched_days_expired_skipping_untouched() {
+        let mut ctx = ctx_at(T);
+        let cut = ctx.config.day_cutoff;
+        // T is Tuesday 2026-03-10; turns on Friday 03-06 and Monday 03-09.
+        let fri = day_of(at(T - 4 * DAY), cut);
+        let mon = day_of(at(T - DAY), cut);
+        let c = ctx.db.conn();
+        agent_session(c, "s", &[T - 4 * DAY, T - DAY]);
+        lock_day(c, fri, T);
+        lock_day(c, mon, T);
+        expire(&mut ctx, fri);
+        let (_, _, sessions, _) = expire(&mut ctx, mon);
+        assert_eq!(sessions, 1, "unlocked weekend has no turns: not counted");
+        assert_eq!(
+            n_rows(
+                ctx.db.conn(),
+                "SELECT count(*) FROM agent_sessions WHERE title IS NULL"
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn expire_twice_is_noop() {
+        let mut ctx = ctx_at(T);
+        let day = day_of(at(T), ctx.config.day_cutoff);
+        let c = ctx.db.conn();
+        sensor_event(c, T, "secret", "a-1");
+        claude_event(c, T, "s");
+        agent_session(c, "s", &[T]);
+        lock_day(c, day, T);
+        assert_ne!(expire(&mut ctx, day), (0, 0, 0, 0));
+        assert_eq!(expire(&mut ctx, day), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn expire_due_respects_lock_age() {
+        let mut ctx = ctx_at(T);
+        let cut = ctx.config.day_cutoff;
+        let old = day_of(at(T - 40 * DAY), cut);
+        let recent = day_of(at(T - 35 * DAY), cut);
+        let open = day_of(at(T - 45 * DAY), cut);
+        let c = ctx.db.conn();
+        for (ts, ext) in [
+            (T - 40 * DAY, "a-1"),
+            (T - 35 * DAY, "a-2"),
+            (T - 45 * DAY, "a-3"),
+        ] {
+            sensor_event(c, ts, "secret", ext);
+        }
+        lock_day(c, old, T - 31 * DAY);
+        lock_day(c, recent, T - 29 * DAY);
+        assert_eq!(expire_due(&mut ctx, None).unwrap(), 1);
+        let c = ctx.db.conn();
+        assert!(retention::is_expired(c, old).unwrap());
+        assert!(!retention::is_expired(c, recent).unwrap());
+        assert!(!retention::is_locked(c, open).unwrap());
+        assert_eq!(
+            n_rows(c, "SELECT count(*) FROM events WHERE text_state = 0"),
+            2
+        );
+        assert_eq!(expire_due(&mut ctx, None).unwrap(), 0, "nothing left due");
+    }
+
+    #[test]
+    fn partial_expiry_failure_still_checkpoints_committed_days() {
+        let mut ctx = ctx_at(T);
+        let cut = ctx.config.day_cutoff;
+        let d0 = day_of(at(T - 5 * DAY), cut);
+        let d1 = day_of(at(T - 4 * DAY), cut);
+        let mut ran = Vec::new();
+        let ck = std::cell::Cell::new(0);
+        let r = expire_days(
+            ctx.db.conn_mut(),
+            &[d0, d1],
+            &mut |_, d| {
+                ran.push(d);
+                if d == d1 {
+                    Err(retention::Error::Locked)
+                } else {
+                    Ok(())
+                }
+            },
+            &|_| {
+                ck.set(ck.get() + 1);
+                Ok(true)
+            },
+        );
+        assert!(r.is_err());
+        assert_eq!(ran, vec![d0, d1]);
+        assert_eq!(ck.get(), 1, "checkpoint ran after the failure");
+        let none = expire_days(
+            ctx.db.conn_mut(),
+            &[d0],
+            &mut |_, _| Err(retention::Error::Locked),
+            &|_| {
+                ck.set(ck.get() + 1);
+                Ok(true)
+            },
+        );
+        assert!(none.is_err());
+        assert_eq!(ck.get(), 1, "nothing committed: no checkpoint");
+    }
+
+    /// A sensor day file of one window line at `ts`, ingested into `ctx`.
+    fn sensor_file(ctx: &mut Ctx, root: &Path, date: &str, ts: i64) {
+        let dir = root.join("hyprland");
+        std::fs::create_dir_all(&dir).unwrap();
+        let line = sensorlog::Line {
+            v: 1,
+            id: format!("id-{date}"),
+            ts_ms: ts,
+            off_s: 0,
+            shape: sensorlog::Shape::State,
+            stream: "window".to_owned(),
+            dur_ms: None,
+            data: serde_json::Map::new(),
+            boot: "b".to_owned(),
+            redact_rule: None,
+        };
+        std::fs::write(dir.join(format!("{date}.jsonl")), sensorlog::encode(&line)).unwrap();
+        sensors::ingest(ctx.db.conn_mut(), root, &["hyprland"], at(T).utc, &|_| None).unwrap();
+    }
+
+    fn files(root: &Path) -> Vec<String> {
+        sensorlog::list_day_files(&root.join("hyprland"))
+            .unwrap()
+            .into_iter()
+            .map(|f| f.name)
+            .collect()
+    }
+
+    #[test]
+    fn prune_skips_today() {
+        let root = std::env::temp_dir().join(format!("lt-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut ctx = ctx_at(T);
+        sensor_file(&mut ctx, &root, "2026-01-20", T - 49 * DAY);
+        sensor_file(&mut ctx, &root, "2026-03-09", T - DAY);
+        sensor_file(&mut ctx, &root, "2026-03-10", T);
+        let cut = ctx.config.day_cutoff;
+        // Every day the files can touch is locked long enough ago to expire.
+        for off in -50..=1 {
+            let day = day_of(at(T + off * DAY), cut);
+            if !retention::is_locked(ctx.db.conn(), day).unwrap() {
+                lock_day(ctx.db.conn(), day, T - 31 * DAY);
+            }
+        }
+        std::fs::write(root.join("redact.toml"), b"x").unwrap();
+        std::fs::write(root.join("hyprland/manifest.json"), b"{}").unwrap();
+        expire_due(&mut ctx, Some(&root)).unwrap();
+        assert_eq!(files(&root), ["2026-03-10.jsonl"]);
+        assert!(root.join("redact.toml").exists());
+        assert!(root.join("hyprland/manifest.json").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn prune_keeps_files_of_unexpired_days() {
+        let root = std::env::temp_dir().join(format!("lt-prune2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut ctx = ctx_at(T);
+        sensor_file(&mut ctx, &root, "2026-02-01", T - 37 * DAY);
+        expire_due(&mut ctx, Some(&root)).unwrap();
+        assert_eq!(files(&root), ["2026-02-01.jsonl"], "nothing locked");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn checkpoint_busy_is_retried_then_left() {
+        let dir = std::env::temp_dir().join(format!("lt-ckpt-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("lazytrack.db");
+        let mut ctx = Ctx {
+            db: db::open(&path).unwrap(),
+            clock: Box::new(FixedClock(at(T))),
+            config: Config::default(),
+        };
+        let day = day_of(at(T - 40 * DAY), ctx.config.day_cutoff);
+        let c = ctx.db.conn();
+        sensor_event(c, T - 40 * DAY, "secret", "a-1");
+        lock_day(c, day, T - 31 * DAY);
+        let reader = Connection::open(&path).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        let _: i64 = reader
+            .query_row("SELECT count(*) FROM events", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            expire_due(&mut ctx, None).unwrap(),
+            1,
+            "busy checkpoint is no error"
+        );
+        reader.execute_batch("COMMIT").unwrap();
+        assert!(retention::is_expired(ctx.db.conn(), day).unwrap());
+        drop(reader);
+        drop(ctx);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn alloc(c: &Connection, day: &str) {
+        c.execute(
+            "INSERT INTO allocations(day, slice_start_ts, slice_end_ts, utc_offset, topic_id, \
+             share_s, agent_only, evidence) VALUES (?1, 0, 1, 0, NULL, 60, 0, 'timer')",
+            [day],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn oldest_unlocked_skips_today_off_days_and_locked() {
+        let ctx = ctx_at(T);
+        let c = ctx.db.conn();
+        assert_eq!(oldest_unlocked(&ctx).unwrap(), None);
+        // T is Tuesday 2026-03-10; 03-07 is a Saturday.
+        for d in [
+            "2026-03-10",
+            "2026-03-07",
+            "2026-03-04",
+            "2026-03-03",
+            "2026-03-05",
+        ] {
+            alloc(c, d);
+        }
+        lock_day(c, Day("2026-03-04".parse().unwrap()), T);
+        let (day, n) = oldest_unlocked(&ctx).unwrap().unwrap();
+        assert_eq!((day.0.to_string(), n), ("2026-03-03".to_owned(), 2));
+    }
+
+    #[test]
+    fn nudge_ignores_off_days() {
+        let ctx = ctx_at(T);
+        let c = ctx.db.conn();
+        // 2026-01-31 is a Saturday: old but an off day. 02-27 is a Friday, 11 days old.
+        alloc(c, "2026-01-31");
+        alloc(c, "2026-02-27");
+        assert_eq!(nudge_banner(&ctx), None);
+        alloc(c, "2026-01-30");
+        let banner = nudge_banner(&ctx).unwrap();
+        assert!(
+            banner.starts_with("2 days not locked (oldest 2026-01-30)"),
+            "{banner}"
+        );
+    }
+
+    #[test]
+    fn daily_runs_once_per_tracking_day() {
+        let dir = std::env::temp_dir().join(format!("lt-daily-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let marker = dir.join("retention-run");
+        let mut ctx = ctx_at(T);
+        let cut = ctx.config.day_cutoff;
+        let (a, b) = (day_of(at(T - 40 * DAY), cut), day_of(at(T - 41 * DAY), cut));
+        lock_day(ctx.db.conn(), a, T - 31 * DAY);
+        assert_eq!(run_daily(&mut ctx, None, &marker), None);
+        assert!(retention::is_expired(ctx.db.conn(), a).unwrap());
+        lock_day(ctx.db.conn(), b, T - 31 * DAY);
+        assert_eq!(run_daily(&mut ctx, None, &marker), None);
+        assert!(
+            !retention::is_expired(ctx.db.conn(), b).unwrap(),
+            "marker holds"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn doctor_output_has_no_title() {
+        let root = std::env::temp_dir().join(format!("lt-health-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let sensors_root = root.join("lazytrack").join("sensors");
+        let dir = sensors_root.join("hyprland");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut facts = serde_json::Map::new();
+        facts.insert("app".into(), "term".into());
+        facts.insert("title".into(), "secret".into());
+        let line = sensorlog::Line {
+            v: 1,
+            id: "id-1".to_owned(),
+            ts_ms: T - 60_000,
+            off_s: 0,
+            shape: sensorlog::Shape::State,
+            stream: "window".to_owned(),
+            dur_ms: None,
+            data: facts,
+            boot: "b".to_owned(),
+            redact_rule: Some(0),
+        };
+        let date = sensorlog::utc_date(at(T).utc);
+        std::fs::write(
+            dir.join(sensorlog::day_file_name(date)),
+            sensorlog::encode(&line),
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join(".claude")).unwrap();
+        let mut ctx = ctx_at(T);
+        sensors::ingest(
+            ctx.db.conn_mut(),
+            &sensors_root,
+            SENSORS,
+            at(T).utc,
+            &|_| None,
+        )
+        .unwrap();
+        let dirs = Dirs {
+            spool: None,
+            sensors: Some(sensors_root),
+        };
+        let checks = health(&ctx, &dirs, &root);
+        let text: String = checks
+            .iter()
+            .map(|c| format!("{} {}", c.name, c.state))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!text.contains("secret"), "{text}");
+        assert!(!text.contains(root.to_str().unwrap()), "{text}");
+        let by = |n: &str| checks.iter().find(|c| c.name == n).unwrap().level;
+        assert_eq!(by("sensor hyprland"), Level::Ok);
+        assert_eq!(by("backlog"), Level::Ok);
+        assert_eq!(by("claude deny"), Level::Warn);
+        assert_eq!(by("unlocked"), Level::Ok);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

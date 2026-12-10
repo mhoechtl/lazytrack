@@ -6,14 +6,18 @@
 # the database or the config.
 #
 # LAZYTRACK_BASE_URL overrides where the release files come from (any URL curl or
-# wget can fetch, file:// included). LAZYTRACK_TTY overrides the terminal the alias
-# question is read from (tests).
+# wget can fetch, file:// included). LAZYTRACK_TTY overrides the terminal the questions
+# are read from (tests).
+#
+# Flags (curl ... | sh -s -- --watcher --claude-hook): --watcher / --no-watcher and
+# --claude-hook / --no-claude-hook decide that part without asking.
 #
 # Everything is inside main, so a download cut short runs nothing.
 
 set -eu
 
 main() {
+    parse_args "$@"
     base=${LAZYTRACK_BASE_URL:-https://github.com/mhoechtl/lazytrack/releases/latest/download}
     bindir="$HOME/.local/bin"
     dest="$bindir/lazytrack"
@@ -66,14 +70,64 @@ main() {
     cp "$tmp/lazytrack" "$new"
     mv -f "$new" "$dest"
     echo "installed $("$dest" --version 2>/dev/null || echo lazytrack) to $dest"
+    restart_watcher
 
     if [ "$first" = yes ]; then alias_lt; fi
+    ask_setup
     other_copies
 
     case ":${PATH:-}:" in
         *":$bindir:"*) ;;
         *) echo "$bindir is not on your PATH; add it in your shell profile to run lazytrack" ;;
     esac
+}
+
+# Each of the two setups is `ask` (decide on a first install), `yes` or `no`.
+parse_args() {
+    want_watcher=ask
+    want_claude=ask
+    for arg in "$@"; do
+        case "$arg" in
+            --watcher) want_watcher=yes ;;
+            --no-watcher) want_watcher=no ;;
+            --claude-hook) want_claude=yes ;;
+            --no-claude-hook) want_claude=no ;;
+            *) die "unknown option $arg (known: --watcher --no-watcher --claude-hook --no-claude-hook)" ;;
+        esac
+    done
+}
+
+# Sets up automatic tracking: the Hyprland watcher and the Claude Code hook. A flag
+# decides its part on any run. Parts still undecided are asked about once, on a first
+# install only, on the terminal, default yes. Without a terminal they are left alone
+# and one line names the flags. Each setup prints its own line and skips itself when
+# its tool is absent; a failure never fails the install.
+ask_setup() {
+    if [ "$first" = yes ] && { [ "$want_watcher" = ask ] || [ "$want_claude" = ask ]; }; then
+        tty=${LAZYTRACK_TTY:-/dev/tty}
+        if (: <"$tty") 2>/dev/null; then
+            printf 'Set up automatic tracking: Hyprland window watcher and Claude Code hook? [Y/n] ' >&2
+            answer=
+            read -r answer <"$tty" || true
+            case "$answer" in
+                "" | y | Y | yes | Yes | YES) choice=yes ;;
+                *) choice=no ;;
+            esac
+            [ "$want_watcher" = ask ] && want_watcher=$choice
+            [ "$want_claude" = ask ] && want_claude=$choice
+        else
+            echo "no terminal to ask on: nothing set up for the undecided parts; re-run with --watcher and/or --claude-hook (or --no-watcher --no-claude-hook to silence this)"
+        fi
+    fi
+    if [ "$want_watcher" = yes ]; then "$dest" setup watcher || true; fi
+    if [ "$want_claude" = yes ]; then "$dest" setup claude || true; fi
+}
+
+# A running watcher keeps the old binary until restarted. try-restart does nothing when
+# the unit is not running. Output discarded.
+restart_watcher() {
+    command -v systemctl >/dev/null 2>&1 || return 0
+    systemctl --user try-restart lazytrack-watch.service >/dev/null 2>&1 || true
 }
 
 # Offers the short command `lt` (a symlink) on a first install. Asked once, on the

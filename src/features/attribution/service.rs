@@ -8,6 +8,11 @@ use super::store;
 use crate::core::error::Result;
 use crate::core::time::{Cutoff, Day, Instant};
 
+/// Days that have allocations (tracked time), oldest first.
+pub fn allocation_days(conn: &Connection) -> Result<Vec<Day>> {
+    store::allocation_days(conn)
+}
+
 /// Recompute `days` from `input` and replace their rows in one transaction.
 /// Days for which `is_approved` is true are left untouched.
 pub fn rebuild(
@@ -35,10 +40,10 @@ pub fn rebuild(
     Ok(())
 }
 
-/// Drop every cached allocation and block, e.g. after a topic merge. Cheaper and
-/// safer than patching: every reader rebuilds the days it shows first.
-pub fn clear(conn: &Connection) -> Result<()> {
-    store::clear(conn)
+/// Topic merge: rewrite the topic of cached rows instead of dropping them, so frozen
+/// (locked) days, which are never rebuilt, keep their time on the surviving topic.
+pub fn move_topic(conn: &Connection, from: i64, to: i64) -> Result<()> {
+    store::move_topic(conn, from, to)
 }
 
 /// Stored blocks of days `from..=to`, ordered by start.

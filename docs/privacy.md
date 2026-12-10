@@ -18,6 +18,27 @@ This page covers what the current version builds. Field lists live in the code; 
 
 The spool is independent of `--db`: hook events always go to the default spool, and whichever database the next `lazytrack` run opens drains it.
 
+## Retention
+
+Raw activity text does not live forever. Expiry starts when you **lock** a day (planned key `L` in the tidy plan; until it ships, no day is locked and nothing expires). Days are never locked automatically, so an unlocked day keeps everything until you lock it; `lazytrack doctor` and the once-a-day status line nudge you when old days stay unlocked (`UNLOCKED_NUDGE_DAYS` in [`src/features/health/logic.rs`](../src/features/health/logic.rs)). Weekdays in `off_days` get no nudge (`DEFAULT_OFF_DAYS` in [`src/core/config.rs`](../src/core/config.rs)).
+
+**When:** a locked day expires `raw_retention_days` after its lock (`DEFAULT_RAW_RETENTION_DAYS` in [`src/core/config.rs`](../src/core/config.rs), the same file validates the range). Expiry runs lazily at the start of a command or the TUI, at most once per tracking day, never from the hook, the watcher or `status --line` (`expire_due` in [`src/compose.rs`](../src/compose.rs)). A day belongs to a row by the row's own time and UTC offset, so a late-night row expires with the day you tracked it on.
+
+**What expires, per owner**
+
+- Window events: all `data_json` keys except `SENSOR_KEEP` ([`src/features/retention/logic.rs`](../src/features/retention/logic.rs)); title, web-app host and workspace are gone. The row keeps its `ext_id` dedup, so a re-read of the sensor log does not bring a row back.
+- Claude events: everything outside `REDACTED_KEEP` ([`src/features/claude/logic.rs`](../src/features/claude/logic.rs)), the same keys a private session keeps, so a rebuild gives identical turns.
+- Claude sessions: title, directory, branch and git remote are cleared once **every** day the session touched (its turn starts and its events) has expired; a turn's branch is cleared with its day.
+- Notes and topic names are yours, not raw activity: they stay, as do times, topics and the tidied copy of each locked day (kept forever, user text only).
+
+**Sensor day files:** ingest never deletes them, so a sensor works alone. After a day expires, its files are unlinked once ingest has fully read them (`prune_sensor_files` in [`src/features/retention/service.rs`](../src/features/retention/service.rs)). Today's file, `redact.toml` and `manifest.json` are never removed. Independently, the watcher deletes its own day files older than `raw_retention_days`, read or not, on start and once per UTC day (`RunOpts.keep_days` in [`src/watch/mod.rs`](../src/watch/mod.rs)); `lazytrack doctor` warns when unread files come within `CAP_WARN_DAYS` of that (see [`src/features/health/logic.rs`](../src/features/health/logic.rs)).
+
+**Cannot be undone:** once a day's text has expired, unlocking it is refused.
+
+**Best effort, not a guarantee.** SQLite `secure_delete`, the WAL checkpoint after expiry (`CHECKPOINT_TRIES` in [`src/features/retention/service.rs`](../src/features/retention/service.rs); a busy database leaves it for the next run) and unlinking files overwrite or release space, but on SSDs and copy-on-write filesystems such as btrfs old blocks can survive. Full-disk encryption is the real control; use it if the text matters.
+
+**Known limitation:** a lock freezes attribution rebuilds only, so a topic merge or rename after locking still changes what `report` shows for that day.
+
 ## Manual commands
 
 `start`, `stop`, `break`, `topic rename`, the TUI and `report` store what you type: topic names, times and your edits. Nothing else is read.
@@ -101,6 +122,12 @@ The plugin's hook wrapper ([`claude-plugin/bin/lazytrack-hook`](../claude-plugin
 
 - Stop recording: `lazytrack setup watcher --remove`.
 - Recorded windows not yet or already ingested: `rm -r ~/.local/share/lazytrack/sensors/hyprland/`, and the rows with `sqlite3 ~/.local/share/lazytrack/lazytrack.db "DELETE FROM events WHERE source LIKE 'sensor:%';"`.
+
+## Setup and doctor
+
+`lazytrack setup watcher` writes the systemd unit with the path of the binary you ran into `ExecStart` ([`src/features/setup/service.rs`](../src/features/setup/service.rs)). `lazytrack setup claude` installs the plugin and adds a `permissions.deny` rule for lazytrack's data dir to `~/.claude/settings.json`, in `~/...` form or `//abs...` outside the home. It keeps your other settings, but the file comes back with keys sorted; the first time, your original is saved as `settings.json.lazytrack.bak`. `--remove` undoes each. `install.sh` asks one question before running both.
+
+`lazytrack doctor` prints one line per check with states, counts and ages only, never titles, paths from titles, directories or prompts, and exits 1 when a check fails. `lazytrack status --line` prints at most one such line a tracking day, only to a terminal, opens the database read-only and never prints an error. Its once-a-day marker holds a date (`STATUS_LINE_MARKER` in [`src/features/health/service.rs`](../src/features/health/service.rs)).
 
 ## `/track` in Claude Code
 

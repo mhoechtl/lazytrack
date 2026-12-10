@@ -9,5 +9,6 @@ mod store;
 
 pub use model::{Backlog, FocusInterval, IngestStats, Redact, SOURCE_PREFIX, WindowFacts};
 pub use service::{
-    away_intervals, backlog, coverage, focus_intervals, ingest, ingested_len, redacted_by, scrub,
+    away_intervals, backlog, coverage, fail_closed_share, focus_intervals, ingest, ingested_len,
+    redacted_by, scrub,
 };

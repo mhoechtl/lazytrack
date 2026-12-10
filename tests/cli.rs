@@ -423,3 +423,225 @@ fn topic_rename_and_merge_on_yes() {
     assert!(r.contains(",acme corp,") && !r.contains(",b,"), "{r}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Run `lazytrack watch` against temp dirs only (no Hyprland socket there) until the old
+/// day file `date` is gone or a few seconds pass; returns whether it was removed and
+/// the stderr.
+fn watch_prunes(name: &str, config: Option<&str>, date: &str) -> (bool, String) {
+    use std::process::Stdio;
+    let dir = fresh_dir(name);
+    let runtime = dir.join("run");
+    let sensor = dir.join("data/lazytrack/sensors/hyprland");
+    std::fs::create_dir_all(&runtime).unwrap();
+    std::fs::create_dir_all(&sensor).unwrap();
+    if let Some(text) = config {
+        let cfg = dir.join("config/lazytrack");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(cfg.join("config.toml"), text).unwrap();
+    }
+    let file = sensor.join(format!("{date}.jsonl"));
+    std::fs::write(&file, b"x\n").unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lazytrack"))
+        .arg("watch")
+        .env("HOME", &dir)
+        .env("XDG_DATA_HOME", dir.join("data"))
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("XDG_STATE_HOME", dir.join("state"))
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env_remove("HYPRLAND_INSTANCE_SIGNATURE")
+        .env_remove("WAYLAND_SOCKET")
+        .env_remove("WAYLAND_DISPLAY")
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut gone = false;
+    for _ in 0..60 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if !file.exists() {
+            gone = true;
+            break;
+        }
+    }
+    let _ = child.kill();
+    let out = child.wait_with_output().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    (gone, String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+#[test]
+fn watch_starts_with_broken_config() {
+    // Default retention (30 days) applies: a 2020 file goes. The broken config text
+    // never reaches stderr, which holds the config line and the idle notice only.
+    let (gone, err) = watch_prunes("watchbad", Some("secret-text = [\n"), "2020-01-01");
+    assert!(gone, "default cap pruned the old file; stderr: {err}");
+    assert_eq!(err.matches("config not readable").count(), 1, "{err}");
+    assert!(!err.contains("secret-text"), "{err}");
+    assert!(
+        err.lines().all(|l| l.starts_with("lazytrack watch:")),
+        "{err}"
+    );
+}
+
+/// `lazytrack ARGS` on a pseudo-terminal (`script`), stdout and stderr merged into the
+/// terminal unless the command redirects them. Returns what `script` captured.
+fn run_pty(dir: &std::path::Path, args: &str) -> Output {
+    Command::new("script")
+        .args([
+            "-qec",
+            &format!("{} {args}", env!("CARGO_BIN_EXE_lazytrack")),
+            "/dev/null",
+        ])
+        .env("HOME", dir)
+        .env("XDG_DATA_HOME", dir.join("data"))
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("XDG_STATE_HOME", dir.join("state"))
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap()
+}
+
+/// A temp home with a database and a `~/.claude` without a deny rule, so the doctor
+/// checks hold one warning for `status --line` to print.
+fn home_with_warning(name: &str) -> PathBuf {
+    let dir = fresh_dir(name);
+    assert!(run(&dir, &["start", "work"]).status.success());
+    std::fs::create_dir_all(dir.join(".claude")).unwrap();
+    dir
+}
+
+#[test]
+fn status_line_prints_once() {
+    let dir = home_with_warning("line-once");
+    let first = run_pty(&dir, "status --line");
+    assert!(first.status.success());
+    let text = String::from_utf8_lossy(&first.stdout);
+    assert_eq!(text.lines().count(), 1, "{text:?}");
+    assert!(text.starts_with("lazytrack: "), "{text:?}");
+    let second = run_pty(&dir, "status --line");
+    assert!(second.status.success());
+    assert!(second.stdout.is_empty(), "{:?}", second.stdout);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn status_line_silent_without_tty() {
+    let dir = home_with_warning("line-notty");
+    let out = run(&dir, &["status", "--line"]);
+    assert!(out.status.success());
+    assert!(out.stdout.is_empty() && out.stderr.is_empty());
+    assert!(!dir.join("state/lazytrack/status-line").exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn status_line_silent_on_corrupt_db() {
+    let dir = fresh_dir("line-corrupt");
+    let db = dir.join("garbage.db");
+    std::fs::write(&db, vec![0xA5u8; 8192]).unwrap();
+    let err = dir.join("err.txt");
+    let out = run_pty(
+        &dir,
+        &format!("--db {} status --line 2>{}", db.display(), err.display()),
+    );
+    assert!(out.status.success());
+    assert!(out.stdout.is_empty(), "{:?}", out.stdout);
+    assert_eq!(std::fs::read(&err).unwrap(), [] as [u8; 0]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn status_line_silent_on_missing_db() {
+    let dir = fresh_dir("line-missing");
+    let out = run_pty(&dir, "status --line");
+    assert!(out.status.success());
+    assert!(out.stdout.is_empty(), "{:?}", out.stdout);
+    assert!(!dir.join("data").exists(), "nothing created");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn retention_runs_once_per_day_not_on_event() {
+    use lazytrack::core::time::{Clock, SystemClock, day_of};
+    let dir = fresh_dir("retention-daily");
+    // Creates and migrates the database (this is itself a non-hook command; its daily
+    // run finds nothing due), then the marker is removed so the next command may run.
+    assert!(run(&dir, &["status"]).status.success());
+    let marker = dir.join("state/lazytrack/retention-run");
+    assert!(marker.exists(), "status wrote the daily marker");
+    std::fs::remove_file(&marker).unwrap();
+    let now = SystemClock.now();
+    let old =
+        jiff::Timestamp::from_millisecond(now.utc.as_millisecond() - 40 * 86_400_000).unwrap();
+    let day = day_of(
+        lazytrack::core::time::Instant {
+            utc: old,
+            offset: now.offset,
+        },
+        lazytrack::core::time::DEFAULT_DAY_CUTOFF,
+    );
+    let db = dir.join("data/lazytrack/lazytrack.db");
+    let c = rusqlite::Connection::open(&db).unwrap();
+    c.execute("INSERT INTO batches(created_at_ts) VALUES (1)", [])
+        .unwrap();
+    let batch = c.last_insert_rowid();
+    c.execute(
+        "INSERT INTO days(day, locked_at_ts, clean_json, batch_id) VALUES (?1, ?2, '{}', ?3)",
+        rusqlite::params![
+            day.0.to_string(),
+            now.utc.as_millisecond() - 31 * 86_400_000,
+            batch
+        ],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO events(ts, utc_offset, source, kind, data_json, dedup, ext_id) \
+         VALUES (?1, 0, 'sensor:hyprland', 'window', '{\"app\":\"x\",\"title\":\"secret\"}', ?2, 'e')",
+        rusqlite::params![
+            old.as_millisecond(),
+            lazytrack::core::hash::event_dedup("sensor:hyprland", "window", "e")
+        ],
+    )
+    .unwrap();
+    let expired = || -> i64 {
+        c.query_row(
+            "SELECT count(*) FROM days WHERE expired_at_ts IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    let hook = run_with_stdin(&dir, &["event", "claude"], "");
+    assert!(hook.status.success());
+    assert_eq!(expired(), 0, "event never expires");
+    assert!(!marker.exists());
+    assert!(run(&dir, &["status"]).status.success());
+    assert_eq!(expired(), 1, "status expires");
+    let left: i64 = c
+        .query_row(
+            "SELECT count(*) FROM events WHERE data_json LIKE '%secret%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(left, 0);
+    assert!(marker.exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn status_line_silent_on_locked_db() {
+    let dir = home_with_warning("line-locked");
+    let db = dir.join("data/lazytrack/lazytrack.db");
+    let c = rusqlite::Connection::open(&db).unwrap();
+    c.execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE")
+        .unwrap();
+    let err = dir.join("err.txt");
+    let start = std::time::Instant::now();
+    let out = run_pty(&dir, &format!("status --line 2>{}", err.display()));
+    assert!(out.status.success());
+    assert!(out.stdout.is_empty(), "{:?}", out.stdout);
+    assert_eq!(std::fs::read(&err).unwrap(), [] as [u8; 0]);
+    assert!(start.elapsed() < std::time::Duration::from_secs(1));
+    drop(c);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

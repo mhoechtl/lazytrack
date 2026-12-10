@@ -6,24 +6,72 @@ use lazytrack::compose as rules;
 use lazytrack::core::config;
 use lazytrack::core::ctx::Ctx;
 use lazytrack::core::db;
-use lazytrack::core::time::SystemClock;
-use lazytrack::features::{claude, matching, report, review, setup, spool, tracking, update};
+use lazytrack::core::time::{SystemClock, day_of};
+use lazytrack::features::{
+    claude, health, matching, report, review, setup, spool, tracking, update,
+};
 
 fn main() -> std::process::ExitCode {
     let cli = Cli::parse();
-    // The sensor never opens the database or reads the config: a broken one of either
-    // must not stop recording. It prints its own lines and picks its exit code.
+    // The sensor never opens the database: a broken one must not stop recording. It
+    // reads only `raw_retention_days` from the config, and a broken config falls back to
+    // the default. It prints its own lines and picks its exit code.
     if let Some(Command::Watch) = &cli.command {
-        return lazytrack::watch::cmd::watch();
+        return lazytrack::watch::cmd::watch(watch_keep_days());
+    }
+    // Wired into a shell prompt: no config, DB or other error may ever show.
+    if let Some(Command::Status { line: true }) = &cli.command {
+        status_line(cli.db.as_deref());
+        return std::process::ExitCode::SUCCESS;
     }
     match run(cli) {
-        Ok(()) => std::process::ExitCode::SUCCESS,
+        Ok(false) => std::process::ExitCode::SUCCESS,
+        Ok(true) => std::process::ExitCode::FAILURE,
         Err(e) => {
             // One line, prefixed once; e.g. a refused pre-release database.
             eprintln!("lazytrack: {e}");
             std::process::ExitCode::FAILURE
         }
     }
+}
+
+/// `raw_retention_days` for the watcher's file cap. A config that does not load gives the
+/// default and one stderr line; never the file's content or the parser's message.
+fn watch_keep_days() -> u32 {
+    let loaded = config::default_path().and_then(|p| config::load(&p));
+    if let Ok(c) = loaded {
+        return c.raw_retention_days;
+    }
+    eprintln!("lazytrack watch: config not readable, using the default retention");
+    config::Config::default().raw_retention_days
+}
+
+/// `status --line`: reads only, prints at most one line, never an error. The terminal
+/// check comes first so a script or pipe costs nothing and leaves no marker.
+fn status_line(db_path: Option<&std::path::Path>) {
+    use std::io::{IsTerminal, Write};
+    if !std::io::stdout().is_terminal() {
+        return;
+    }
+    let _: Option<()> = (|| {
+        let marker = health::service::marker_path(health::service::STATUS_LINE_MARKER).ok()?;
+        let config = config::load(&config::default_path().ok()?).ok()?;
+        let ctx = Ctx {
+            db: db::open_read_only(&db::resolve_path(db_path).ok()?).ok()?,
+            clock: Box::new(SystemClock),
+            config,
+        };
+        let today = day_of(ctx.clock.now(), ctx.config.day_cutoff);
+        if health::service::done_today(&marker, today) {
+            return None;
+        }
+        let home = rules::home();
+        let line = rules::status_line(&ctx, &rules::Dirs::from_env(), std::path::Path::new(&home));
+        if line.is_empty() || !health::service::once_per_day(&marker, today).ok()? {
+            return None;
+        }
+        writeln!(std::io::stdout(), "{line}").ok()
+    })();
 }
 
 fn event(db: Option<&std::path::Path>, source: &str) {
@@ -62,15 +110,17 @@ fn status(ctx: &Ctx, unknown_spool: usize) -> Result<(), Box<dyn std::error::Err
     Ok(())
 }
 
-fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
+/// `Ok(true)` when the command ran but asks for exit code 1 (`doctor` found a failure).
+fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
     // Hooks call this; it must not depend on config, and only reads the DB.
     if let Some(Command::Event { source, .. }) = &cli.command {
         event(cli.db.as_deref(), source);
-        return Ok(());
+        return Ok(false);
     }
     // Needs no config or database; a broken database must not block the fix.
     if let Some(Command::Update) = &cli.command {
-        return Ok(update::cmd::update()?);
+        update::cmd::update()?;
+        return Ok(false);
     }
     // Read-only: a missing config file yields defaults and creates nothing.
     let config = config::load(&config::default_path()?)?;
@@ -81,13 +131,23 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     };
     let home = rules::home();
     let dirs = rules::Dirs::from_env();
+    // Before ingest, so the backlog and heartbeat it shows are what is really waiting.
+    if let Some(Command::Doctor) = &cli.command {
+        let checks = rules::health(&ctx, &dirs, std::path::Path::new(&home));
+        return Ok(health::cmd::doctor(&checks));
+    }
     let report = rules::startup(&mut ctx, &dirs);
     for p in &report.problems {
         eprintln!("lazytrack: {p}");
     }
     let unknown_spool = report.unknown_spool;
+    // After ingest, so sensor files read in this run can be pruned in it.
+    if let Some(problem) = rules::daily(&mut ctx, &dirs) {
+        eprintln!("lazytrack: {problem}");
+    }
     let Some(command) = cli.command else {
-        return lazytrack::tui::run(&mut ctx);
+        lazytrack::tui::run(&mut ctx)?;
+        return Ok(false);
     };
     update_notice(&ctx, &command);
     match command {
@@ -101,7 +161,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             )?;
         }
         Command::Stop => tracking::cmd::stop(review::service::stop(&mut ctx)?),
-        Command::Status => status(&ctx, unknown_spool)?,
+        Command::Status { .. } => status(&ctx, unknown_spool)?,
         Command::Break { length, at } => {
             tracking::cmd::take_break(&mut ctx, at.as_deref(), length.as_deref())?;
         }
@@ -121,7 +181,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 tracking::cmd::hint(true, &t);
             }
         }
-        Command::Sort => return lazytrack::tui::run_at(&mut ctx, lazytrack::tui::StartTab::Sort),
+        Command::Sort => lazytrack::tui::run_at(&mut ctx, lazytrack::tui::StartTab::Sort)?,
         Command::Blocked => {
             // The user's own patterns; hidden entries never print.
             for e in rules::blocked(&ctx)?.0 {
@@ -152,7 +212,10 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Command::Setup {
             what: SetupWhat::Watcher { remove },
         } => setup::cmd::watcher(remove)?,
-        Command::Event { .. } | Command::Update | Command::Watch => {}
+        Command::Setup {
+            what: SetupWhat::Claude { remove },
+        } => setup::cmd::claude(remove)?,
+        Command::Event { .. } | Command::Update | Command::Watch | Command::Doctor => {}
     }
-    Ok(())
+    Ok(false)
 }

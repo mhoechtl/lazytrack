@@ -172,6 +172,30 @@ fn fully_read_old_file_never_reopened() {
 }
 
 #[test]
+fn ingest_never_deletes_day_files() {
+    let root = fresh("keepfiles");
+    let mut w = W::open(&root);
+    let d1 = ts("2026-12-09T09:00:00Z");
+    let d2 = ts("2026-12-10T09:00:00Z");
+    w.put_at(
+        d1.as_millisecond(),
+        Shape::State,
+        "window",
+        &json!({"app": "a"}),
+        None,
+        d1,
+    );
+    w.window(d2.as_millisecond(), "b");
+    let mut db = db::open_in_memory().unwrap();
+    let later = ts("2026-12-12T09:00:00Z").as_millisecond();
+    ingest(db.conn_mut(), &root, later);
+    ingest(db.conn_mut(), &root, later);
+    for date in ["2026-12-09", "2026-12-10"] {
+        assert!(w.file(date).exists(), "{date} kept");
+    }
+}
+
+#[test]
 fn today_file_is_not_done() {
     let root = fresh("today");
     let mut w = W::open(&root);
@@ -802,4 +826,33 @@ fn concurrent_ingests_close_every_state_once() {
     let mut want = vec![Some(1000); usize::try_from(n - 1).unwrap()];
     want.push(None);
     assert_eq!(got, want);
+}
+
+/// Re-reading a sensor line after its day expired never brings its text back.
+#[test]
+fn reingest_after_expiry_adds_no_text() {
+    let root = fresh("reingest-expired");
+    let mut db = db::open(&root.join("lazytrack.db")).unwrap();
+    let mut w = W::open(&root);
+    w.window(t0(), "secret");
+    ingest(db.conn_mut(), &root, t0() + MIN);
+    let day = lazytrack::core::time::Day("2026-12-10".parse().unwrap());
+    let cutoff = lazytrack::core::time::DEFAULT_DAY_CUTOFF;
+    let n = lazytrack::features::retention::expire_events(db.conn(), day, cutoff).unwrap();
+    assert_eq!(n, 1);
+    db.conn().execute("DELETE FROM sensor_offsets", []).unwrap();
+    ingest(db.conn_mut(), &root, t0() + MIN);
+    let c = db.conn();
+    assert_eq!(
+        count(c, "SELECT count(*) FROM events WHERE kind = 'window'"),
+        1
+    );
+    assert_eq!(
+        count(
+            c,
+            "SELECT count(*) FROM events WHERE data_json LIKE '%secret%'"
+        ),
+        0
+    );
+    std::fs::remove_dir_all(&root).unwrap();
 }
