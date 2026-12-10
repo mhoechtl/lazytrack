@@ -110,19 +110,44 @@ pub fn mark_expired(conn: &Connection, day: Day, now: jiff::Timestamp) -> Result
     Ok(())
 }
 
-/// Whether `day`'s raw text already expired. Only SQL can fail, so the error is core's,
-/// usable from any feature's callback.
+/// Record that the raw text of `day`, which has nothing to lock, expired by age. No lock
+/// row is made. A second call keeps the first timestamp.
+pub fn mark_expired_open(conn: &Connection, day: Day, now: jiff::Timestamp) -> Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO expired_open_days(day, expired_at_ts) VALUES (?1, ?2)",
+        (day_text(day), now.as_millisecond()),
+    )?;
+    Ok(())
+}
+
+/// Whether `day`'s raw text already expired, through its lock or by age. Only SQL can
+/// fail, so the error is core's, usable from any feature's callback.
 pub fn is_expired(conn: &Connection, day: Day) -> crate::core::error::Result<bool> {
     Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM days WHERE day = ?1 AND expired_at_ts IS NOT NULL)",
+        "SELECT EXISTS(SELECT 1 FROM days WHERE day = ?1 AND expired_at_ts IS NOT NULL) \
+         OR EXISTS(SELECT 1 FROM expired_open_days WHERE day = ?1)",
         [day_text(day)],
         |r| r.get(0),
     )?)
 }
 
-/// Every tracking day whose raw text has expired.
+/// `(ts, utc_offset)` of every event before `before_ts` (ms) whose text has not expired.
+/// The caller maps them to tracking days by their own offset.
+pub fn unexpired_event_times(conn: &Connection, before_ts: i64) -> Result<Vec<(i64, i32)>> {
+    let mut st = conn
+        .prepare("SELECT DISTINCT ts, utc_offset FROM events WHERE ts < ?1 AND text_state <> 2")?;
+    let rows = st
+        .query_map([before_ts], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// Every tracking day whose raw text has expired, through its lock or by age.
 pub fn expired_days(conn: &Connection) -> crate::core::error::Result<BTreeSet<Day>> {
-    let mut stmt = conn.prepare("SELECT day FROM days WHERE expired_at_ts IS NOT NULL")?;
+    let mut stmt = conn.prepare(
+        "SELECT day FROM days WHERE expired_at_ts IS NOT NULL \
+         UNION SELECT day FROM expired_open_days",
+    )?;
     let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
     let mut out = BTreeSet::new();
     for r in rows {

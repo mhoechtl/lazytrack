@@ -780,13 +780,63 @@ fn expire_day(
     cutoff: Cutoff,
     now: jiff::Timestamp,
 ) -> retention::Result<ExpiryStats> {
+    let stats = strip_day(conn, day, cutoff)?;
+    retention::mark_expired(conn, day, now)?;
+    Ok(stats)
+}
+
+/// Each feature strips its own raw text of `day`; the caller records the expiry.
+fn strip_day(conn: &Connection, day: Day, cutoff: Cutoff) -> retention::Result<ExpiryStats> {
     let sensors = retention::expire_events(conn, day, cutoff)?;
     let events = claude::expire_events(conn, day, cutoff)?;
     let expired = |d: Day| Ok(d == day || retention::is_expired(conn, d)?);
     let (sessions, turns) = agent::expire_text(conn, day, cutoff, &expired)?;
     calendar::expire_titles(conn, day)?;
-    retention::mark_expired(conn, day, now)?;
     Ok((sensors, events, sessions, turns))
+}
+
+/// Days with nothing to lock whose raw text is older than `raw_retention_days`: raw
+/// events or meeting titles not yet expired, before [`retention::open_day_limit`] (so
+/// never today), no allocations and no lock. There is nothing to approve on such a day
+/// (an off day, a Hobby-only day), so age alone expires it.
+fn open_days_due(ctx: &Ctx) -> retention::Result<Vec<Day>> {
+    let conn = ctx.db.conn();
+    let (now, keep, cutoff) = (
+        ctx.clock.now(),
+        ctx.config.raw_retention_days,
+        ctx.config.day_cutoff,
+    );
+    let limit = retention::open_day_limit(now, keep, cutoff);
+    let rows = retention::unexpired_event_times(conn, retention::open_rows_before(now, keep))?;
+    let mut days = retention::open_days_due(&rows, limit, cutoff);
+    days.extend(calendar::titled_days_before(conn, limit)?);
+    let allocated: BTreeSet<Day> = attribution::service::allocation_days(conn)?
+        .into_iter()
+        .collect();
+    let mut out = Vec::new();
+    for d in days {
+        if !allocated.contains(&d) && !retention::is_locked(conn, d)? {
+            out.push(d);
+        }
+    }
+    Ok(out)
+}
+
+/// Expire the raw text of every day [`open_days_due`] finds, one transaction per day, no
+/// lock made, then checkpoint. Returns how many days expired.
+fn expire_open(ctx: &mut Ctx) -> retention::Result<usize> {
+    let due = open_days_due(ctx)?;
+    let (now, cutoff) = (ctx.clock.now().utc, ctx.config.day_cutoff);
+    expire_days(
+        ctx.db.conn_mut(),
+        &due,
+        &mut |tx, day| {
+            strip_day(tx, day, cutoff)?;
+            retention::mark_expired_open(tx, day, now)
+        },
+        &retention::checkpoint,
+    )?;
+    Ok(due.len())
 }
 
 /// Run `step` for each of `days` in its own transaction. Whatever happens, once any day
@@ -825,7 +875,8 @@ fn expire_days(
 
 /// Expire the raw text of every locked day whose lock is older than
 /// `raw_retention_days`, one transaction per day, then checkpoint the WAL so the text
-/// leaves the `-wal` file too. Returns how many days expired. Unlocked days never expire.
+/// leaves the `-wal` file too. Returns how many days expired. Open days with allocations
+/// wait for their lock; days with nothing to lock go through [`expire_open`].
 fn expire_locked(ctx: &mut Ctx) -> retention::Result<usize> {
     let now = ctx.clock.now();
     let cutoff = ctx.config.day_cutoff;
@@ -863,10 +914,15 @@ fn drop_calendar_caches(ctx: &Ctx) -> retention::Result<usize> {
     )?)
 }
 
-/// [`expire_locked`], the stale calendar cache drop, then, when `sensors` (the sensors
+/// [`expire_locked`] then [`expire_open`]. Returns how many days expired.
+fn expire_aged(ctx: &mut Ctx) -> retention::Result<usize> {
+    Ok(expire_locked(ctx)? + expire_open(ctx)?)
+}
+
+/// [`expire_aged`], the stale calendar cache drop, then, when `sensors` (the sensors
 /// dir) is given, the sensor day file prune. Returns how many days expired.
 pub fn expire_due(ctx: &mut Ctx, sensors: Option<&Path>) -> retention::Result<usize> {
-    let n = expire_locked(ctx)?;
+    let n = expire_aged(ctx)?;
     drop_calendar_caches(ctx)?;
     if let Some(root) = sensors {
         prune_sensors(ctx, root)?;
@@ -879,7 +935,7 @@ pub fn expire_due(ctx: &mut Ctx, sensors: Option<&Path>) -> retention::Result<us
 const RETENTION_PROBLEM: &str = "retention could not run, will retry";
 
 /// Lazy retention, at most once per tracking day (marker `retention-run` in the state
-/// dir): [`expire_due`] for the locked days, the calendar cache drop, then the sensor
+/// dir): [`expire_due`] for the aged days, the calendar cache drop, then the sensor
 /// file prune. Called at the
 /// start of every command that is not a hook, the sensor, an update or `status --line`.
 /// Never fatal: a failure returns one fixed line for stderr. A failed expiry is marked
@@ -895,7 +951,7 @@ fn run_daily(ctx: &mut Ctx, sensors: Option<&Path>, marker: &Path) -> Option<&'s
     if health::service::done_today(marker, today) {
         return None;
     }
-    if expire_locked(ctx).is_err() {
+    if expire_aged(ctx).is_err() {
         // Marked anyway: the line shows once a day, and the next tracking day retries.
         let _ = health::service::once_per_day(marker, today);
         return Some(RETENTION_PROBLEM);
@@ -3927,6 +3983,8 @@ mod tests {
         }
         lock_day(c, old, T - 31 * DAY);
         lock_day(c, recent, T - 29 * DAY);
+        // An open day with allocations waits for its lock, however old.
+        alloc(c, &open.0.to_string());
         assert_eq!(expire_due(&mut ctx, None).unwrap(), 1);
         let c = ctx.db.conn();
         assert!(retention::is_expired(c, old).unwrap());
@@ -3937,6 +3995,68 @@ mod tests {
             2
         );
         assert_eq!(expire_due(&mut ctx, None).unwrap(), 0, "nothing left due");
+    }
+
+    #[test]
+    fn off_day_with_nothing_to_lock_expires_by_age() {
+        let mut ctx = ctx_at(T);
+        // T - 38 days is Saturday 2026-01-31: an off day, no allocations, never locked.
+        let ts = T - 38 * DAY;
+        let day = day_of(at(ts), ctx.config.day_cutoff);
+        let c = ctx.db.conn();
+        sensor_event(c, ts, "secret", "a-1");
+        claude_event(c, ts, "s");
+        agent_session(c, "s", &[ts]);
+        assert_eq!(expire_due(&mut ctx, None).unwrap(), 1);
+        let c = ctx.db.conn();
+        assert!(retention::is_expired(c, day).unwrap());
+        assert!(!retention::is_locked(c, day).unwrap(), "no lock is made");
+        assert_eq!(
+            n_rows(c, "SELECT count(*) FROM events WHERE text_state <> 2"),
+            0
+        );
+        assert_eq!(
+            n_rows(
+                c,
+                "SELECT count(*) FROM agent_sessions WHERE title IS NOT NULL"
+            ),
+            0
+        );
+        assert_eq!(expire_due(&mut ctx, None).unwrap(), 0, "nothing left due");
+    }
+
+    #[test]
+    fn off_day_within_retention_keeps_text() {
+        let mut ctx = ctx_at(T);
+        // T - 3 days is Saturday 2026-03-07.
+        let ts = T - 3 * DAY;
+        let day = day_of(at(ts), ctx.config.day_cutoff);
+        sensor_event(ctx.db.conn(), ts, "secret", "a-1");
+        assert_eq!(expire_due(&mut ctx, None).unwrap(), 0);
+        let c = ctx.db.conn();
+        assert!(!retention::is_expired(c, day).unwrap());
+        assert_eq!(
+            n_rows(c, "SELECT count(*) FROM events WHERE text_state = 0"),
+            1
+        );
+    }
+
+    #[test]
+    fn old_day_with_allocations_waits_for_its_lock() {
+        let mut ctx = ctx_at(T);
+        // T - 40 days is Thursday 2026-01-29, a work day with tracked time.
+        let ts = T - 40 * DAY;
+        let day = day_of(at(ts), ctx.config.day_cutoff);
+        let c = ctx.db.conn();
+        sensor_event(c, ts, "secret", "a-1");
+        alloc(c, &day.0.to_string());
+        assert_eq!(expire_due(&mut ctx, None).unwrap(), 0);
+        let c = ctx.db.conn();
+        assert!(!retention::is_expired(c, day).unwrap());
+        assert_eq!(
+            n_rows(c, "SELECT count(*) FROM events WHERE text_state = 0"),
+            1
+        );
     }
 
     #[test]
@@ -3966,6 +4086,8 @@ mod tests {
         calendar::replace_events(c, id, &[old], &[ev("a", old, T - 45 * DAY)]).unwrap();
         calendar::replace_events(c, id, &[open], &[ev("b", open, T - 40 * DAY)]).unwrap();
         lock_day(c, old, T - 31 * DAY);
+        // With tracked time, `open` waits for its lock.
+        alloc(c, &open.0.to_string());
         assert_eq!(expire_due(&mut ctx, None).unwrap(), 1);
         let c = ctx.db.conn();
         assert_eq!(

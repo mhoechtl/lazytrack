@@ -191,6 +191,21 @@ pub fn scrub_titles(
     Ok(hit.len())
 }
 
+/// Tracking days before `limit` that still hold a meeting title, oldest first.
+pub fn titled_days_before(conn: &Connection, limit: Day) -> crate::core::error::Result<Vec<Day>> {
+    let mut st = conn.prepare(
+        "SELECT DISTINCT day FROM calendar_events WHERE title IS NOT NULL AND day < ?1 \
+         ORDER BY day",
+    )?;
+    let texts = st
+        .query_map([day_text(limit)], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(texts
+        .iter()
+        .filter_map(|t| t.parse().ok().map(Day))
+        .collect())
+}
+
 /// Sets to NULL the stored titles of `day`, for raw retention. Membership is the row's
 /// own `day` (its tracking day, fixed at sync), never a window in the current offset.
 /// Start, end, `uid` (the sync key) and topic stay.
