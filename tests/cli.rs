@@ -266,6 +266,37 @@ fn rules_edit_quit_after_error_keeps_text_and_fails() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Issue #7 repro: a rule naming a topic the DB does not know creates it on apply and
+/// lists it in the confirm diff.
+#[test]
+fn rules_edit_creates_topic() {
+    let dir = fresh_dir("rules-topic");
+    let out = rules_edit(
+        &dir,
+        r#"[ -e "$HOME/once" ] || { touch "$HOME/once"; printf '[[rule]]\nkind = "cwd"\npattern = "~/work/foo"\ntopic = "foo"\n' >> "$1"; }"#,
+        "\n",
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(stdout.contains("  + topic foo"), "{stdout}");
+    assert!(stdout.contains("rules saved"), "{stdout}");
+    let c = rusqlite::Connection::open(dir.join("t.db")).unwrap();
+    let n: i64 = c
+        .query_row(
+            "SELECT count(*) FROM rules JOIN topics ON topics.id = rules.topic_id \
+             WHERE topics.name = 'foo'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(n, 1);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A DB from a dev build before v0.2.0.
 fn prerelease_db(path: &std::path::Path) {
     let c = rusqlite::Connection::open(path).unwrap();

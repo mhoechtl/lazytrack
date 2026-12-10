@@ -75,7 +75,7 @@ Make daily time tracking cost almost nothing, and still end each week with accur
 | D16 | **Parallel work is split**; the focused window weighs more than a background agent (2 : 1, configurable) | User | §5.4. |
 | D17 | No automatic export | User | |
 | D18 | **No LLM, no git, no Waybar in V1** | User | V1 descriptions are the user's notes, editable at the weekly confirm. |
-| D19 | Rules live in the DB; `lazytrack rules edit` round-trips them as TOML in `$EDITOR` | Proposed | One-key rules from the TUI must persist without rewriting a hand-edited file. A topic name the DB does not know is an error in the file, never a new topic: a typo must not create one. |
+| D19 | Rules live in the DB; `lazytrack rules edit` round-trips them as TOML in `$EDITOR` | Proposed | One-key rules from the TUI must persist without rewriting a hand-edited file. A topic name the DB does not know is created on apply and listed as `+ topic <name>` in the confirm diff, so a typo is visible before Enter (amended in 0.3.0, issue #7). Leaving the editor unchanged after an error round discards the edit with a non-zero exit and keeps the text in a draft file. |
 | D20 | Approved days are frozen against rule changes | Proposed, from review | |
 | D21 | One repo, one crate, feature-based modules; name and binary `lazytrack`, optional `lt` alias (ticket 22) | Proposed | Not multi-repo: one binary, one release, one version. See `docs/dev/architecture.md`. |
 | D22 | **Manual tracking comes first:** start/switch/stop a topic and start/stop a break from the TUI with one key | User | The tool is usable before any sensor exists. |

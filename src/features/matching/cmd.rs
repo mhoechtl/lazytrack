@@ -100,6 +100,9 @@ fn describe(d: &RuleDoc) -> String {
 }
 
 fn print_plan(p: &Plan, redacted: usize) {
+    for name in &p.new_topics {
+        println!("  + topic {name}");
+    }
     for d in &p.diff.added {
         println!("  + {}", describe(d));
     }
@@ -111,8 +114,12 @@ fn print_plan(p: &Plan, redacted: usize) {
             println!("  - {}", describe(d));
         }
     }
+    let topics = match p.new_topics.len() {
+        0 => String::new(),
+        n => format!("{n} topics added, "),
+    };
     println!(
-        "{} added, {} changed, {} removed",
+        "{topics}{} added, {} changed, {} removed",
         p.diff.added.len(),
         p.diff.changed.len(),
         p.diff.removed.len()
