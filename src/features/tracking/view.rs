@@ -12,6 +12,7 @@ use super::logic::{format_elapsed, parse_hm, rank_topics};
 use super::model::{Topic, TopicId};
 use super::service::{Status, Today, TodayRow};
 use crate::core::time::Instant;
+use jiff::SignedDuration;
 
 /// Keys this view handles in normal mode, for the hint bar.
 pub const HINTS: &[(&str, &str)] = &[
@@ -196,10 +197,9 @@ pub enum Effect {
     Delete {
         start: Instant,
     },
-    /// Drop the agent-only time of a row.
+    /// Drop the agent-only time of a row: each agent-only block it covers.
     DropAgent {
-        start: Instant,
-        end: Instant,
+        parts: Vec<(Instant, Instant)>,
     },
     MergeNext {
         start: Instant,
@@ -600,7 +600,12 @@ fn row_key(state: &mut State, key: char) -> Effect {
     if row.agent {
         let end = row.end.unwrap_or(now);
         if key == 'd' {
-            return Effect::DropAgent { start, end };
+            let parts = if row.parts.is_empty() {
+                vec![(start, end)]
+            } else {
+                row.parts.clone()
+            };
+            return Effect::DropAgent { parts };
         }
         state.message = Some("agent-only time: d drops it".to_owned());
         return Effect::None;
@@ -721,7 +726,10 @@ fn timeline(t: &Today, width: u16) -> Vec<ListItem<'static>> {
             } else {
                 name.to_owned()
             };
-            let len = format_elapsed(r.start.utc.duration_until(r.end.unwrap_or(t.now).utc));
+            let len = r.seconds.map_or_else(
+                || format_elapsed(r.start.utc.duration_until(r.end.unwrap_or(t.now).utc)),
+                |s| format_elapsed(SignedDuration::from_secs(s)),
+            );
             let dim = Style::default().add_modifier(Modifier::DIM);
             let style = if r.what.is_none() || r.agent {
                 dim
@@ -729,15 +737,19 @@ fn timeline(t: &Today, width: u16) -> Vec<ListItem<'static>> {
                 Style::default()
             };
             let head = Span::styled(format!("{}-{}  {what}  {len}", hhmm(r.start), end), style);
-            let mut spans = vec![];
+            let mut spans = vec![head];
+            if let Some(s) = r.active_seconds {
+                let active = format_elapsed(SignedDuration::from_secs(s));
+                spans.push(Span::styled(format!("  · {active} active"), dim));
+            }
             if !r.notes.is_empty() {
-                let room = usize::from(width).saturating_sub(head.width() + 2);
+                let used: usize = spans.iter().map(Span::width).sum();
+                let room = usize::from(width).saturating_sub(used + 2);
                 let text = fit(&r.notes.join(" · "), room);
                 if !text.is_empty() {
                     spans.push(Span::styled(format!("  {text}"), dim));
                 }
             }
-            spans.insert(0, head);
             ListItem::new(Line::from(spans))
         })
         .collect()
@@ -905,6 +917,9 @@ mod tests {
                     start: at(i * 1000),
                     end: Some(at(i * 1000 + 500)),
                     notes: vec![],
+                    seconds: None,
+                    active_seconds: None,
+                    parts: vec![],
                 }
             })
             .collect();
@@ -1056,18 +1071,47 @@ mod tests {
     }
 
     #[test]
-    fn d_on_agent_row_drops_agent() {
+    fn d_on_session_row_drops_each_part() {
         let mut s = loaded(2, None, None);
         if let Some(t) = s.today.as_mut() {
             t.rows[1].agent = true;
+            t.rows[1].parts = vec![(at(1000), at(1100)), (at(1400), at(1500))];
         }
         assert_eq!(
             update(&mut s, key(KeyCode::Char('d'))),
             Effect::DropAgent {
-                start: at(1000),
-                end: at(1500)
+                parts: vec![(at(1000), at(1100)), (at(1400), at(1500))]
             }
         );
+    }
+
+    /// #6: a session row shows its summed share, not `end - start`, plus active time.
+    #[test]
+    fn session_row_duration_is_summed_share() {
+        let mut s = loaded(1, None, None);
+        if let Some(t) = s.today.as_mut() {
+            let r = &mut t.rows[0];
+            r.agent = true;
+            r.end = Some(at(100 * 60_000));
+            r.seconds = Some(15 * 60);
+            r.active_seconds = Some(45 * 60);
+        }
+        assert_eq!(
+            render_state(&s, 60),
+            "00:00-01:40  agent: unsorted  15m  · 45m active"
+        );
+    }
+
+    fn render_state(s: &State, width: u16) -> String {
+        let mut term =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 3)).unwrap();
+        term.draw(|f| draw(s, f, f.area())).unwrap();
+        let buf = term.backend().buffer().clone();
+        (0..width)
+            .filter_map(|x| buf.cell((x, 1)).map(|c| c.symbol().to_owned()))
+            .collect::<String>()
+            .trim_end()
+            .to_owned()
     }
 
     fn render(notes: &[&str], width: u16) -> String {

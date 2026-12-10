@@ -294,18 +294,34 @@ fn load_today(ctx: &Ctx) -> Result<service::Today, String> {
             start: s.start,
             end: Some(s.end),
             notes: Vec::new(),
+            seconds: None,
+            active_seconds: None,
+            parts: Vec::new(),
         })
         .collect();
-    // Agent-only blocks sit next to the breaks they overlap.
+    // One row per Claude session for agent-only time, next to the breaks it overlaps.
     let blocks =
         attribution::service::blocks(ctx.db.conn(), day, day).map_err(|e| e.to_string())?;
-    rows.extend(blocks.iter().filter(|b| b.agent_only).map(|b| TodayRow {
-        what: b.topic.and_then(|id| name(Slot::Topic(TopicId(id)))),
-        agent: true,
-        start: b.start,
-        end: Some(b.end),
-        notes: Vec::new(),
-    }));
+    let lanes = agent::service::day(ctx, day, &|_| None).map_err(|e| e.to_string())?;
+    let agent_only: Vec<agent::logic::AgentOnly> = blocks
+        .iter()
+        .filter(|b| b.agent_only)
+        .map(|b| (b.start, b.end, b.topic, b.share_seconds))
+        .collect();
+    rows.extend(
+        agent::session_rows(&lanes, &agent_only)
+            .into_iter()
+            .map(|r| TodayRow {
+                what: r.topic_id.and_then(|id| name(Slot::Topic(TopicId(id)))),
+                agent: true,
+                start: r.start,
+                end: Some(r.end),
+                notes: Vec::new(),
+                seconds: Some(r.seconds),
+                active_seconds: Some(r.active_seconds),
+                parts: r.parts,
+            }),
+    );
     rows.sort_by_key(|r| (r.start.utc, r.agent));
     if running
         && let Some(last) = rows.iter_mut().rev().find(|r| !r.agent)
@@ -363,8 +379,8 @@ fn edit_effect(ctx: &mut Ctx, effect: Effect) -> Result<String, String> {
             review::service::delete(ctx, &span).map_err(|e| err(&e))?;
             Ok("deleted (u to undo)".to_owned())
         }
-        Effect::DropAgent { start, end } => {
-            review::service::drop_agent(ctx, start, end).map_err(|e| err(&e))?;
+        Effect::DropAgent { parts } => {
+            review::service::drop_agent_parts(ctx, &parts).map_err(|e| err(&e))?;
             Ok("agent time dropped (u to undo)".to_owned())
         }
         Effect::MergeNext { start } => {

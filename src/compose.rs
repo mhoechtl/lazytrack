@@ -448,6 +448,58 @@ mod tests {
         assert_eq!(n, 2);
     }
 
+    /// #6: a timer on topic b while a session on topic a pauses between two turns. Only
+    /// the turn time claims a background share; the pause claims nothing.
+    #[test]
+    fn timer_on_other_topic_takes_session_pause() {
+        let mut ctx = Ctx {
+            db: open_in_memory().unwrap(),
+            clock: Box::new(FixedClock(at(T))),
+            config: Config::default(),
+        };
+        tracking::service::start(&mut ctx, Some("b")).unwrap();
+        ctx.clock = Box::new(FixedClock(at(T + 120 * MIN)));
+        tracking::service::stop(&mut ctx).unwrap();
+        let c = ctx.db.conn();
+        c.execute(
+            "INSERT INTO topics(name, created_at_ts) VALUES ('a', 0)",
+            [],
+        )
+        .unwrap();
+        let a = c.last_insert_rowid();
+        c.execute(
+            "INSERT INTO agent_sessions(agent, session_id, started_at_ts, ended_at_ts, \
+               active_ms, topic_id) VALUES ('claude', 's', ?1, ?2, 0, ?3)",
+            rusqlite::params![T, T + 110 * MIN, a],
+        )
+        .unwrap();
+        for (s, e) in [(0, 10), (100, 110)] {
+            c.execute(
+                "INSERT INTO agent_turns(agent, session_id, start_ts, end_ts, utc_offset, source) \
+                 VALUES ('claude', 's', ?1, ?2, 0, 'hook')",
+                (T + s * MIN, T + e * MIN),
+            )
+            .unwrap();
+        }
+        let days = open_days(&ctx);
+        refresh(&mut ctx, &days).unwrap();
+        let day = day_of(at(T), ctx.config.day_cutoff);
+        let blocks = attribution::service::blocks(ctx.db.conn(), day, day).unwrap();
+        let sum = |t: i64| -> i64 {
+            blocks
+                .iter()
+                .filter(|b| b.topic == Some(t))
+                .map(|b| b.share_seconds)
+                .sum()
+        };
+        let (fg, bg) = (
+            i64::from(ctx.config.foreground_weight),
+            i64::from(ctx.config.background_weight),
+        );
+        assert_eq!(sum(a), 2 * 10 * 60 * bg / (fg + bg));
+        assert_eq!(sum(a) + sum(1), 7200);
+    }
+
     /// Turns on `feat/ABC-1-x`, `main` and (rule 1's override) `issue-42`, all on topic
     /// 1: the report and the Today row list each note once; trunks give none.
     #[test]
@@ -495,6 +547,9 @@ mod tests {
             start: at(T),
             end: Some(at(T + 70 * MIN)),
             notes: vec!["ABC-1".to_owned()],
+            seconds: None,
+            active_seconds: None,
+            parts: Vec::new(),
         }];
         attach_topic_notes(&mut rows, &notes, day, at(T + 120 * MIN));
         assert_eq!(rows[0].notes, ["ABC-1", "42"]);
@@ -651,6 +706,9 @@ mod tests {
             start: at(s),
             end: e.map(at),
             notes: vec![],
+            seconds: None,
+            active_seconds: None,
+            parts: Vec::new(),
         }
     }
 

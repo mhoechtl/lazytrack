@@ -71,7 +71,7 @@ Make daily time tracking cost almost nothing, and still end each week with accur
 | D12 | Target tracker: Toggl first, behind a `Tracker` trait | User | |
 | D13 | **Export is aggregated:** one entry per topic per contiguous run, merged up to a daily cap | Proposed, from review | Toggl API quotas make one-entry-per-block unworkable. |
 | D14 | UI: lazygit-style TUI (`lazytrack`) + CLI, ratatui | User | |
-| D15 | Claude sessions stored with `started_at`, `active_seconds`, `ended_at`, `title` | User | Turn intervals are the underlying data; the integer is derived. |
+| D15 | Claude sessions stored with `started_at`, `active_seconds`, `ended_at`, `title` | User | Turn intervals are the underlying data; the integer is derived. The Today timeline shows one row per session, from first to last turn activity ([`session_rows`](src/features/agent/logic.rs)); turn time is shown as active-time detail, and a pause inside a session is inactive and claims nothing. |
 | D16 | **Parallel work is split**; the focused window weighs more than a background agent (2 : 1, configurable) | User | §5.4. |
 | D17 | No automatic export | User | |
 | D18 | **No LLM, no git, no Waybar in V1** | User | V1 descriptions are the user's notes, editable at the weekly confirm. |
@@ -181,6 +181,7 @@ One line in the shell rc, added by `lazytrack setup`: on each prompt, append `{t
 Implementation choices (code: [`src/features/attribution/logic.rs`](src/features/attribution/logic.rs), inputs gathered in [`src/compose.rs`](src/compose.rs)):
 - **Unsorted.** A turn whose session has no topic claims as unsorted; it is never dropped or given a made-up topic.
 - **Overrides last.** Per slice, oldest first: a topic override gives the whole slice to that topic and drops agent time; a timer override (`start --at`, insert) sets the foreground topic and keeps agent time; delete empties it; a break override removes only the foreground, so agent time becomes agent-only; `drop_agent` (the `d` key on an agent-only row) removes only agent time. Leftover seconds go to the foreground topic.
+- **Claims per turn, shown per session.** Attribution claims per turn; the Today view groups a session's agent-only blocks into one row ([`session_rows`](src/features/agent/logic.rs)), and `d` on it drops each of those blocks. A session paused while a timer runs on another topic claims only its turn time.
 - **Rebuilt, never stale.** Allocations and blocks for today and yesterday are rebuilt after every ingest, and a report or the Today view rebuilds its days before reading. Nothing to run by hand.
 
 Examples:

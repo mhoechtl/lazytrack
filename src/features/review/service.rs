@@ -108,6 +108,11 @@ pub fn status(ctx: &Ctx) -> Result<Option<tracking::service::Status>, Error> {
 
 /// Write `rows` as one batch in one transaction.
 fn write(ctx: &mut Ctx, rows: &[(Instant, Instant, Action)]) -> Result<(), Error> {
+    write_batch(ctx, rows).map(|_| ())
+}
+
+/// [`write`], returning the undo batch id.
+fn write_batch(ctx: &mut Ctx, rows: &[(Instant, Instant, Action)]) -> Result<i64, Error> {
     if rows.iter().any(|(s, e, _)| s.utc >= e.utc) {
         return Err(Error::Empty);
     }
@@ -118,7 +123,7 @@ fn write(ctx: &mut Ctx, rows: &[(Instant, Instant, Action)]) -> Result<(), Error
         store::insert(&tx, *s, *e, *a, batch)?;
     }
     tx.commit()?;
-    Ok(())
+    Ok(batch)
 }
 
 /// Put `what` over `[start, end]`. When `end` is now and a timer runs, the
@@ -168,6 +173,16 @@ pub fn delete(ctx: &mut Ctx, span: &Span) -> Result<(), Error> {
 /// Drop agent-only time in `[start, end]` (one undoable batch).
 pub fn drop_agent(ctx: &mut Ctx, start: Instant, end: Instant) -> Result<(), Error> {
     write(ctx, &[(start, end, Action::DropAgent)])
+}
+
+/// Drop the agent-only time of every part in one undo batch, so one `u` restores a
+/// whole session row. Returns the batch id.
+pub fn drop_agent_parts(ctx: &mut Ctx, parts: &[(Instant, Instant)]) -> Result<i64, Error> {
+    let rows: Vec<_> = parts
+        .iter()
+        .map(|&(s, e)| (s, e, Action::DropAgent))
+        .collect();
+    write_batch(ctx, &rows)
 }
 
 /// Every stored override, oldest batch first.
@@ -297,6 +312,21 @@ mod tests {
             .iter()
             .map(|s| (s.start.utc.as_millisecond(), s.end.utc.as_millisecond()))
             .collect()
+    }
+
+    #[test]
+    fn drop_agent_parts_is_one_batch() {
+        let mut ctx = ctx_at(12 * H);
+        let parts = [(at(9 * H), at(10 * H)), (at(11 * H), at(12 * H))];
+        let batch = drop_agent_parts(&mut ctx, &parts).unwrap();
+        let all = overrides(&ctx).unwrap();
+        assert_eq!(all.len(), 2);
+        assert!(
+            all.iter()
+                .all(|o| o.batch == batch && o.action == Action::DropAgent)
+        );
+        assert!(undo(&mut ctx).unwrap());
+        assert_eq!(overrides(&ctx).unwrap().len(), 0);
     }
 
     #[test]

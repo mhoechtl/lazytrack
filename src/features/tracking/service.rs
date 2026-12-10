@@ -503,6 +503,13 @@ pub struct TodayRow {
     pub end: Option<Instant>,
     /// Texts of the notes this row owns, oldest first (see `compose::attach_notes`).
     pub notes: Vec<String>,
+    /// Displayed duration when it is not `end - start`: a session row shows the summed
+    /// share of its parts, so the rows still add up to the day total. `None` otherwise.
+    pub seconds: Option<i64>,
+    /// Turn time of a session row, shown as detail. `None` for timer and break rows.
+    pub active_seconds: Option<i64>,
+    /// Agent-only blocks a session row covers; `d` drops these. Empty otherwise.
+    pub parts: Vec<(Instant, Instant)>,
 }
 
 /// Everything the Today view shows, read in one go.
@@ -557,6 +564,9 @@ pub fn today(ctx: &Ctx) -> Result<Today, Error> {
             start: i.start,
             end: i.end,
             notes: Vec::new(),
+            seconds: None,
+            active_seconds: None,
+            parts: Vec::new(),
         })
         .collect();
     Ok(Today {
