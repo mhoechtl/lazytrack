@@ -140,17 +140,19 @@ pub fn insert_event(
     kind: TimerKind,
     now: jiff::Timestamp,
     batch: Option<i64>,
-) -> Result<()> {
-    let (k, topic, end) = match kind {
-        TimerKind::Start(t) => ("start", Some(t.0), None),
-        TimerKind::Stop => ("stop", None, None),
-        TimerKind::BreakStart => ("break_start", None, None),
-        TimerKind::BreakEnd => ("break_end", None, None),
-        TimerKind::Break { end } => ("break", None, Some(end.utc.as_millisecond())),
+) -> Result<i64> {
+    let (k, topic, end, note) = match kind {
+        TimerKind::Start(t) => ("start", Some(t.0), None, None),
+        TimerKind::Stop => ("stop", None, None, None),
+        TimerKind::BreakStart => ("break_start", None, None, None),
+        TimerKind::BreakEnd => ("break_end", None, None, None),
+        TimerKind::Break { end } => ("break", None, Some(end.utc.as_millisecond()), None),
+        TimerKind::Hint { topic, note_id } => ("hint", Some(topic.0), None, note_id),
+        TimerKind::HintEnd => ("hint_end", None, None, None),
     };
     conn.execute(
-        "INSERT INTO manual_events(ts, utc_offset, kind, topic_id, end_ts, created_at_ts, batch_id) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        "INSERT INTO manual_events(ts, utc_offset, kind, topic_id, end_ts, created_at_ts, batch_id, note_id) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         (
             at.utc.as_millisecond(),
             at.offset.seconds(),
@@ -159,16 +161,18 @@ pub fn insert_event(
             end,
             now.as_millisecond(),
             batch,
+            note,
         ),
     )?;
-    Ok(())
+    Ok(conn.last_insert_rowid())
 }
 
 /// Timer events, oldest first. Rows with an unknown kind or an out-of-range time are
 /// skipped, so one bad row never locks out every command.
 pub fn events(conn: &Connection) -> Result<Vec<TimerEvent>> {
     let mut st = conn.prepare(
-        "SELECT id, ts, utc_offset, kind, topic_id, end_ts FROM manual_events ORDER BY ts, id",
+        "SELECT id, ts, utc_offset, kind, topic_id, end_ts, note_id FROM manual_events \
+         ORDER BY ts, id",
     )?;
     let rows = st.query_map([], |r| {
         Ok((
@@ -178,16 +182,22 @@ pub fn events(conn: &Connection) -> Result<Vec<TimerEvent>> {
             r.get::<_, String>(3)?,
             r.get::<_, Option<i64>>(4)?,
             r.get::<_, Option<i64>>(5)?,
+            r.get::<_, Option<i64>>(6)?,
         ))
     })?;
     let mut out = Vec::new();
     for row in rows {
-        let (seq, ts, off, kind, topic, end) = row?;
+        let (seq, ts, off, kind, topic, end, note_id) = row?;
         let kind = match (kind.as_str(), topic) {
             ("start", Some(t)) => TimerKind::Start(TopicId(t)),
             ("stop", _) => TimerKind::Stop,
             ("break_start", _) => TimerKind::BreakStart,
             ("break_end", _) => TimerKind::BreakEnd,
+            ("hint", Some(t)) => TimerKind::Hint {
+                topic: TopicId(t),
+                note_id,
+            },
+            ("hint_end", _) => TimerKind::HintEnd,
             ("break", _) => match end.and_then(|e| instant(e, off).ok()) {
                 Some(end) => TimerKind::Break { end },
                 None => continue,
@@ -208,7 +218,12 @@ fn instant(ts: i64, off: i32) -> Result<Instant> {
 }
 
 /// Store a note at `at`; `now` is when the user typed it. Equal notes are both kept.
-pub fn insert_note(conn: &Connection, at: Instant, text: &str, now: jiff::Timestamp) -> Result<()> {
+pub fn insert_note(
+    conn: &Connection,
+    at: Instant,
+    text: &str,
+    now: jiff::Timestamp,
+) -> Result<i64> {
     conn.execute(
         "INSERT INTO notes(ts, utc_offset, text, created_at_ts) VALUES (?1, ?2, ?3, ?4)",
         (
@@ -218,27 +233,33 @@ pub fn insert_note(conn: &Connection, at: Instant, text: &str, now: jiff::Timest
             now.as_millisecond(),
         ),
     )?;
-    Ok(())
+    Ok(conn.last_insert_rowid())
 }
 
-/// Notes, oldest first.
+/// Notes, oldest first, each with the hint event that carries it.
 pub fn notes(conn: &Connection) -> Result<Vec<Note>> {
-    let mut st = conn.prepare("SELECT id, ts, utc_offset, text FROM notes ORDER BY ts, id")?;
+    let mut st = conn.prepare(
+        "SELECT n.id, n.ts, n.utc_offset, n.text, \
+         (SELECT MIN(e.id) FROM manual_events e WHERE e.note_id = n.id) \
+         FROM notes n ORDER BY n.ts, n.id",
+    )?;
     let rows = st.query_map([], |r| {
         Ok((
             r.get::<_, i64>(0)?,
             r.get::<_, i64>(1)?,
             r.get::<_, i32>(2)?,
             r.get::<_, String>(3)?,
+            r.get::<_, Option<i64>>(4)?,
         ))
     })?;
     let mut out = Vec::new();
     for row in rows {
-        let (seq, ts, off, text) = row?;
+        let (seq, ts, off, text, hint) = row?;
         out.push(Note {
             seq,
             at: instant(ts, off)?,
             text,
+            hint,
         });
     }
     Ok(out)

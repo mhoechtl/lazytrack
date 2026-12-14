@@ -2,4 +2,4 @@
 
 mod app;
 
-pub use app::run;
+pub use app::{StartTab, run, run_at};

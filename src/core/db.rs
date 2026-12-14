@@ -11,7 +11,7 @@ use super::error::{Error, Result};
 use super::xdg_dir;
 
 /// Wait this long on a locked database before failing.
-const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
+pub const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 /// The hook gives up on a locked database quickly; the drain redacts later anyway.
 const READ_ONLY_BUSY_TIMEOUT: Duration = Duration::from_millis(50);
 
@@ -40,11 +40,38 @@ pub struct Migration {
 
 /// Every migration, oldest first. Files live in `migrations/`. Later migrations are
 /// additive and numbered from 2; `001_initial` is never edited once released.
-pub const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "initial",
-    sql: include_str!("../../migrations/001_initial.sql"),
-}];
+pub const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "initial",
+        sql: include_str!("../../migrations/001_initial.sql"),
+    },
+    Migration {
+        version: 2,
+        name: "sensors",
+        sql: include_str!("../../migrations/002_sensors.sql"),
+    },
+    Migration {
+        version: 3,
+        name: "window_rules",
+        sql: include_str!("../../migrations/003_window_rules.sql"),
+    },
+    Migration {
+        version: 4,
+        name: "days",
+        sql: include_str!("../../migrations/004_days.sql"),
+    },
+    Migration {
+        version: 5,
+        name: "calendar",
+        sql: include_str!("../../migrations/005_calendar.sql"),
+    },
+    Migration {
+        version: 6,
+        name: "expired_open_days",
+        sql: include_str!("../../migrations/006_expired_open_days.sql"),
+    },
+];
 
 /// Default database location under `XDG_DATA_HOME`, falling back to `$HOME/.local/share`.
 pub fn default_path() -> Result<PathBuf> {
@@ -347,7 +374,17 @@ mod tests {
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap();
-        assert_eq!(rows, vec![(1, "initial".to_owned())]);
+        assert_eq!(
+            rows,
+            vec![
+                (1, "initial".to_owned()),
+                (2, "sensors".to_owned()),
+                (3, "window_rules".to_owned()),
+                (4, "days".to_owned()),
+                (5, "calendar".to_owned()),
+                (6, "expired_open_days".to_owned())
+            ]
+        );
         for t in [
             "events",
             "batches",
@@ -363,6 +400,9 @@ mod tests {
             "agent_ingest",
             "allocations",
             "blocks",
+            "sensor_offsets",
+            "sensor_coverage",
+            "sort_answers",
             "schema_migrations",
         ] {
             let strict: i64 = c
@@ -551,6 +591,8 @@ mod tests {
         ("rules", "kind", Class::Struct),
         ("rules", "pattern", Class::Raw),
         ("rules", "note_regex", Class::Raw),
+        ("rules", "title_regex", Class::Raw),
+        ("sort_answers", "answer", Class::Struct),
         ("overrides", "action", Class::Struct),
         ("agent_turns", "agent", Class::Struct),
         ("agent_turns", "session_id", Class::Struct),
@@ -570,6 +612,27 @@ mod tests {
         ("allocations", "evidence", Class::Struct),
         ("blocks", "day", Class::Struct),
         ("schema_migrations", "name", Class::Struct),
+        // Sensor line ids, names and boot ids: no raw activity.
+        ("events", "ext_id", Class::Struct),
+        ("sensor_offsets", "sensor", Class::Struct),
+        ("sensor_offsets", "file", Class::Struct),
+        ("sensor_coverage", "sensor", Class::Struct),
+        ("sensor_coverage", "boot_id", Class::Struct),
+        ("days", "day", Class::Struct),
+        // Frozen tidied day: topic names, notes and branch notes. Branch notes come from
+        // branch names; they are user-visible tidy text by decision and stay with the day.
+        ("days", "clean_json", Class::Label),
+        // The feed URL often carries a token; uid, title and owner email are feed text.
+        ("calendar_sources", "kind", Class::Struct),
+        ("calendar_sources", "url", Class::Raw),
+        ("calendar_sources", "etag", Class::Struct),
+        ("calendar_sources", "last_modified", Class::Struct),
+        ("calendar_sources", "last_status", Class::Struct),
+        ("calendar_sources", "owner_email", Class::Raw),
+        ("calendar_events", "uid", Class::Raw),
+        ("calendar_events", "title", Class::Raw),
+        ("calendar_events", "day", Class::Struct),
+        ("expired_open_days", "day", Class::Struct),
     ];
 
     #[test]

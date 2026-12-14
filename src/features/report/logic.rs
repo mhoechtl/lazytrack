@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use jiff::ToSpan;
 
 use super::model::{DayReport, Error, Format, Range, TopicNote, TopicTotal};
-use crate::core::time::{Cutoff, Day, day_of};
+use crate::core::time::{Cutoff, Day, Instant, day_of};
 use crate::features::attribution::Block;
 use crate::features::attribution::logic::note_owner;
 use crate::features::review::Span;
@@ -62,6 +62,7 @@ pub fn day_report(
     spans: &[(Day, Span)],
     topics: &[Topic],
     notes: &[Note],
+    hinted: &[(i64, Instant, Instant)],
     topic_notes: &[TopicNote],
 ) -> DayReport {
     let name = |id: Option<i64>| match id {
@@ -73,9 +74,23 @@ pub fn day_report(
     };
     let today: Vec<&Block> = blocks.iter().filter(|b| b.day == day).collect();
     // Each note goes to one block: the densest covering it (the timer's, when shared).
+    // A hint's note goes to the first block overlapping time its hint claimed,
+    // else to its time like any note.
     let owners: Vec<Option<usize>> = notes
         .iter()
-        .map(|n| note_owner(today.iter().copied(), n.at.utc))
+        .map(|n| {
+            // A hint that claimed no time (a timer covered it) keeps its note by time.
+            n.hint
+                .and_then(|h| {
+                    today.iter().position(|b| {
+                        !b.agent_only
+                            && hinted.iter().any(|&(id, s, e)| {
+                                id == h && s.utc < b.end.utc && b.start.utc < e.utc
+                            })
+                    })
+                })
+                .or_else(|| note_owner(today.iter().copied(), n.at.utc))
+        })
         .collect();
     let mut totals: Vec<(TopicTotal, Vec<&Note>)> = Vec::new();
     let mut agent_only_seconds = 0;
@@ -142,10 +157,50 @@ fn sort(topics: &mut [TopicTotal]) {
     });
 }
 
-/// Drop topics under `min_minutes`, then round per day by largest remainder:
-/// the day total goes to the nearest unit and units go to topics by floor,
-/// then largest remainder. `round_minutes == 0` leaves times exact.
-/// `tracked_seconds` and breaks stay exact.
+/// Split `total_units` over `weights` in proportion by largest remainder (Hamilton):
+/// each gets the floor of its quota, leftover units go to the largest remainders,
+/// ties to the earliest index. The result sums to `total_units` whenever any weight is
+/// positive; negative weights count as zero; all zero weights get nothing.
+#[must_use]
+pub fn largest_remainder(weights: &[i64], total_units: i64) -> Vec<i64> {
+    let w: Vec<i128> = weights.iter().map(|&x| i128::from(x.max(0))).collect();
+    let sum: i128 = w.iter().sum();
+    let total = i128::from(total_units.max(0));
+    if sum == 0 {
+        return vec![0; weights.len()];
+    }
+    let mut units: Vec<i128> = w.iter().map(|x| x * total / sum).collect();
+    let short = usize::try_from(total - units.iter().sum::<i128>()).unwrap_or(0);
+    let mut order: Vec<usize> = (0..w.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(w[i] * total % sum));
+    for i in order.into_iter().take(short) {
+        units[i] += 1;
+    }
+    units
+        .into_iter()
+        .map(|u| i64::try_from(u).unwrap_or(i64::MAX))
+        .collect()
+}
+
+/// Round seconds to `unit` per day: the day total goes to the nearest unit; each
+/// entry gets `seconds / unit` floored, and the leftover units go one each to the
+/// largest `seconds % unit`, ties to the earliest index. Result in units; `unit > 0`.
+#[must_use]
+pub fn round_units(seconds: &[i64], unit: i64) -> Vec<i64> {
+    let total: i64 = seconds.iter().sum();
+    let target = (total + unit / 2) / unit;
+    let mut units: Vec<i64> = seconds.iter().map(|s| s / unit).collect();
+    let short = usize::try_from(target - units.iter().sum::<i64>()).unwrap_or(0);
+    let mut order: Vec<usize> = (0..seconds.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(seconds[i] % unit));
+    for i in order.into_iter().take(short) {
+        units[i] += 1;
+    }
+    units
+}
+
+/// Drop topics under `min_minutes`, then round per day with [`round_units`].
+/// `round_minutes == 0` leaves times exact. `tracked_seconds` and breaks stay exact.
 #[must_use]
 pub fn round(report: &DayReport, round_minutes: u32, min_minutes: u32) -> DayReport {
     let min = i64::from(min_minutes) * 60;
@@ -157,15 +212,8 @@ pub fn round(report: &DayReport, round_minutes: u32, min_minutes: u32) -> DayRep
         .collect();
     let unit = i64::from(round_minutes) * 60;
     if unit > 0 {
-        let total: i64 = topics.iter().map(|t| t.seconds).sum();
-        let target = (total + unit / 2) / unit;
-        let mut units: Vec<i64> = topics.iter().map(|t| t.seconds / unit).collect();
-        let short = usize::try_from(target - units.iter().sum::<i64>()).unwrap_or(0);
-        let mut order: Vec<usize> = (0..topics.len()).collect();
-        order.sort_by_key(|&i| std::cmp::Reverse(topics[i].seconds % unit));
-        for i in order.into_iter().take(short) {
-            units[i] += 1;
-        }
+        let seconds: Vec<i64> = topics.iter().map(|t| t.seconds).collect();
+        let units = round_units(&seconds, unit);
         for (t, u) in topics.iter_mut().zip(units) {
             t.seconds = u * unit;
         }
@@ -368,6 +416,59 @@ mod tests {
     }
 
     #[test]
+    fn hint_note_goes_to_the_hinted_block() {
+        let base = 9 * H;
+        let blocks = [
+            block(Some(1), base, base + 30 * MIN, 1800, false),
+            block(Some(2), base + 30 * MIN, base + 60 * MIN, 1800, false),
+        ];
+        let note = Note {
+            at: at(base + 5 * MIN),
+            seq: 0,
+            text: "hinted".to_owned(),
+            hint: Some(7),
+        };
+        let hinted = [(7, at(base + 40 * MIN), at(base + 50 * MIN))];
+        let r = day_report(
+            Day(date(1970, 1, 1)),
+            &blocks,
+            &[],
+            &[topic(1, "a"), topic(2, "b")],
+            &[note],
+            &hinted,
+            &[],
+        );
+        let got: Vec<(&str, &str)> = r
+            .topics
+            .iter()
+            .map(|t| (t.topic.as_str(), t.description.as_str()))
+            .collect();
+        assert_eq!(got, vec![("a", ""), ("b", "hinted")]);
+    }
+
+    #[test]
+    fn hint_note_without_hinted_time_falls_back_to_its_time() {
+        let base = 9 * H;
+        let blocks = [block(Some(1), base, base + 30 * MIN, 1800, false)];
+        let note = Note {
+            at: at(base + 5 * MIN),
+            seq: 0,
+            text: "PR 42".to_owned(),
+            hint: Some(7),
+        };
+        let r = day_report(
+            Day(date(1970, 1, 1)),
+            &blocks,
+            &[],
+            &[topic(1, "a")],
+            &[note],
+            &[],
+            &[],
+        );
+        assert_eq!(r.topics[0].description, "PR 42");
+    }
+
+    #[test]
     fn totals_from_blocks() {
         let base = 9 * H;
         let blocks = [
@@ -387,6 +488,7 @@ mod tests {
             at: at(base + 40 * MIN),
             seq: 0,
             text: "n".to_owned(),
+            hint: None,
         };
         let r = day_report(
             Day(date(1970, 1, 1)),
@@ -394,6 +496,7 @@ mod tests {
             &breaks,
             &[topic(1, "a")],
             &[note],
+            &[],
             &[],
         );
         let got: Vec<(&str, i64, &str)> = r
@@ -422,6 +525,7 @@ mod tests {
             at: at(base + 5 * MIN),
             seq: 0,
             text: "typed".to_owned(),
+            hint: None,
         };
         let notes = [
             tn(30, Some(1), "ABC-2"),
@@ -429,7 +533,7 @@ mod tests {
             tn(40, Some(1), "ABC-1"),
             tn(20, Some(2), "OTHER-9"),
         ];
-        let r = day_report(d, &blocks, &[], &[topic(1, "a")], &[note], &notes);
+        let r = day_report(d, &blocks, &[], &[topic(1, "a")], &[note], &[], &notes);
         assert_eq!(r.topics[0].description, "typed; ABC-1; ABC-2");
         assert_eq!(csv_field(&r.topics[0].description), "typed; ABC-1; ABC-2");
     }
@@ -450,6 +554,18 @@ mod tests {
             assert!(diff.abs() <= 15 * 60 / 2, "{mins:?}: {diff}");
             assert_eq!(rounded % (15 * 60), 0);
         }
+    }
+
+    /// Pins the per-unit rule: floors of `seconds / unit`, leftovers by `seconds % unit`.
+    #[test]
+    fn rounding_split_pinned() {
+        let r = round(&total(&[("a", 1), ("b", 1), ("c", 6)]), 5, 0);
+        let got: Vec<(&str, i64)> = r
+            .topics
+            .iter()
+            .map(|t| (t.topic.as_str(), t.seconds))
+            .collect();
+        assert_eq!(got, [("a", 300), ("c", 300), ("b", 0)]);
     }
 
     #[test]

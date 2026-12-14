@@ -18,6 +18,10 @@ The lint levels live in the `[lints]` block of [`Cargo.toml`](../../Cargo.toml).
 
 Shell scripts (`install.sh`, `claude-plugin/bin/*`) are POSIX `sh`, checked by the `lint-sh` task; workflows by `lint-workflows`. Both are part of `check`, so run `mise install` after pulling a change to `mise.toml`.
 
+## Supply chain
+
+The `deny` and `audit` tasks in [`mise.toml`](../../mise.toml) check dependencies against [`deny.toml`](../../deny.toml) and the RustSec advisory database. They fetch advisory data, so they run in CI ([`check.yml`](../../.github/workflows/check.yml)) and not in `check`; run them locally before adding or bumping a crate.
+
 ## graphify (code search for agents)
 
 graphify builds a knowledge graph of the repo in `graphify-out/` (git-ignored, rebuilt locally). mise installs it with uv (`pipx:` backend, `uvx` enabled).

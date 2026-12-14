@@ -25,7 +25,8 @@ pub fn filter_hook_input(input: &[u8]) -> Option<HookInput> {
 }
 
 /// Fields a redacted event keeps: enough for turns and durations, no text.
-const REDACTED_KEEP: &[&str] = &["session_id", "kind", "turn_ts", "turn_ms", "hook_version"];
+pub(super) const REDACTED_KEEP: &[&str] =
+    &["session_id", "kind", "turn_ts", "turn_ms", "hook_version"];
 
 /// Redacted form of a claude event's `data`: a whitelist (unknown fields are dropped
 /// too). The rule id is stored in `events.redact_rule_id`, not here. Canonical, like

@@ -44,6 +44,16 @@ pub fn xdg_dir(
     }
 }
 
+/// lazytrack's state dir: `$XDG_STATE_HOME/lazytrack`, else `~/.local/state/lazytrack`.
+pub fn state_dir() -> Result<PathBuf> {
+    Ok(xdg_dir(
+        std::env::var_os("XDG_STATE_HOME"),
+        std::env::var_os("HOME"),
+        ".local/state",
+    )?
+    .join("lazytrack"))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {

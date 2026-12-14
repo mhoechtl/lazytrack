@@ -1,6 +1,6 @@
 //! The only code touching `agent_turns`, `agent_sessions`, `agent_session_topics`,
 //! `agent_ingest`, and agent rows in `events` (read, and rewritten only by a privacy
-//! scrub). An agent's `events.source` is its name.
+//! scrub or raw-text expiry). An agent's `events.source` is its name.
 
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -16,6 +16,8 @@ pub struct EventRow {
     pub utc_offset: i32,
     pub data_json: String,
     pub redact_rule_id: Option<i64>,
+    /// Raw text expired (`text_state = 2`): the row carries no text facts.
+    pub expired: bool,
 }
 
 fn instant(ms: i64, offset: i32) -> Option<Instant> {
@@ -29,17 +31,21 @@ fn event_rows(
     conn: &Connection,
     agent: Agent,
     sql: &str,
-    arg: &dyn rusqlite::ToSql,
+    args: &[&dyn rusqlite::ToSql],
 ) -> Result<Vec<EventRow>> {
     let mut stmt = conn.prepare(sql)?;
+    let source = agent.as_str();
+    let mut all: Vec<&dyn rusqlite::ToSql> = vec![&source];
+    all.extend_from_slice(args);
     let rows = stmt
-        .query_map(params![agent.as_str(), arg], |r| {
+        .query_map(all.as_slice(), |r| {
             Ok(EventRow {
                 id: r.get(0)?,
                 ts_ms: r.get(1)?,
                 utc_offset: r.get(2)?,
                 data_json: r.get(3)?,
                 redact_rule_id: r.get(4)?,
+                expired: r.get::<_, i64>(5)? == 2,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -51,9 +57,9 @@ pub fn events_after(conn: &Connection, agent: Agent, last_id: i64) -> Result<Vec
     event_rows(
         conn,
         agent,
-        "SELECT id, ts, utc_offset, data_json, redact_rule_id FROM events
+        "SELECT id, ts, utc_offset, data_json, redact_rule_id, text_state FROM events
          WHERE source = ?1 AND id > ?2 ORDER BY id",
-        &last_id,
+        &[&last_id],
     )
 }
 
@@ -62,11 +68,11 @@ pub fn session_events(conn: &Connection, agent: Agent, session_id: &str) -> Resu
     event_rows(
         conn,
         agent,
-        "SELECT id, ts, utc_offset, data_json, redact_rule_id FROM events
+        "SELECT id, ts, utc_offset, data_json, redact_rule_id, text_state FROM events
          WHERE source = ?1
            AND stream = ?2
          ORDER BY ts, id",
-        &session_id,
+        &[&session_id],
     )
 }
 
@@ -75,15 +81,32 @@ pub fn unredacted_events(conn: &Connection, agent: Agent) -> Result<Vec<EventRow
     event_rows(
         conn,
         agent,
-        "SELECT id, ts, utc_offset, data_json, redact_rule_id FROM events
+        "SELECT id, ts, utc_offset, data_json, redact_rule_id, text_state FROM events
          WHERE source = ?1 AND text_state = ?2 ORDER BY id",
-        &0,
+        &[&0],
     )
 }
 
 /// Replace one event's data with its redacted form. When an identical redacted row
 /// already exists (the dedup index), this row is deleted instead: both said the same.
 pub fn rewrite_redacted(conn: &Connection, id: i64, data_json: &str, rule_id: i64) -> Result<()> {
+    rewrite(conn, id, data_json, 1, Some(rule_id))
+}
+
+/// Replace one event's data with its expired form (`text_state = 2`), keeping its
+/// redact rule id. Duplicates merge as in [`rewrite_redacted`].
+pub fn rewrite_expired(conn: &Connection, id: i64, data_json: &str) -> Result<()> {
+    rewrite(conn, id, data_json, 2, None)
+}
+
+/// `rule_id` `None` keeps the stored one.
+fn rewrite(
+    conn: &Connection,
+    id: i64,
+    data_json: &str,
+    state: i64,
+    rule_id: Option<i64>,
+) -> Result<()> {
     let row: Option<(String, String)> = conn
         .query_row("SELECT source, kind FROM events WHERE id = ?1", [id], |r| {
             Ok((r.get(0)?, r.get(1)?))
@@ -92,15 +115,17 @@ pub fn rewrite_redacted(conn: &Connection, id: i64, data_json: &str, rule_id: i6
     let Some((source, kind)) = row else {
         return Ok(());
     };
-    // A hash of a short title can be confirmed by guessing: rehash the redacted form.
+    // A hash of a short title can be confirmed by guessing: rehash the stripped form.
     let r = conn.execute(
-        "UPDATE events SET data_json = ?2, text_state = 1, dedup = ?3, redact_rule_id = ?4
+        "UPDATE events SET data_json = ?2, text_state = ?5, dedup = ?3,
+           redact_rule_id = COALESCE(?4, redact_rule_id)
          WHERE id = ?1",
         params![
             id,
             data_json,
             event_dedup(&source, &kind, data_json),
-            rule_id
+            rule_id,
+            state
         ],
     );
     match r {
@@ -113,6 +138,130 @@ pub fn rewrite_redacted(conn: &Connection, id: i64, data_json: &str, rule_id: i6
         }
         Err(e) => Err(e.into()),
     }
+}
+
+/// Events of `agent` in `[from_ms, to_ms)` whose text has not expired.
+pub fn unexpired_events_between(
+    conn: &Connection,
+    agent: Agent,
+    from_ms: i64,
+    to_ms: i64,
+) -> Result<Vec<EventRow>> {
+    event_rows(
+        conn,
+        agent,
+        "SELECT id, ts, utc_offset, data_json, redact_rule_id, text_state FROM events
+         WHERE source = ?1 AND ts >= ?2 AND ts < ?3 AND text_state <> 2 ORDER BY id",
+        &[&from_ms, &to_ms],
+    )
+}
+
+/// `(id, session_id, start_ts, utc_offset, has_branch)` of every turn of `agent` starting
+/// in `[from_ms, to_ms)`.
+pub type TurnDay = (i64, String, i64, i32, bool);
+
+pub fn turns_starting_between(
+    conn: &Connection,
+    agent: Agent,
+    from_ms: i64,
+    to_ms: i64,
+) -> Result<Vec<TurnDay>> {
+    let mut st = conn.prepare(
+        "SELECT id, session_id, start_ts, utc_offset, branch IS NOT NULL FROM agent_turns
+         WHERE agent = ?1 AND start_ts >= ?2 AND start_ts < ?3",
+    )?;
+    let rows = st
+        .query_map(params![agent.as_str(), from_ms, to_ms], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// `(start_ts, utc_offset)` of every turn of one session.
+pub fn session_turn_starts(
+    conn: &Connection,
+    agent: Agent,
+    session_id: &str,
+) -> Result<Vec<(i64, i32)>> {
+    let mut st = conn.prepare(
+        "SELECT start_ts, utc_offset FROM agent_turns WHERE agent = ?1 AND session_id = ?2",
+    )?;
+    let rows = st
+        .query_map(params![agent.as_str(), session_id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// `(session_id, ts, utc_offset)` of every event of `agent` in `[from_ms, to_ms)`.
+pub fn event_stamps_between(
+    conn: &Connection,
+    agent: Agent,
+    from_ms: i64,
+    to_ms: i64,
+) -> Result<Vec<(String, i64, i32)>> {
+    let mut st = conn.prepare(
+        "SELECT stream, ts, utc_offset FROM events
+         WHERE source = ?1 AND stream IS NOT NULL AND ts >= ?2 AND ts < ?3",
+    )?;
+    let rows = st
+        .query_map(params![agent.as_str(), from_ms, to_ms], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// `(ts, utc_offset)` of every event of one session.
+pub fn session_event_stamps(
+    conn: &Connection,
+    agent: Agent,
+    session_id: &str,
+) -> Result<Vec<(i64, i32)>> {
+    let mut st =
+        conn.prepare("SELECT ts, utc_offset FROM events WHERE source = ?1 AND stream = ?2")?;
+    let rows = st
+        .query_map(params![agent.as_str(), session_id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// Drop one turn's branch.
+pub fn clear_turn_branch(conn: &Connection, id: i64) -> Result<()> {
+    conn.execute("UPDATE agent_turns SET branch = NULL WHERE id = ?1", [id])?;
+    Ok(())
+}
+
+/// Drop a session's raw text (title, cwd, branch, remote); topic, rule and timing stay.
+/// Returns whether it held any.
+pub fn clear_session_text(conn: &Connection, agent: Agent, session_id: &str) -> Result<bool> {
+    let n = conn.execute(
+        "UPDATE agent_sessions SET title = NULL, cwd = NULL, branch = NULL, git_remote = NULL
+         WHERE agent = ?1 AND session_id = ?2
+           AND (title IS NOT NULL OR cwd IS NOT NULL OR branch IS NOT NULL
+                OR git_remote IS NOT NULL)",
+        params![agent.as_str(), session_id],
+    )?;
+    Ok(n > 0)
+}
+
+/// `(topic_id, rule_id)` stored on a session at its last rebuild.
+pub fn stored_topic(
+    conn: &Connection,
+    agent: Agent,
+    session_id: &str,
+) -> Result<Option<(Option<i64>, Option<i64>)>> {
+    Ok(conn
+        .query_row(
+            "SELECT topic_id, rule_id FROM agent_sessions WHERE agent = ?2 AND session_id = ?1",
+            params![session_id, agent.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?)
 }
 
 /// Every session id seen in claude events.

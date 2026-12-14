@@ -54,10 +54,28 @@ pub fn replace_day(
     Ok(())
 }
 
-/// Drop the whole cache; readers rebuild the days they show before reading.
-pub fn clear(conn: &Connection) -> Result<()> {
-    conn.execute("DELETE FROM allocations", [])?;
-    conn.execute("DELETE FROM blocks", [])?;
+/// Every day that has cached allocations, oldest first. Unparsable text is skipped.
+pub fn allocation_days(conn: &Connection) -> Result<Vec<Day>> {
+    let mut st = conn.prepare("SELECT DISTINCT day FROM allocations ORDER BY day")?;
+    let texts = st
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(texts
+        .iter()
+        .filter_map(|t| t.parse().ok().map(Day))
+        .collect())
+}
+
+/// Point every cached allocation and block of topic `from` at `to`, keeping the rows.
+pub fn move_topic(conn: &Connection, from: i64, to: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE allocations SET topic_id = ?2 WHERE topic_id = ?1",
+        (from, to),
+    )?;
+    conn.execute(
+        "UPDATE blocks SET topic_id = ?2 WHERE topic_id = ?1",
+        (from, to),
+    )?;
     Ok(())
 }
 
@@ -97,6 +115,33 @@ pub fn blocks(conn: &Connection, from: Day, to: Day) -> Result<Vec<Block>> {
             share_seconds: share,
             agent_only,
         });
+    }
+    Ok(out)
+}
+
+/// `(start, end, evidence)` of day `day`'s allocations whose evidence contains `needle`.
+pub fn allocations_with(
+    conn: &Connection,
+    day: Day,
+    needle: &str,
+) -> Result<Vec<(Instant, Instant, String)>> {
+    let mut st = conn.prepare(
+        "SELECT slice_start_ts, slice_end_ts, utc_offset, evidence FROM allocations \
+         WHERE day = ?1 AND instr(evidence, ?2) > 0 ORDER BY slice_start_ts",
+    )?;
+    let rows = st
+        .query_map(params![day_text(day), needle], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i32>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut out = Vec::with_capacity(rows.len());
+    for (s, e, off, ev) in rows {
+        out.push((instant(s, off)?, instant(e, off)?, ev));
     }
     Ok(out)
 }

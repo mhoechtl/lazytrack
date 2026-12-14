@@ -20,14 +20,14 @@ pub fn report(ctx: &Ctx, range: Range, topic_notes: &[TopicNote]) -> Result<Vec<
     let topics = tracking::service::topics(conn)?;
     let notes = tracking::service::notes(conn)?;
     let cfg = &ctx.config;
-    Ok(days
-        .into_iter()
-        .map(|d| {
-            logic::round(
-                &logic::day_report(d, &blocks, &split, &topics, &notes, topic_notes),
-                cfg.round_minutes,
-                cfg.min_minutes,
-            )
-        })
-        .collect())
+    let mut out = Vec::with_capacity(days.len());
+    for d in days {
+        let hinted = attribution::service::hinted(conn, d)?;
+        out.push(logic::round(
+            &logic::day_report(d, &blocks, &split, &topics, &notes, &hinted, topic_notes),
+            cfg.round_minutes,
+            cfg.min_minutes,
+        ));
+    }
+    Ok(out)
 }

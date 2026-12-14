@@ -165,3 +165,19 @@ pub struct LaneRow {
     pub spans: Vec<(Instant, Instant)>,
     pub active_seconds: i64,
 }
+
+/// One Today row for agent-only time: the sessions on one topic whose windows
+/// overlap, from first to last turn activity. Built by
+/// [`session_rows`](super::logic::session_rows).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionRow {
+    pub topic_id: Option<i64>,
+    pub start: Instant,
+    pub end: Instant,
+    /// Sum of `active_seconds` of the sessions grouped into this row.
+    pub active_seconds: i64,
+    /// Summed allocated share of `parts` (the row's displayed duration).
+    pub seconds: i64,
+    /// The agent-only blocks this row covers, oldest first; `d` drops these.
+    pub parts: Vec<(Instant, Instant)>,
+}

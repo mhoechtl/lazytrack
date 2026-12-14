@@ -180,6 +180,30 @@ fn drain_file(
     Ok(stats)
 }
 
+/// Spool files of known-format names that hold bytes not yet drained. Counts only.
+pub fn pending(conn: &Connection, dir: &Path) -> Result<usize> {
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e.into()),
+    };
+    let mut n = 0;
+    for e in entries.filter_map(std::result::Result::ok) {
+        let Ok(name) = e.file_name().into_string() else {
+            continue;
+        };
+        let Ok(meta) = e.metadata() else { continue };
+        if logic::source_of(&name).is_none() || !meta.is_file() {
+            continue;
+        }
+        let start = logic::start_offset(store::get_offset(conn, &name)?, meta.ino(), meta.len());
+        if start < meta.len() {
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
 fn older_than(meta: &fs::Metadata, now: jiff::Timestamp, grace: Duration) -> bool {
     let Ok(mtime) = jiff::Timestamp::new(meta.mtime(), 0) else {
         return false;
